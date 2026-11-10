@@ -1,0 +1,27 @@
+packages:
+  - "."
+overrides:
+  '@deepseek-ai/cordis': link:../../../dsh-runtime-021rc2/node_modules/@deepseek-ai/cordis
+  '@deepseek-ai/dsh-agent': link:../../../dsh-runtime-021rc2/node_modules/@deepseek-ai/dsh-agent
+  '@deepseek-ai/dsh-api-session-controller': link:../../../dsh-runtime-021rc2/node_modules/@deepseek-ai/dsh-api-session-controller
+  '@deepseek-ai/dsh-attachment': link:../../../dsh-runtime-021rc2/node_modules/@deepseek-ai/dsh-attachment
+  '@deepseek-ai/dsh-client-locale': link:../../../dsh-runtime-021rc2/node_modules/@deepseek-ai/dsh-client-locale
+  '@deepseek-ai/dsh-client-ui-layout': link:../../../dsh-runtime-021rc2/node_modules/@deepseek-ai/dsh-client-ui-layout
+  '@deepseek-ai/dsh-client-ui-plugin-manager': link:../../../dsh-runtime-021rc2/node_modules/@deepseek-ai/dsh-client-ui-plugin-manager
+  '@deepseek-ai/dsh-client-ui-renderer': link:../../../dsh-runtime-021rc2/node_modules/@deepseek-ai/dsh-client-ui-renderer
+  '@deepseek-ai/dsh-client-ui-settings': link:../../../dsh-runtime-021rc2/node_modules/@deepseek-ai/dsh-client-ui-settings
+  '@deepseek-ai/dsh-client-ui-sidebar': link:../../../dsh-runtime-021rc2/node_modules/@deepseek-ai/dsh-client-ui-sidebar
+  '@deepseek-ai/dsh-client-ui-workspace': link:../../../dsh-runtime-021rc2/node_modules/@deepseek-ai/dsh-client-ui-workspace
+  '@deepseek-ai/dsh-host-webserver': link:../../../dsh-runtime-021rc2/node_modules/@deepseek-ai/dsh-host-webserver
+  '@deepseek-ai/dsh-llm': link:../../../dsh-runtime-021rc2/node_modules/@deepseek-ai/dsh-llm
+  '@deepseek-ai/dsh-permission-presets': link:../../../dsh-runtime-021rc2/node_modules/@deepseek-ai/dsh-permission-presets
+  '@deepseek-ai/dsh-scope': link:../../../dsh-runtime-021rc2/node_modules/@deepseek-ai/dsh-scope
+  '@deepseek-ai/dsh-session': link:../../../dsh-runtime-021rc2/node_modules/@deepseek-ai/dsh-session
+  '@deepseek-ai/dsh-session-persistence': link:../../../dsh-runtime-021rc2/node_modules/@deepseek-ai/dsh-session-persistence
+  '@deepseek-ai/dsh-settings': link:../../../dsh-runtime-021rc2/node_modules/@deepseek-ai/dsh-settings
+  '@deepseek-ai/dsh-skill': link:../../../dsh-runtime-021rc2/node_modules/@deepseek-ai/dsh-skill
+  '@deepseek-ai/dsh-subprocess': link:../../../dsh-runtime-021rc2/node_modules/@deepseek-ai/dsh-subprocess
+  '@deepseek-ai/dsh-system-prompt': link:../../../dsh-runtime-021rc2/node_modules/@deepseek-ai/dsh-system-prompt
+  '@deepseek-ai/dsh-tools': link:../../../dsh-runtime-021rc2/node_modules/@deepseek-ai/dsh-tools
+  '@deepseek-ai/dsh-workspace': link:../../../dsh-runtime-021rc2/node_modules/@deepseek-ai/dsh-workspace
+  '@deepseek-ai/schemastery': link:../../../dsh-runtime-021rc2/node_modules/@deepseek-ai/schemastery
