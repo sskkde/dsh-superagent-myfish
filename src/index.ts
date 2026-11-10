@@ -35,13 +35,16 @@ export async function apply(ctx: Context, config: DeploymentConfig): Promise<voi
         ctx.logger.info('dsh-superagent: qqBridge present without a router seam; channel idle')
         return
       }
-      const configured = config.channelPolicy === undefined
-        ? undefined
-        : (config.channelPolicy as unknown as { get(): { ownerIds?: string[]; allowedGroups?: string[] } }).get()
-      const policy: ChannelPolicy | undefined = configured === undefined
-        ? undefined
-        : { owner_ids: [...(configured.ownerIds ?? [])], allowed_groups: [...(configured.allowedGroups ?? [])] }
-      const channel = createQqChannelPort(machine.stateDir, { policy })
+      // volatile：每次入站读取当前值，撤权/收紧在下一事件即生效。
+      const currentPolicy = (): ChannelPolicy | undefined => {
+        const configured = config.channelPolicy === undefined
+          ? undefined
+          : (config.channelPolicy as unknown as { get(): { ownerIds?: string[]; allowedGroups?: string[] } }).get()
+        return configured === undefined
+          ? undefined
+          : { owner_ids: [...(configured.ownerIds ?? [])], allowed_groups: [...(configured.allowedGroups ?? [])] }
+      }
+      const channel = createQqChannelPort(machine.stateDir, { policy: currentPolicy })
       child.effect(() => () => channel.close())
       const off = register((inbound: unknown) => channel.handler(inbound))
       child.effect(() => () => { if (typeof off === 'function') off() })

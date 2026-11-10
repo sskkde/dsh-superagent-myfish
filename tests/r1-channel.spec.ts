@@ -8,6 +8,7 @@ import { mkdtempSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, describe, expect, it } from 'vitest'
+import { DatabaseSync } from 'node:sqlite'
 import { createQqChannelPort } from '../src/channel/qq-channel.ts'
 import { authorize } from '../src/channel/acl.ts'
 import { RouterAccept } from '../src/router/accept.ts'
@@ -31,7 +32,7 @@ function inbound(overrides: Record<string, unknown> = {}): Record<string, unknow
   }
 }
 
-function makePort(options: { policy?: { owner_ids: string[]; allowed_groups: string[] } } = {}): { dir: string; port: ReturnType<typeof createQqChannelPort> } {
+function makePort(options: { policy?: { owner_ids: string[]; allowed_groups: string[] } | (() => { owner_ids: string[]; allowed_groups: string[] }) } = {}): { dir: string; port: ReturnType<typeof createQqChannelPort> } {
   const dir = mkdtempSync(join(tmpdir(), 'r1-channel-'))
   dirs.push(dir)
   return { dir, port: createQqChannelPort(dir, options) }
@@ -194,6 +195,51 @@ describe('QQ channel port', () => {
     expect(two.outboxStart('i3').state).toBe('sending')
     expect(two.outboxSettle('i3', 'failed', true)).toMatchObject({ ok: true, state: 'failed', may_have_submitted: false })
     expect(two.outboxStart('i3')).toMatchObject({ ok: true, state: 'sending', attempts: 2 })
+    two.close()
+  })
+
+  it('backfills owners for tickets written before r1_owner existed', async () => {
+    const { dir } = makePort()
+    const one = createQqChannelPort(dir)
+    const accepted = await one.handler(inbound())
+    expect(accepted.status).toBe('accepted')
+    const ticket = one.tickets()[0]!
+    one.close()
+
+    const db = new DatabaseSync(join(dir, 'channel.sqlite'))
+    db.exec('DROP TABLE r1_owner')
+    db.close()
+
+    const two = createQqChannelPort(dir)
+    const ref = { ticket_id: ticket.ticket_id, assignment_id: ticket.assignment_id, owner_epoch: 1 }
+    expect(two.report(ref, false)).toBe('accepted')
+    expect(two.report({ ...ref, assignment_id: 'asg-stale' }, false)).toBe('stale_owner')
+    two.close()
+  })
+
+  it('reads the policy on every event so revocation is immediate', async () => {
+    const current = { owner_ids: ['10001'], allowed_groups: ['20001'] }
+    const { port } = makePort({ policy: () => current })
+    expect((await port.handler(inbound())).status).toBe('accepted')
+    current.allowed_groups = []
+    const denied = await port.handler(inbound({
+      source_event_id: 'evt-g3',
+      event_key: 'qq:v1:90000:group:20001:evt-g3',
+    }))
+    expect(denied.status).toBe('rejected')
+    expect(denied.status === 'rejected' ? denied.code : '').toBe('GROUP_NOT_ALLOWED')
+    port.close()
+  })
+
+  it('turns a stale sending row into unknown on startup', async () => {
+    const { dir } = makePort()
+    const one = createQqChannelPort(dir)
+    expect(one.outboxStart('i9').state).toBe('sending')
+    one.close()
+
+    const two = createQqChannelPort(dir)
+    expect(two.outboxState('i9')).toMatchObject({ ok: true, state: 'unknown', may_have_submitted: true })
+    expect(two.outboxStart('i9')).toMatchObject({ ok: false, code: 'ILLEGAL_TRANSITION' })
     two.close()
   })
 })

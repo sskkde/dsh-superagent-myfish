@@ -32,6 +32,7 @@ export interface QqChannelPort {
   /** 崩溃恢复：sending → unknown（may_have_submitted=true），不可重试。 */
   outboxCrash(intentId: string): QqOutboxOutcome
   outboxSettle(intentId: string, result: 'sent' | 'unknown' | 'failed', provablyNotSubmitted?: boolean): QqOutboxOutcome
+  outboxState(intentId: string): QqOutboxOutcome
   tickets(): ChannelTicketRecord[]
   close(): void
 }
@@ -62,7 +63,7 @@ function receiptOf(outcome: AcceptOutcome): QqChannelReceipt {
   }
 }
 
-export function createQqChannelPort(stateDir: string, options: { policy?: ChannelPolicy } = {}): QqChannelPort {
+export function createQqChannelPort(stateDir: string, options: { policy?: ChannelPolicy | (() => ChannelPolicy | undefined) } = {}): QqChannelPort {
   const store = new SqliteChannelStore(channelDbPath(stateDir))
   const accept = new RouterAccept({
     store,
@@ -81,10 +82,11 @@ export function createQqChannelPort(stateDir: string, options: { policy?: Channe
         return { status: 'rejected', code: validated.error.code, ...(validated.error.field === undefined ? {} : { field: validated.error.field }) }
       }
       const auth = transportAuth(validated.value)
-      if (options.policy !== undefined) {
+      const policy = typeof options.policy === 'function' ? options.policy() : options.policy
+      if (policy !== undefined) {
         const bound = bindAuthToInbound(validated.value, auth)
         if (!bound.ok) return { status: 'rejected', code: bound.error.code, ...(bound.error.field === undefined ? {} : { field: bound.error.field }) }
-        const acl = authorize(auth, bound.value.audience, options.policy)
+        const acl = authorize(auth, bound.value.audience, policy)
         if (!acl.ok) return { status: 'rejected', code: acl.code }
       }
       return receiptOf(accept.accept(validated.value, auth))
@@ -126,6 +128,7 @@ export function createQqChannelPort(stateDir: string, options: { policy?: Channe
       store.outboxPut(intentId, state, row.attempts, mayHaveSubmitted)
       return outbox(intentId)
     },
+    outboxState: (intentId: string) => outbox(intentId),
     tickets: () => store.tickets(),
     close: () => store.close(),
   }

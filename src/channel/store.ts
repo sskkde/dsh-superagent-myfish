@@ -59,6 +59,17 @@ export class SqliteChannelStore implements ReceiveStore {
       );
     `)
     this.#ensureColumn('r1_ticket', 'terminal', 'INTEGER NOT NULL DEFAULT 0')
+    this.#reconcile()
+  }
+
+  /** 启动恢复：旧 ticket 回填 owner；残留 sending 一律收敛为 unknown（可能已提交）。 */
+  #reconcile(): void {
+    this.#db.exec(`
+      INSERT INTO r1_owner (ticket_id, assignment_id, owner_epoch, terminal)
+      SELECT ticket_id, assignment_id, owner_epoch, COALESCE(terminal, 0) FROM r1_ticket
+      WHERE ticket_id NOT IN (SELECT ticket_id FROM r1_owner);
+      UPDATE r1_outbox SET state = 'unknown', may_have_submitted = 1 WHERE state = 'sending';
+    `)
   }
 
   #ensureColumn(table: string, column: string, definition: string): void {
@@ -106,6 +117,8 @@ export class SqliteChannelStore implements ReceiveStore {
   markTerminal(ticketId: string, assignmentId: string, epoch: number): void {
     this.#db.prepare('UPDATE r1_owner SET terminal = 1 WHERE ticket_id = ? AND assignment_id = ? AND owner_epoch = ?')
       .run(ticketId as SQLInputValue, assignmentId as SQLInputValue, epoch as SQLInputValue)
+    this.#db.prepare('UPDATE r1_ticket SET terminal = 1 WHERE ticket_id = ?')
+      .run(ticketId as SQLInputValue)
   }
 
   outboxGet(intentId: string): { state: string; attempts: number; may_have_submitted: boolean } | undefined {

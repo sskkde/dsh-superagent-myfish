@@ -451,7 +451,7 @@ Some generic modules still refer directly to GitHub or Feishu:
 | `tests/docs.spec.ts` | Numbered documents link only to earlier ones, every local link resolves, no document has merge conflict markers, and this document's tables list every module and every test |
 | `tests/r1-router.spec.ts` | R1 schema v1 and Router accept: forged keys, oversized text, unknown fields, auth mismatch, audience denial, idempotent replay and a single ticket |
 | `tests/r1-ledger.spec.ts` | R1 owner fencing and Outbox six states: handoff, stale and terminal reports, crash to unknown, retry only when provably not submitted |
-| `tests/r1-channel.spec.ts` | R1 channel port: idempotent accept, one ticket, restart dedup, unknown fields, oversize text, forged auth, owner/group policy, stale/terminal reports and outbox crash recovery |
+| `tests/r1-channel.spec.ts` | R1 channel port: idempotent accept, one ticket, restart dedup, unknown fields, oversize text, forged auth, owner/group policy (dynamic revocation), owner backfill, stale/terminal reports and startup outbox recovery |
 
 `tests/fixtures/` holds what several tests share: `host.ts`, a simulated DeepSeek Harness host; `panel-server.ts` and `panel.tsx`, the fake management API and the panel around a page; `deployment.ts`, a resolved deployment; `git.ts`, the environment of every git the tests start, which names no repository; and `async.ts`.
 
