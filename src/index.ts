@@ -22,9 +22,8 @@ export async function apply(ctx: Context, config: DeploymentConfig): Promise<voi
   const runtime = new Runtime(ctx, machine, restart)
   ctx.effect(() => async () => { await runtime.stop() })
   await runtime.ready
-  // R1-W1-4：宿主侧 ChannelPort。QQ 桥存在时注册唯一 Router handler；桥不在时保持空闲。
-  const channel = createQqChannelPort(machine.stateDir)
-  ctx.effect(() => () => channel.close())
+  // R1-W1-4：宿主侧 ChannelPort。只在 QQ 桥真正出现时打开账本与注册 handler，
+  // 无桥的宿主（含单测）不触碰 stateDir。
   ctx.inject(['qqBridge'], (child) => {
     try {
       const bridge = (child as unknown as { qqBridge?: unknown }).qqBridge as
@@ -35,6 +34,8 @@ export async function apply(ctx: Context, config: DeploymentConfig): Promise<voi
         ctx.logger.info('dsh-superagent: qqBridge present without a router seam; channel idle')
         return
       }
+      const channel = createQqChannelPort(machine.stateDir)
+      child.effect(() => () => channel.close())
       const off = register((inbound: unknown) => channel.handler(inbound))
       child.effect(() => () => { if (typeof off === 'function') off() })
     } catch (error) {

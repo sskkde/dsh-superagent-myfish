@@ -24,6 +24,7 @@ function digest(text: string): string {
   return createHash('sha256').update(text, 'utf8').digest('hex')
 }
 
+/** 合成 SQLite Store：receive 幂等表与 Ticket/owner 表；跨重启保持。 */
 export class SqliteChannelStore implements ReceiveStore {
   readonly #db: DatabaseSync
 
