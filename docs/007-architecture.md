@@ -398,6 +398,8 @@ Some generic modules still refer directly to GitHub or Feishu:
 | `src/client/client.css`, `css.d.ts` | The panel's stylesheet, loaded as text |
 
 `src/sources/github.ts` and `src/sources/feishu.ts` are also the entries of the two Source plugins, built by `tsdown.config.ts` and exported in `package.json` as `./github-watch` and `./feishu-watch`. The bundle's `cordis.patch.yml` inserts the three plugins, with Feishu disabled.
+| `src/contract/schema-v1.ts` | R1 schema v1 runtime validators (`NormalizedInbound`, `AuthContext`, `Audience`, `ExecutionRef`): strict unknown-field rejection, event-key recomputation and a 32 KiB UTF-8 cap |
+| `src/router/accept.ts` | R1 accept seam: transport-auth binding, event-key idempotent receive, one Ticket per event, owner fencing and the Outbox six-state machine (MOCK layer; durable Store is a later batch) |
 
 ## Tests
 
@@ -446,6 +448,8 @@ Some generic modules still refer directly to GitHub or Feishu:
 | `tests/docs.spec.ts` | Numbered documents link only to earlier ones, every local link resolves, no document has merge conflict markers, and this document's tables list every module and every test |
 
 `tests/fixtures/` holds what several tests share: `host.ts`, a simulated DeepSeek Harness host; `panel-server.ts` and `panel.tsx`, the fake management API and the panel around a page; `deployment.ts`, a resolved deployment; `git.ts`, the environment of every git the tests start, which names no repository; and `async.ts`.
+| `tests/r1-router.spec.ts` | R1 schema v1 and Router accept: forged keys, oversized text, unknown fields, auth mismatch, audience denial, idempotent replay and a single ticket |
+| `tests/r1-ledger.spec.ts` | R1 owner fencing and Outbox six states: handoff, stale and terminal reports, crash to unknown, retry only when provably not submitted |
 
 ## Persistence
 
