@@ -2,6 +2,7 @@
 import type { Context } from '@deepseek-ai/cordis'
 import type {} from '@deepseek-ai/dsh-settings'
 import { Runtime } from './app/runtime.ts'
+import { createQqChannelPort } from './channel/qq-channel.ts'
 import { Config, machineOf, type DeploymentConfig } from './deployment.ts'
 
 export const name = 'dsh-superagent'
@@ -21,6 +22,25 @@ export async function apply(ctx: Context, config: DeploymentConfig): Promise<voi
   const runtime = new Runtime(ctx, machine, restart)
   ctx.effect(() => async () => { await runtime.stop() })
   await runtime.ready
+  // R1-W1-4：宿主侧 ChannelPort。QQ 桥存在时注册唯一 Router handler；桥不在时保持空闲。
+  const channel = createQqChannelPort(machine.stateDir)
+  ctx.effect(() => () => channel.close())
+  ctx.inject(['qqBridge'], (child) => {
+    try {
+      const bridge = (child as unknown as { qqBridge?: unknown }).qqBridge as
+        | { setRouterHandler?: (handler: (inbound: unknown) => Promise<unknown>) => (() => void) | void }
+        | undefined
+      const register = bridge?.setRouterHandler
+      if (typeof register !== 'function') {
+        ctx.logger.info('dsh-superagent: qqBridge present without a router seam; channel idle')
+        return
+      }
+      const off = register((inbound: unknown) => channel.handler(inbound))
+      child.effect(() => () => { if (typeof off === 'function') off() })
+    } catch (error) {
+      ctx.logger.warn('dsh-superagent: qq channel registration failed: %s', String(error))
+    }
+  })
   ctx.logger.info(runtime.configured() ? 'dsh-superagent ready; the Superagent sidebar entry opens the management panel' : `dsh-superagent is waiting for setup: ${runtime.setupProblem?.detail ?? ''}`)
 }
 export type { Deployment, DeploymentConfig } from './deployment.ts'

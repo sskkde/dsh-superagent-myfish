@@ -32,8 +32,15 @@ export interface TicketInput {
 
 export interface AcceptHooks {
   createTicket?: (input: TicketInput) => { execution: ExecutionRefV1 } | null
+  store?: ReceiveStore
   now?: () => number
   idGenerator?: () => string
+}
+
+/** Durable receive ledger supplied by the isolated/synthetic Store (W3-4). */
+export interface ReceiveStore {
+  load(eventKey: string): ReceiveRecord | undefined
+  save(record: ReceiveRecord): void
 }
 
 export type AcceptOutcome =
@@ -91,8 +98,9 @@ export class RouterAccept {
 
     const argsDigest = args.args_digest ?? ''
     const digest = payloadDigest(inbound.value, argsDigest)
-    const existing = this.#receives.get(inbound.value.event_key)
+    const existing = this.#receives.get(inbound.value.event_key) ?? this.#hooks.store?.load(inbound.value.event_key)
     if (existing !== undefined) {
+      this.#receives.set(inbound.value.event_key, existing)
       if (existing.payload_sha256 !== digest) {
         return { status: 'conflict', code: 'IDEMPOTENCY_CONFLICT' }
       }
@@ -123,6 +131,11 @@ export class RouterAccept {
       received_at_ms: receivedAt,
       audience: bound.value.audience,
       execution,
+    }
+    try {
+      this.#hooks.store?.save(record)
+    } catch {
+      return { status: 'rejected', code: 'STORE_ERROR' }
     }
     this.#receives.set(inbound.value.event_key, record)
     return { status: 'accepted', receive: record }
