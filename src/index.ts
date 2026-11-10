@@ -3,6 +3,7 @@ import type { Context } from '@deepseek-ai/cordis'
 import type {} from '@deepseek-ai/dsh-settings'
 import { Runtime } from './app/runtime.ts'
 import { createQqChannelPort } from './channel/qq-channel.ts'
+import type { ChannelPolicy } from './channel/acl.ts'
 import { Config, machineOf, type DeploymentConfig } from './deployment.ts'
 
 export const name = 'dsh-superagent'
@@ -34,7 +35,11 @@ export async function apply(ctx: Context, config: DeploymentConfig): Promise<voi
         ctx.logger.info('dsh-superagent: qqBridge present without a router seam; channel idle')
         return
       }
-      const channel = createQqChannelPort(machine.stateDir)
+      const configured = config.channelPolicy as { ownerIds?: string[]; allowedGroups?: string[] } | undefined
+      const policy: ChannelPolicy | undefined = configured === undefined
+        ? undefined
+        : { owner_ids: [...(configured.ownerIds ?? [])], allowed_groups: [...(configured.allowedGroups ?? [])] }
+      const channel = createQqChannelPort(machine.stateDir, { policy })
       child.effect(() => () => channel.close())
       const off = register((inbound: unknown) => channel.handler(inbound))
       child.effect(() => () => { if (typeof off === 'function') off() })

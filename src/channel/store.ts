@@ -45,7 +45,27 @@ export class SqliteChannelStore implements ReceiveStore {
         audience_json TEXT NOT NULL,
         created_at_ms INTEGER NOT NULL
       );
+      CREATE TABLE IF NOT EXISTS r1_owner (
+        ticket_id TEXT PRIMARY KEY,
+        assignment_id TEXT NOT NULL,
+        owner_epoch INTEGER NOT NULL,
+        terminal INTEGER NOT NULL DEFAULT 0
+      );
+      CREATE TABLE IF NOT EXISTS r1_outbox (
+        intent_id TEXT PRIMARY KEY,
+        state TEXT NOT NULL,
+        attempts INTEGER NOT NULL,
+        may_have_submitted INTEGER NOT NULL
+      );
     `)
+    this.#ensureColumn('r1_ticket', 'terminal', 'INTEGER NOT NULL DEFAULT 0')
+  }
+
+  #ensureColumn(table: string, column: string, definition: string): void {
+    const columns = this.#db.prepare(`PRAGMA table_info(${table})`).all() as Array<{ name: string }>
+    if (!columns.some(entry => entry.name === column)) {
+      this.#db.exec(`ALTER TABLE ${table} ADD COLUMN ${column} ${definition}`)
+    }
   }
 
   load(eventKey: string): ReceiveRecord | undefined {
@@ -71,7 +91,34 @@ export class SqliteChannelStore implements ReceiveStore {
     const row = this.#db.prepare('SELECT ticket_id, assignment_id, owner_epoch FROM r1_ticket WHERE event_key = ?')
       .get(input.event_key as SQLInputValue) as { ticket_id: string; assignment_id: string; owner_epoch: number } | undefined
     if (row === undefined) return null
+    this.#db.prepare('INSERT INTO r1_owner (ticket_id, assignment_id, owner_epoch, terminal) VALUES (?, ?, ?, 0) ON CONFLICT(ticket_id) DO NOTHING')
+      .run(row.ticket_id as SQLInputValue, row.assignment_id as SQLInputValue, row.owner_epoch as SQLInputValue)
     return { execution: { ticket_id: row.ticket_id, assignment_id: row.assignment_id, owner_epoch: row.owner_epoch } }
+  }
+
+  /** 唯一 owner 围栏的持久面：ticket 行即当前 owner，terminal 不可复活。 */
+  ownerOf(ticketId: string): { assignment_id: string; owner_epoch: number; terminal: boolean } | undefined {
+    const row = this.#db.prepare('SELECT assignment_id, owner_epoch, terminal FROM r1_owner WHERE ticket_id = ?')
+      .get(ticketId as SQLInputValue) as { assignment_id: string; owner_epoch: number; terminal: number } | undefined
+    return row === undefined ? undefined : { assignment_id: row.assignment_id, owner_epoch: row.owner_epoch, terminal: row.terminal === 1 }
+  }
+
+  markTerminal(ticketId: string, assignmentId: string, epoch: number): void {
+    this.#db.prepare('UPDATE r1_owner SET terminal = 1 WHERE ticket_id = ? AND assignment_id = ? AND owner_epoch = ?')
+      .run(ticketId as SQLInputValue, assignmentId as SQLInputValue, epoch as SQLInputValue)
+  }
+
+  outboxGet(intentId: string): { state: string; attempts: number; may_have_submitted: boolean } | undefined {
+    const row = this.#db.prepare('SELECT state, attempts, may_have_submitted FROM r1_outbox WHERE intent_id = ?')
+      .get(intentId as SQLInputValue) as { state: string; attempts: number; may_have_submitted: number } | undefined
+    return row === undefined ? undefined : { state: row.state, attempts: row.attempts, may_have_submitted: row.may_have_submitted === 1 }
+  }
+
+  outboxPut(intentId: string, state: string, attempts: number, mayHaveSubmitted: boolean): void {
+    this.#db.prepare(`INSERT INTO r1_outbox (intent_id, state, attempts, may_have_submitted) VALUES (?, ?, ?, ?)
+      ON CONFLICT(intent_id) DO UPDATE SET state = excluded.state, attempts = excluded.attempts,
+        may_have_submitted = excluded.may_have_submitted`)
+      .run(intentId as SQLInputValue, state as SQLInputValue, attempts as SQLInputValue, (mayHaveSubmitted ? 1 : 0) as SQLInputValue)
   }
 
   tickets(): ChannelTicketRecord[] {

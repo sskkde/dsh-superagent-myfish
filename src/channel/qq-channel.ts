@@ -11,8 +11,9 @@
  */
 import { join } from 'node:path'
 import type { AuthContextV1, NormalizedInboundV1 } from '../contract/schema-v1.ts'
-import { validateNormalizedInbound } from '../contract/schema-v1.ts'
-import { RouterAccept, type AcceptOutcome } from '../router/accept.ts'
+import { bindAuthToInbound, validateExecutionRef, validateNormalizedInbound } from '../contract/schema-v1.ts'
+import { RouterAccept, type AcceptOutcome, type FenceOutcome } from '../router/accept.ts'
+import { authorize, type ChannelPolicy } from './acl.ts'
 import { SqliteChannelStore, channelDbPath, type ChannelTicketRecord } from './store.ts'
 
 export type QqChannelReceipt =
@@ -21,8 +22,16 @@ export type QqChannelReceipt =
   | { status: 'conflict'; code: string }
   | { status: 'rejected'; code: string; field?: string }
 
+export interface QqOutboxOutcome { ok: boolean; code?: string; state?: string; attempts?: number; may_have_submitted?: boolean }
+
 export interface QqChannelPort {
   handler(inbound: unknown): Promise<QqChannelReceipt>
+  /** QR04：当前 owner 的晚报围栏；final 只允许当前 assignment/epoch。 */
+  report(refRaw: unknown, final: boolean): FenceOutcome
+  outboxStart(intentId: string): QqOutboxOutcome
+  /** 崩溃恢复：sending → unknown（may_have_submitted=true），不可重试。 */
+  outboxCrash(intentId: string): QqOutboxOutcome
+  outboxSettle(intentId: string, result: 'sent' | 'unknown' | 'failed', provablyNotSubmitted?: boolean): QqOutboxOutcome
   tickets(): ChannelTicketRecord[]
   close(): void
 }
@@ -53,19 +62,69 @@ function receiptOf(outcome: AcceptOutcome): QqChannelReceipt {
   }
 }
 
-export function createQqChannelPort(stateDir: string): QqChannelPort {
+export function createQqChannelPort(stateDir: string, options: { policy?: ChannelPolicy } = {}): QqChannelPort {
   const store = new SqliteChannelStore(channelDbPath(stateDir))
   const accept = new RouterAccept({
     store,
     createTicket: (input) => store.createTicket({ event_key: input.event_key, audience: input.audience }),
   })
+  const outbox = (intentId: string): QqOutboxOutcome => {
+    const row = store.outboxGet(intentId)
+    return row === undefined
+      ? { ok: false, code: 'UNKNOWN_INTENT' }
+      : { ok: true, state: row.state, attempts: row.attempts, may_have_submitted: row.may_have_submitted }
+  }
   return {
     async handler(inboundRaw: unknown): Promise<QqChannelReceipt> {
       const validated = validateNormalizedInbound(inboundRaw)
       if (!validated.ok) {
         return { status: 'rejected', code: validated.error.code, ...(validated.error.field === undefined ? {} : { field: validated.error.field }) }
       }
-      return receiptOf(accept.accept(validated.value, transportAuth(validated.value)))
+      const auth = transportAuth(validated.value)
+      if (options.policy !== undefined) {
+        const bound = bindAuthToInbound(validated.value, auth)
+        if (!bound.ok) return { status: 'rejected', code: bound.error.code, ...(bound.error.field === undefined ? {} : { field: bound.error.field }) }
+        const acl = authorize(auth, bound.value.audience, options.policy)
+        if (!acl.ok) return { status: 'rejected', code: acl.code }
+      }
+      return receiptOf(accept.accept(validated.value, auth))
+    },
+    report(refRaw: unknown, final: boolean): FenceOutcome {
+      const ref = validateExecutionRef(refRaw)
+      if (!ref.ok) return 'unknown_ref'
+      const owner = store.ownerOf(ref.value.ticket_id)
+      if (owner === undefined) return 'unknown_ref'
+      if (owner.terminal) return 'terminal'
+      if (owner.assignment_id !== ref.value.assignment_id || owner.owner_epoch !== ref.value.owner_epoch) return 'stale_owner'
+      if (final) store.markTerminal(ref.value.ticket_id, ref.value.assignment_id, ref.value.owner_epoch)
+      return 'accepted'
+    },
+    outboxStart(intentId: string): QqOutboxOutcome {
+      const row = store.outboxGet(intentId)
+      if (row === undefined) {
+        store.outboxPut(intentId, 'sending', 1, false)
+        return outbox(intentId)
+      }
+      if (row.state !== 'queued' && row.state !== 'failed') return { ok: false, code: 'ILLEGAL_TRANSITION' }
+      if (row.state === 'failed' && row.may_have_submitted) return { ok: false, code: 'MAY_HAVE_SUBMITTED' }
+      store.outboxPut(intentId, 'sending', row.attempts + 1, false)
+      return outbox(intentId)
+    },
+    outboxCrash(intentId: string): QqOutboxOutcome {
+      const row = store.outboxGet(intentId)
+      if (row === undefined) return { ok: false, code: 'UNKNOWN_INTENT' }
+      if (row.state !== 'sending') return { ok: false, code: 'ILLEGAL_TRANSITION' }
+      store.outboxPut(intentId, 'unknown', row.attempts, true)
+      return outbox(intentId)
+    },
+    outboxSettle(intentId: string, result: 'sent' | 'unknown' | 'failed', provablyNotSubmitted = false): QqOutboxOutcome {
+      const row = store.outboxGet(intentId)
+      if (row === undefined) return { ok: false, code: 'UNKNOWN_INTENT' }
+      if (row.state !== 'sending') return { ok: false, code: 'ILLEGAL_TRANSITION' }
+      const mayHaveSubmitted = result === 'failed' ? !provablyNotSubmitted : result === 'unknown'
+      const state = result === 'sent' ? 'sent' : result === 'unknown' ? 'unknown' : 'failed'
+      store.outboxPut(intentId, state, row.attempts, mayHaveSubmitted)
+      return outbox(intentId)
     },
     tickets: () => store.tickets(),
     close: () => store.close(),

@@ -9,6 +9,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, describe, expect, it } from 'vitest'
 import { createQqChannelPort } from '../src/channel/qq-channel.ts'
+import { authorize } from '../src/channel/acl.ts'
 import { RouterAccept } from '../src/router/accept.ts'
 
 const dirs: string[] = []
@@ -30,10 +31,10 @@ function inbound(overrides: Record<string, unknown> = {}): Record<string, unknow
   }
 }
 
-function makePort(): { dir: string; port: ReturnType<typeof createQqChannelPort> } {
+function makePort(options: { policy?: { owner_ids: string[]; allowed_groups: string[] } } = {}): { dir: string; port: ReturnType<typeof createQqChannelPort> } {
   const dir = mkdtempSync(join(tmpdir(), 'r1-channel-'))
   dirs.push(dir)
-  return { dir, port: createQqChannelPort(dir) }
+  return { dir, port: createQqChannelPort(dir, options) }
 }
 
 afterEach(() => {
@@ -115,5 +116,84 @@ describe('QQ channel port', () => {
     expect(outcome.status).toBe('accepted')
     expect(port.tickets()[0]?.audience).toEqual({ kind: 'owner_private' })
     port.close()
+  })
+
+  it('applies the owner/group policy before touching the ledger', async () => {
+    const policy = { owner_ids: ['10001'], allowed_groups: ['20001'] }
+    const { port } = makePort({ policy })
+    const privateDenied = await port.handler(inbound({
+      channel: 'private',
+      conversation_id: '10002',
+      actor: { id: '10002', display_name: 'tester' },
+      source_event_id: 'evt-p2',
+      event_key: 'qq:v1:90000:private:10002:evt-p2',
+    }))
+    expect(privateDenied.status).toBe('rejected')
+    expect(privateDenied.status === 'rejected' ? privateDenied.code : '').toBe('OWNER_NOT_ALLOWED')
+    const groupDenied = await port.handler(inbound({
+      conversation_id: '20002',
+      source_event_id: 'evt-g2',
+      event_key: 'qq:v1:90000:group:20002:evt-g2',
+    }))
+    expect(groupDenied.status).toBe('rejected')
+    expect(groupDenied.status === 'rejected' ? groupDenied.code : '').toBe('GROUP_NOT_ALLOWED')
+    expect(port.tickets()).toHaveLength(0)
+    const allowed = await port.handler(inbound())
+    expect(allowed.status).toBe('accepted')
+    expect(port.tickets()).toHaveLength(1)
+    port.close()
+  })
+
+  it('rejects an audience that disagrees with the auth context', () => {
+    const auth = {
+      schema_version: 1 as const,
+      issued_by: 'transport' as const,
+      actor_id: '10001',
+      bot_id: 90000,
+      channel: 'group' as const,
+      conversation_id: '20001',
+      owner_private: false,
+      group: true,
+    }
+    const result = authorize(auth, { kind: 'owner_private' }, { owner_ids: ['10001'], allowed_groups: ['20001'] })
+    expect(result).toEqual({ ok: false, code: 'AUDIENCE_MISMATCH' })
+  })
+
+  it('fences stale reports and persists a terminal ticket across restart', async () => {
+    const { dir } = makePort()
+    const one = createQqChannelPort(dir)
+    const accepted = await one.handler(inbound())
+    expect(accepted.status).toBe('accepted')
+    const ticket = one.tickets()[0]!
+    const ref = { ticket_id: ticket.ticket_id, assignment_id: ticket.assignment_id, owner_epoch: 1 }
+    expect(one.report({ ...ref, assignment_id: 'asg-stale' }, false)).toBe('stale_owner')
+    expect(one.report(ref, true)).toBe('accepted')
+    one.close()
+
+    const two = createQqChannelPort(dir)
+    expect(two.report(ref, false)).toBe('terminal')
+    expect(two.tickets()).toHaveLength(1)
+    two.close()
+  })
+
+  it('recovers a crashed outbox send as unknown and never retries it', async () => {
+    const { dir } = makePort()
+    const one = createQqChannelPort(dir)
+    expect(one.outboxStart('i1').state).toBe('sending')
+    expect(one.outboxCrash('i1')).toMatchObject({ ok: true, state: 'unknown', may_have_submitted: true })
+    one.close()
+
+    const two = createQqChannelPort(dir)
+    expect(two.outboxStart('i1')).toMatchObject({ ok: false, code: 'ILLEGAL_TRANSITION' })
+    expect(two.outboxSettle('i1', 'sent')).toMatchObject({ ok: false, code: 'ILLEGAL_TRANSITION' })
+
+    expect(two.outboxStart('i2').state).toBe('sending')
+    expect(two.outboxSettle('i2', 'failed')).toMatchObject({ ok: true, state: 'failed', may_have_submitted: true })
+    expect(two.outboxStart('i2')).toMatchObject({ ok: false, code: 'MAY_HAVE_SUBMITTED' })
+
+    expect(two.outboxStart('i3').state).toBe('sending')
+    expect(two.outboxSettle('i3', 'failed', true)).toMatchObject({ ok: true, state: 'failed', may_have_submitted: false })
+    expect(two.outboxStart('i3')).toMatchObject({ ok: true, state: 'sending', attempts: 2 })
+    two.close()
   })
 })

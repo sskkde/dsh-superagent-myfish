@@ -20,6 +20,10 @@ export const Config = s.object({
     .description('Pages of thread context one assessment may read.').volatile(),
   admissionContextTimeoutMs: s.number().min(LIMITS.admissionContextTimeoutMs.min).max(LIMITS.admissionContextTimeoutMs.max).step(1)
     .default(15000).description('Time limit of one context read during an assessment, in milliseconds.').volatile(),
+  channelPolicy: s.object({
+    ownerIds: s.array(s.string()).default([]).description('R1 W1-3: private-chat actors the channel accepts; empty means the policy is not configured.'),
+    allowedGroups: s.array(s.string()).default([]).description('R1 W1-3: group ids the channel accepts; empty means the policy is not configured.'),
+  }).description('R1 W1-3 host-side ACL for the QQ channel port; absent keeps only the transport binding.').volatile(),
 })
 export type DeploymentConfig = ReturnType<typeof Config>
 export interface Machine {
