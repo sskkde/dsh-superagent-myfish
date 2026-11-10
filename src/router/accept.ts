@@ -139,12 +139,22 @@ export type FenceOutcome = 'accepted' | 'stale_owner' | 'terminal' | 'unknown_re
 export class OwnerLedger {
   readonly #owners = new Map<string, { assignment_id: string; epoch: number; terminal: boolean }>()
 
-  register(ref: ExecutionRefV1): void {
+  /**
+   * 登记初始 owner。终态不可被静默复活；同一引用的重复登记视为幂等；
+   * 不同引用（换 assignment/epoch）不得走 register 覆盖，必须用 handoff。
+   */
+  register(ref: ExecutionRefV1): boolean {
+    const current = this.#owners.get(ref.ticket_id)
+    if (current !== undefined) {
+      if (current.terminal) return false
+      return current.assignment_id === ref.assignment_id && current.epoch === ref.owner_epoch
+    }
     this.#owners.set(ref.ticket_id, {
       assignment_id: ref.assignment_id,
       epoch: ref.owner_epoch,
       terminal: false,
     })
+    return true
   }
 
   /** 交接：epoch 单调递增，旧 owner 立即失效。 */
@@ -225,7 +235,15 @@ export class OutboxMachine {
     return { ok: true, record }
   }
 
-  settle(id: string, result: 'sent' | 'unknown' | 'failed'): OutboxOutcome {
+  /**
+   * 结算一次发送。`failed` 默认按“可能已提交”处理（保守）；只有调用方给出
+   * `provably_not_submitted: true` 才允许后续 beginAttempt 重试。
+   */
+  settle(
+    id: string,
+    result: 'sent' | 'unknown' | 'failed',
+    options: { provably_not_submitted?: boolean } = {},
+  ): OutboxOutcome {
     const record = this.#records.get(id)
     if (record === undefined) return { ok: false, code: 'UNKNOWN_INTENT' }
     if (record.state !== 'sending') return { ok: false, code: 'ILLEGAL_TRANSITION' }
@@ -235,6 +253,7 @@ export class OutboxMachine {
       record.may_have_submitted = true
     } else {
       record.state = 'failed'
+      record.may_have_submitted = options.provably_not_submitted !== true
     }
     return { ok: true, record }
   }

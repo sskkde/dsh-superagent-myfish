@@ -33,6 +33,23 @@ describe('OwnerLedger fencing', () => {
     expect(ledger.handoff('t1', 'a2')).toBeNull()
   })
 
+  it('does not revive a terminal ticket through register', () => {
+    const ledger = new OwnerLedger()
+    expect(ledger.register({ ticket_id: 't1', assignment_id: 'a1', owner_epoch: 1 })).toBe(true)
+    expect(ledger.submit({ ticket_id: 't1', assignment_id: 'a1', owner_epoch: 1 }, true)).toBe('accepted')
+    expect(ledger.register({ ticket_id: 't1', assignment_id: 'a1', owner_epoch: 1 })).toBe(false)
+    expect(ledger.register({ ticket_id: 't1', assignment_id: 'a9', owner_epoch: 9 })).toBe(false)
+    expect(ledger.isTerminal('t1')).toBe(true)
+  })
+
+  it('treats a repeated identical register as idempotent and refuses a different one', () => {
+    const ledger = new OwnerLedger()
+    expect(ledger.register({ ticket_id: 't1', assignment_id: 'a1', owner_epoch: 1 })).toBe(true)
+    expect(ledger.register({ ticket_id: 't1', assignment_id: 'a1', owner_epoch: 1 })).toBe(true)
+    expect(ledger.register({ ticket_id: 't1', assignment_id: 'a2', owner_epoch: 2 })).toBe(false)
+    expect(ledger.submit({ ticket_id: 't1', assignment_id: 'a2', owner_epoch: 2 }, false)).toBe('stale_owner')
+  })
+
   it('rejects malformed execution refs', () => {
     const ledger = new OwnerLedger()
     ledger.register({ ticket_id: 't1', assignment_id: 'a1', owner_epoch: 1 })
@@ -69,10 +86,20 @@ describe('Outbox six states', () => {
     const outbox = new OutboxMachine()
     outbox.enqueue('i3')
     outbox.beginAttempt('i3')
-    const failed = outbox.settle('i3', 'failed')
+    const failed = outbox.settle('i3', 'failed', { provably_not_submitted: true })
     if (!failed.ok) throw new Error('unreachable')
     expect(failed.record).toMatchObject({ state: 'failed', may_have_submitted: false })
     expect(outbox.beginAttempt('i3').ok).toBe(true)
+  })
+
+  it('treats an unexplained failure as possibly submitted and blocks retry', () => {
+    const outbox = new OutboxMachine()
+    outbox.enqueue('i3b')
+    outbox.beginAttempt('i3b')
+    const failed = outbox.settle('i3b', 'failed')
+    if (!failed.ok) throw new Error('unreachable')
+    expect(failed.record).toMatchObject({ state: 'failed', may_have_submitted: true })
+    expect(outbox.beginAttempt('i3b')).toEqual({ ok: false, code: 'MAY_HAVE_SUBMITTED' })
   })
 
   it('marks unknown results as possibly submitted and blocks retry', () => {
