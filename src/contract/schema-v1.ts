@@ -77,6 +77,9 @@ const AUTH_KEYS = new Set([
   'owner_private', 'group',
 ])
 const EXECUTION_KEYS = new Set(['ticket_id', 'assignment_id', 'owner_epoch'])
+const ACTOR_KEYS = new Set(['id', 'display_name'])
+const CONTENT_KEYS = new Set(['text'])
+const SIGNALS_KEYS = new Set(['mentioned_bot', 'reply_to', 'injected', 'replayed'])
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value)
@@ -136,17 +139,23 @@ export function validateNormalizedInbound(value: unknown): Result<NormalizedInbo
   if (!isRecord(value.actor) || !nonEmptyString(value.actor.id)) {
     return { ok: false, error: { code: 'INVALID_ACTOR', field: 'actor' } }
   }
+  const actorExtra = unknownKeys(value.actor, ACTOR_KEYS)
+  if (actorExtra.length > 0) return { ok: false, error: { code: 'UNKNOWN_FIELD', field: `actor.${actorExtra[0]}` } }
   if (typeof value.actor.display_name !== 'string') {
     return { ok: false, error: { code: 'INVALID_ACTOR', field: 'actor.display_name' } }
   }
   if (!isRecord(value.content) || typeof value.content.text !== 'string') {
     return { ok: false, error: { code: 'INVALID_CONTENT', field: 'content' } }
   }
+  const contentExtra = unknownKeys(value.content, CONTENT_KEYS)
+  if (contentExtra.length > 0) return { ok: false, error: { code: 'UNKNOWN_FIELD', field: `content.${contentExtra[0]}` } }
   if (Buffer.byteLength(value.content.text, 'utf8') > NORMALIZED_INBOUND_MAX_BYTES) {
     return { ok: false, error: { code: 'INPUT_TOO_LARGE', field: 'content.text' } }
   }
   if (!isRecord(value.signals)) return { ok: false, error: { code: 'INVALID_SIGNALS', field: 'signals' } }
   const signals = value.signals
+  const signalsExtra = unknownKeys(signals, SIGNALS_KEYS)
+  if (signalsExtra.length > 0) return { ok: false, error: { code: 'UNKNOWN_FIELD', field: `signals.${signalsExtra[0]}` } }
   if (typeof signals.mentioned_bot !== 'boolean' || typeof signals.injected !== 'boolean' ||
       typeof signals.replayed !== 'boolean' ||
       !(signals.reply_to === null || nonEmptyString(signals.reply_to))) {

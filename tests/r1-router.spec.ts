@@ -81,6 +81,15 @@ describe('schema v1 validation', () => {
     expect(result).toMatchObject({ ok: false, error: { code: 'INPUT_TOO_LARGE' } })
   })
 
+  it('rejects unknown fields nested in actor/content/signals', () => {
+    const actor = validateNormalizedInbound({ ...inbound, actor: { id: '10001', display_name: 'Alice', owner: true } })
+    expect(actor).toMatchObject({ ok: false, error: { code: 'UNKNOWN_FIELD', field: 'actor.owner' } })
+    const content = validateNormalizedInbound({ ...inbound, content: { text: 'hi', html: '<b>hi</b>' } })
+    expect(content).toMatchObject({ ok: false, error: { code: 'UNKNOWN_FIELD', field: 'content.html' } })
+    const signals = validateNormalizedInbound({ ...inbound, signals: { ...inbound.signals, trusted: true } })
+    expect(signals).toMatchObject({ ok: false, error: { code: 'UNKNOWN_FIELD', field: 'signals.trusted' } })
+  })
+
   it('accepts auth context only from transport', () => {
     expect(validateAuthContext(auth).ok).toBe(true)
     expect(validateAuthContext({ ...auth, issued_by: 'model' }))
