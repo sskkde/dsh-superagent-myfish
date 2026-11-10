@@ -35,7 +35,9 @@ export async function apply(ctx: Context, config: DeploymentConfig): Promise<voi
         ctx.logger.info('dsh-superagent: qqBridge present without a router seam; channel idle')
         return
       }
-      const configured = config.channelPolicy as { ownerIds?: string[]; allowedGroups?: string[] } | undefined
+      const configured = config.channelPolicy === undefined
+        ? undefined
+        : (config.channelPolicy as unknown as { get(): { ownerIds?: string[]; allowedGroups?: string[] } }).get()
       const policy: ChannelPolicy | undefined = configured === undefined
         ? undefined
         : { owner_ids: [...(configured.ownerIds ?? [])], allowed_groups: [...(configured.allowedGroups ?? [])] }
