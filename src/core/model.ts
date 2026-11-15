@@ -33,6 +33,12 @@ export interface Trigger {
   at: string
   text: string
   channel?: ChannelRef
+  /**
+   * The verified private conversation of the person who asked, set by the trusted source adapter from its own ACL — never
+   * from the message body. An execution task accepted from a group migrates here so task material and its acknowledgement
+   * never go back to the group (R1 §7.1: group execution defaults private).
+   */
+  privateChannel?: ChannelRef
   url?: string
   /** Source-native details for adapters; the core never interprets them. */
   meta: Record<string, unknown>
@@ -214,6 +220,45 @@ export type AssignmentState = 'pending' | 'running' | 'ended'
  * ready (`ready`), a person must act to unblock or recover it (`blocked` or `failed`), or nothing is left to do (`dropped`).
  */
 export type ReportState = 'progress' | 'waiting' | 'ready' | 'blocked' | 'failed' | 'dropped'
+/**
+ * The trusted execution owner a report, a dispatch or an outbound intent must cite (R1 §7.2): the ticket, the Assignment
+ * that holds it, and that Assignment's owner epoch (1-based position in `Ticket.assignments`). A later Assignment or a
+ * handoff changes the epoch, so a late report or intent from the previous owner is refused instead of mutating current state.
+ */
+/** The trusted execution owner of an open ticket: its running Assignment, else the latest; `undefined` without one. */
+export function executionRefOf(ticket: Ticket): ExecutionRef | undefined {
+  const assignment = runningAssignment(ticket) ?? latestAssignment(ticket)
+  if (assignment === undefined) return undefined
+  return { ticketId: ticket.id, assignmentId: assignment.id, ownerEpoch: ticket.assignments.findIndex(item => item.id === assignment.id) + 1 }
+}
+
+export interface ExecutionRef { ticketId: string; assignmentId: string; ownerEpoch: number }
+/**
+ * The trusted execution mode of one Assignment (R3 §3.1): `direct` is the Brain's own bounded execution round
+ * (at most two real dispatches and 10s of tool time for the whole ticket, no Worker Session), and `delegated` is the
+ * classic Worker Session launch. A direct Assignment is never started through the Executor's launch path.
+ */
+export type ExecutionMode = 'direct' | 'delegated'
+/** The durable cumulative task budget of a ticket, kept on the Ticket and never reset by a handoff or restart (R3 §3.1). */
+export interface TaskBudget {
+  /** Real tool dispatches actually reserved, direct and delegated combined. */
+  dispatches: number
+  /** Cumulative measured tool execution time in milliseconds (direct). */
+  toolMs: number
+  /** Cumulative wall time charged to the ticket, including idle gaps (conservative over-count; never reset by a handoff). */
+  wallMs?: number
+  /** When the wall clock was last charged; the next charge adds the elapsed span since this instant. */
+  wallUpdatedAt?: string
+  /** Cumulative model tokens actually reported by the provider; absent while usage is unknown — never written as 0 (R3 §3.1). */
+  tokens?: number
+}
+/** The document an executor submitted with its Report, durable with the Assignment for finalization recovery (R3 §3.2). */
+export interface ReportDocument {
+  kind: 'result' | 'status_only'
+  body: string
+  /** The controlled artifacts the report registers, sealed by the publisher from the ticket workspace. */
+  artifacts: { relative_name: string; mime: string }[]
+}
 /** Binding between a ticket and one executor instance. */
 export interface Assignment {
   id: string
@@ -222,7 +267,17 @@ export interface Assignment {
   startedAt?: string
   endedAt?: string
   endedReason?: string
-  report?: { state: ReportState; summary: string; at: string }
+  report?: { state: ReportState; summary: string; at: string
+    /** The executor's own report revision: strictly increasing within the Assignment (R3 §3.2). */
+    revision?: number
+    /** The input watermark the report was written against: an Input id of the ticket. */
+    watermark?: string
+    /** Effects the executor could not verify (R3 §3.1): a handoff carries them as facts; no owner may redo them blindly. */
+    unresolvedEffects?: string[]
+    /** The document the executor submitted with this report; durable for the ArtifactPort's finalization recovery. */
+    document?: ReportDocument }
+  /** The trusted execution mode (R3 §3.1); absent on legacy assignments, which are Worker-launched. */
+  mode?: ExecutionMode
   /** When Inputs last reached the worker; one at or after `report.at` means the worker has been busy with Inputs since that report. */
   deliveredAt?: string
   /**
@@ -252,9 +307,9 @@ export type TicketInput =
   | { id: string; kind: 'reopen'; decisionId: string; at: string }
   /** A human's message on one of its Threads resumed the ended ticket under its unchanged Mandate. */
   | { id: string; kind: 'resumed'; triggerId: string; at: string }
-  | { id: string; kind: 'text'; text: string; at: string }
+  | { id: string; kind: 'text'; text: string; at: string; deliveredTo?: string }
   /** A fact the main Session gave the ticket from other work: context, which asks for nothing and grants nothing. */
-  | { id: string; kind: 'note'; text: string; at: string }
+  | { id: string; kind: 'note'; text: string; at: string; deliveredTo?: string }
 
 /**
  * How a Policy change bears on a ticket: the rules it was accepted under that changed, with their instruction now, or no
@@ -303,8 +358,24 @@ export interface Ticket {
   origin: { triggerId: string; triggerIds: string[] }
   /** What its Executor chose: its short name, directory and assignment text. */
   execution?: Execution
+  /**
+   * The private target of a task accepted from a group (R1 §7.1): acknowledgements, answers, results and questions go here
+   * instead of the group. Absent for a task a person asked for privately, whose origin channel is already private.
+   */
+  taskChannel?: ChannelRef
   /** The latest failed delivery of an Input to its worker, until a delivery succeeds. */
   delivery?: { error: string; at: string }
+  /**
+   * The durable cumulative task budget (R3 §3.1): reserved dispatches and measured tool time, shared by direct
+   * and delegated execution of this ticket, never reset by a handoff, restart or re-evaluation.
+   */
+  taskBudget?: TaskBudget
+  /**
+   * The ticket's ledger revision (R3 §3.2): bumped by every ledger-level mutation (create, report, handoff, retry,
+   * restart, resume, end) and bound as the task execution round's policy epoch, so a session opened on an older
+   * ledger state cannot keep mutating after the ledger moved.
+   */
+  ledgerRevision?: number
 }
 /**
  * A Thread a ticket follows, by its key: `own` when the ticket opened it, such as its own pull request, and when and how it

@@ -3,6 +3,7 @@ import { afterEach, expect, it, vi } from 'vitest'
 import { CHAT, feishu, startRuntime, type Host } from './fixtures/host.ts'
 import { repliedTo } from '../src/app/links.ts'
 import { inputMessage } from '../src/executor/dsh.ts'
+import { key } from '../src/core/index.ts'
 
 let h: Host | undefined
 afterEach(async () => { await h?.stop(); h = undefined })
@@ -59,7 +60,7 @@ it('leaves a delivered follow-up to its ticket\'s worker: the main Session may s
   // A guest's follow-up stays inferred, so its stop does not stop the work; the main Session cannot route or requeue it.
   const guest = await settle('4', '别做了', 'ou_guest')
   expect(await h!.route({ kind: 'stop', ticket_id: ticket.id, trigger_id: guest })).toMatchObject({ decision: 'ignore' })
-  await expect(h!.route({ kind: 'accept', trigger_id: guest, title: 'More', worktree_name: 'more', acknowledgement: 'ok' }))
+  await expect(h!.route({ kind: 'accept', trigger_id: guest, title: 'More', worktree_name: 'more' }))
     .rejects.toThrow(decides)
   await expect(master('orchestrator_trigger_requeue', { trigger_id: guest })).rejects.toThrow(decides)
   // A person may still send it to Eval from the panel.
@@ -68,18 +69,22 @@ it('leaves a delivered follow-up to its ticket\'s worker: the main Session may s
   expect(h.candidates()).toContain(guest)
   // Alice's follow-ups carry her authority once the worker hands them back: one goes to the other ticket, one becomes new work.
   const attach = await settle('5', '这个其实是另一件事的')
-  await expect(h!.route({ kind: 'attach', ticket_id: other.ticket.id, trigger_id: attach })).rejects.toThrow(decides)
+  // B01: two live tickets on this conversation — attaching the delivered follow-up to the OTHER ticket
+  // is refused at the Router (a model-chosen id never crosses targets), before the Engine runs.
+  await expect(h!.route({ kind: 'attach', ticket_id: other.ticket.id, trigger_id: attach }))
+    .rejects.toThrow(/Attach needs the Router-resolved exact ticket/)
+  // After the handback the trigger is a released free candidate: the Engine's attachable rules take
+  // over and the attach to the other ticket succeeds (R1 handback flow).
   await h.runTool(sessionId, 'orchestrator_trigger_handback', { trigger_id: attach, reason: 'It is about the other request.' })
   expect(await h!.route({ kind: 'attach', ticket_id: other.ticket.id, trigger_id: attach }))
     .toMatchObject({ ticket: expect.objectContaining({ ticket_id: other.ticket.id }) })
   const work = await settle('6', '另外把导出按钮也加上')
-  const request = { trigger_id: work, title: '导出按钮', worktree_name: 'export', acknowledgement: '收到，加导出按钮。' }
+  const request = { trigger_id: work, title: '导出按钮', worktree_name: 'export' }
   await expect(h!.route({ kind: 'accept', ...request })).rejects.toThrow(decides)
-  // The attach subscribed the other ticket to this thread, so its worker decides the message too; it is new work once both
-  // hand it back.
+  // The attach subscribed the other ticket to this thread, but the message continues the ticket whose origin roots the
+  // thread (R1 §7.1: one precise owner, never a copy to every subscriber). Once that worker hands it back it is new work.
+  expect(h!.relays(other.sessionId).some(item => item.trigger_id === work)).toBe(false)
   await h.runTool(sessionId, 'orchestrator_trigger_handback', { trigger_id: work, reason: 'It asks for an export button.' })
-  await expect(h!.route({ kind: 'accept', ...request })).rejects.toThrow(decides)
-  await h.runTool(other.sessionId, 'orchestrator_trigger_handback', { trigger_id: work, reason: 'Not this ticket either.' })
   const accepted = await h!.route({ kind: 'accept', ...request })
   expect(h.runtime.store.tickets.get((accepted.ticket as { ticket_id: string }).ticket_id)!.mandate).toMatchObject({ strength: 'explicit' })
   // A stop on a person's request needs no hand-back.
@@ -208,6 +213,8 @@ it('tells the main Session nothing of a message it attached to an ended ticket, 
   h = await startRuntime()
   const { ticket, sessionId } = await h.acceptedTicket(feishu('1', '@bot 修一下回归'))
   await h.runTool(sessionId, 'orchestrator_report', { state: 'dropped', summary: 'nothing to do' })
+  // B01: the lone resumable (non-human-ended) ticket on this conversation is the Router's exact
+  // resume target for a person's fresh message; the Engine's resume rules then apply.
   const request = feishu('40', '@bot 上次那个改动还要改一下', { root_id: undefined })
   h.runtime.receive(request); await h.runtime.idle()
   await h.route({ kind: 'attach', ticket_id: ticket.id, trigger_id: request.id })
@@ -240,11 +247,11 @@ it('sends a request on a thread a worker follows only for context to Eval, and m
   const request = feishu('10', '@bot 把这里的按钮也改了', { root_id: 'om_9' })
   h.runtime.receive(request)
   await h.runtime.idle()
-  // It is nobody's follow-up: the main Session assesses it, and the worker reads it as context.
+  // It is nobody's follow-up: the main Session assesses it, and the context-followed ticket is not sent a copy (R1 §7.1).
   expect(h.candidates()).toEqual([request.id])
   expect(notices(h)).toEqual([])
-  expect(h.runtime.store.triggers.disposition(request.id)).toMatchObject({ fanout: [ticket.id], context: [ticket.id] })
-  expect(h.relays(sessionId)).toEqual([expect.objectContaining({ trigger_id: request.id, context: true })])
+  expect(h.runtime.store.triggers.disposition(request.id)).toMatchObject({ fanout: [] })
+  expect(h.relays(sessionId)).toEqual([])
 })
 
 it('shows a candidate\'s message as its workers would read it, with the message it answers', async () => {
@@ -261,7 +268,7 @@ it('shows a candidate\'s message as its workers would read it, with the message 
   expect(card).not.toHaveProperty('triggers')
 })
 
-it('keeps a listed member\'s request on a ticket\'s thread to that ticket, so it is not done twice', async () => {
+it('keeps a listed member\'s request on a ticket\'s thread to that ticket, so it is not done twice — R2 关闭旧直发旁路（§8.2/UT18）', async () => {
   h = await startRuntime()
   const { ticket, sessionId } = await h.acceptedTicket(feishu('1', '@bot 修一下设置页保存按钮的文案'))
   h.deliveries.mockClear()
@@ -273,10 +280,13 @@ it('keeps a listed member\'s request on a ticket\'s thread to that ticket, so it
   expect(notices(h)).toEqual([expect.objectContaining({ trigger_id: request.id,
     note: expect.stringContaining('orchestrator_route kind stop') })])
   await expect(h.route({ kind: 'accept', trigger_id: request.id, title: '概览页按钮',
-    worktree_name: 'overview-button', acknowledgement: '收到。' })).rejects.toThrow(/its worker decides whether it belongs there/)
-  // The worker takes it as within its ticket and says so.
-  expect(await h.runTool(sessionId, 'orchestrator_ack', { trigger_id: request.id, text: '收到：概览页的保存按钮也一起改。' }))
-    .toMatchObject({ trigger_id: request.id })
+    worktree_name: 'overview-button' })).rejects.toThrow(/its worker decides whether it belongs there/)
+  // Contract change: the retired model-facing acknowledgement tool is replaced by the Engine's internal reply/Outbox path.
+  const acknowledgement = h.runtime.engine.reply({ purpose: 'acknowledgement', ticketId: ticket.id, triggerId: request.id,
+    text: '收到：概览页的保存按钮也一起改。' })
+  await h.runtime.sendReplies()
+  expect(acknowledgement.id).toBe(key('ack', request.id))
+  expect(h.runtime.store.replyStatus(acknowledgement.id)).toBe('sent')
   expect(h.runtime.store.tickets.list().map(item => item.id)).toEqual([ticket.id])
   expect(h.candidates()).toEqual([])
 })
@@ -290,7 +300,7 @@ it('leaves a follow-up to its ticket\'s worker after the main Session drops the 
   expect(await master('orchestrator_thread_unsubscribe', { thread: THREAD })).toEqual({ removed: true, thread: THREAD })
   // The worker has the message and still decides it, so the main Session cannot open a second ticket for it.
   await expect(h!.route({ kind: 'accept', trigger_id: request.id, title: '导出按钮', worktree_name: 'export',
-    acknowledgement: '收到，加导出按钮。' })).rejects.toThrow(/its worker decides whether it belongs there/)
+    })).rejects.toThrow(/its worker decides whether it belongs there/)
   expect(h.runtime.store.tickets.list().map(item => item.id)).toEqual([ticket.id])
 })
 

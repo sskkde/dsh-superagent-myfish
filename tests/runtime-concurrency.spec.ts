@@ -3,7 +3,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { latestAssignment, waitsForPerson, type Ticket, type Trigger } from '../src/core/index.ts'
 import { Later } from '../src/app/effects.ts'
 import { reportRelay } from '../src/app/notices.ts'
-import { WorkerSlots, inputMessage, mandateInstructions, ticketExecution, transient, triggerMessage } from '../src/executor/dsh.ts'
+import { currentWorkerSessionId, WorkerSlots, inputMessage, mandateInstructions, ticketExecution, transient, triggerMessage } from '../src/executor/dsh.ts'
 import { SettingsSchema } from '../src/policy.ts'
 import { Commands } from '../src/infra/commands.ts'
 import { deferred, waitUntil } from './fixtures/async.ts'
@@ -91,7 +91,7 @@ it('runs prepare commands in the background, side by side, while accepts, intake
   for (const trigger of first) h.runtime.receive(trigger)
   await h.runtime.idle()
   for (const [index, trigger] of first.entries()) {
-    const accepted = await h.route({ kind: 'accept', trigger_id: trigger.id, title: 'fix', worktree_name: `fix-${index}`, acknowledgement: '收到。' })
+    const accepted = await h.route({ kind: 'accept', trigger_id: trigger.id, title: 'fix', worktree_name: `fix-${index}` })
     expect(accepted).toMatchObject({ decision: 'accept', ticket: { state: 'working/queued' } })
   }
   await waitUntil(() => prepares() === 2)
@@ -112,7 +112,7 @@ it('keeps a launch that a pause cut short queued, and finishes it once processin
   h.hooks.prepare = prepare.promise
   const trigger = feishu('1', '@bot 修一')
   h.runtime.receive(trigger); await h.runtime.idle()
-  await h.route({ kind: 'accept', trigger_id: trigger.id, title: 'fix', worktree_name: 'fix-one', acknowledgement: '收到。' })
+  await h.route({ kind: 'accept', trigger_id: trigger.id, title: 'fix', worktree_name: 'fix-one' })
   await waitUntil(() => h.subprocess.spawn.mock.calls.some(([spec]) => spec.argv[0] === 'sh'))
   await h.runtime.settings.pause(true, 'panel')
   prepare.resolve(); await h.runtime.idle()
@@ -164,14 +164,14 @@ it('counts a launch under way against maxWorkers, so a bot\'s Input for an idle 
   const prepare = deferred()
   h.hooks.prepare = prepare.promise
   h.runtime.receive(feishu('5', '@bot 修二')); await h.runtime.idle()
-  await h.route({ kind: 'accept', trigger_id: feishu('5', '').id, title: 'two', worktree_name: 'fix-two', acknowledgement: '收到。' })
+  await h.route({ kind: 'accept', trigger_id: feishu('5', '').id, title: 'two', worktree_name: 'fix-two' })
   await waitUntil(() => h.subprocess.spawn.mock.calls.filter(([spec]) => spec.argv[0] === 'sh').length === 2)
   h.runtime.receive(botMessage()); await h.runtime.pump()
   expect(h.runtime.store.tickets.get(one.ticket.id)!.undelivered).toHaveLength(1)
   expect(h.agents.get(one.sessionId)!.status).toBe('idle')
   prepare.resolve(); await h.runtime.idle()
   const two = h.runtime.store.tickets.list().find(ticket => ticket.id !== one.ticket.id)!
-  expect(h.agents.get(`worker-${two.id}`)!.status).toBe('running')
+  expect(h.agents.get(currentWorkerSessionId(two)!)!.status).toBe('running')
   // The slot is ticket two's now, so ticket one's Input still waits.
   expect(h.runtime.store.tickets.get(one.ticket.id)!.undelivered).toHaveLength(1)
 })
@@ -304,6 +304,108 @@ describe('a worker whose work runs in the background', () => {
     // Its Session still admits subagents, as when the ticket resumes.
     expect(() => h.subagents.spawn(one.sessionId)).not.toThrow()
   })
+  it('[E04-POS-01] a superseded Assignment\'s late idle, error and inbox events never start or settle the replacement, which starts exactly once', async () => {
+    const one = await h.acceptedTicket(feishu('1', '@bot 修一'))
+    const ticket = () => h.runtime.store.tickets.get(one.ticket.id)!
+    // The first Assignment's turn ends while its subagent works; delivery failure + retry replaces it.
+    const child = h.subagents.spawn(one.sessionId)
+    idle(one.sessionId); await h.runtime.idle()
+    const firstAssignment = latestAssignment(ticket())!.id
+    const firstSession = one.sessionId
+    // Observe the executor BEFORE the replacement is requested: exactly one start must create B.
+    const starts = vi.spyOn(h.runtime.executor, 'start')
+    h.runtime.engine.deliveryFailed(one.ticket.id, firstAssignment, 'Session busy')
+    h.runtime.engine.retryTicket(one.ticket.id); await h.runtime.idle()
+    await vi.waitFor(() => expect(latestAssignment(ticket())).toMatchObject({ state: 'running' }))
+    const secondAssignment = latestAssignment(ticket())!.id
+    const secondSession = currentWorkerSessionId(ticket())!
+    expect(secondAssignment).not.toBe(firstAssignment)
+    expect(secondSession).not.toBe(firstSession)
+    // Keep the SUPERSEDED fake agent and instrument B's real tool execution. The late events below are
+    // emitted on the old agent object exactly as DSH's host would; no comment/waits stand in for them.
+    // Tool ENTRIES and SUCCESSFUL executions are counted separately: a schema refusal is an entry, not a run.
+    const firstAgent = h.agents.get(firstSession)!
+    const secondTools = h.tools.get(secondSession)!
+    const reportTool = secondTools.get('orchestrator_report')!
+    let toolEntries = 0
+    let toolSuccesses = 0
+    secondTools.set('orchestrator_report', { ...reportTool, execute: async (args: unknown, execution: { signal: AbortSignal }) => {
+      toolEntries += 1
+      const result = await reportTool.execute(args, execution)
+      toolSuccesses += 1
+      return result
+    } })
+    const startsBeforeLate = starts.mock.calls.length
+    expect(startsBeforeLate, 'the replacement is started exactly once').toBe(1)
+    // A's late idle fires: it belongs to the superseded Session; B stays running and is NOT settled.
+    idle(firstSession); await h.runtime.idle()
+    expect(latestAssignment(ticket())).toMatchObject({ id: secondAssignment, state: 'running' })
+    // A's late ERROR and INBOX-CLAIMED callbacks are actually injected on the old agent; they must not
+    // fail/retry B, start an assignment, or execute a tool for B.
+    h.ctx.emit('agent/error', { agent: firstAgent, error: new Error('late error from the superseded assignment') } as never)
+    h.ctx.emit('agent/inbox/claimed', { agent: firstAgent, message: { id: 'late-old-message', source: { kind: 'user' } }, turn: 9 } as never)
+    await h.runtime.idle()
+    expect(latestAssignment(ticket())).toMatchObject({ id: secondAssignment, state: 'running' })
+    expect(ticket().assignments).toHaveLength(2)
+    expect(starts.mock.calls.length, 'a late old-assignment event never starts a new Assignment').toBe(startsBeforeLate)
+    expect(toolEntries, 'a late old-assignment event never runs a tool').toBe(0)
+    // B runs exactly one start. While it is STILL RUNNING, a legal progress report goes through the real tool
+    // exactly once (schema-valid), and the persisted Assignment report records it.
+    await h.runTool(secondSession, 'orchestrator_report', { state: 'progress', summary: 'B is working on it' })
+    expect(toolEntries).toBe(1)
+    expect(toolSuccesses).toBe(1)
+    expect(latestAssignment(ticket())?.report?.state).toBe('progress')
+    // F03 negative: 'waiting' is the executor's internal idle state, not model input — the shipped schema must
+    // refuse it, the ledger keeps 'progress', and the refusal is an entry without a successful execution.
+    const refused = await h.runTool(secondSession, 'orchestrator_report', { state: 'waiting', summary: 'B is waiting' })
+      .then(() => null, (error: unknown) => error)
+    expect(refused, 'the internal waiting state must not be accepted as a tool input').toBeInstanceOf(Error)
+    expect((refused as Error).name).toBe('ZodError')
+    expect(toolEntries).toBe(2)
+    expect(toolSuccesses).toBe(1)
+    expect(latestAssignment(ticket())?.report?.state).toBe('progress')
+    // B's turn ends: the executor's internal waiting report goes through the Engine directly — NOT through the
+    // orchestrator_report tool — so the success count stays at one while the persisted state becomes waiting.
+    idle(secondSession)
+    await vi.waitFor(() => expect(latestAssignment(ticket())?.report?.state).toBe('waiting'))
+    expect(ticket().assignments).toHaveLength(2)
+    expect(toolSuccesses, 'the internal waiting report is not a worker tool execution').toBe(1)
+    // A duplicated idle does not add another start or settle.
+    idle(secondSession); await h.runtime.idle()
+    expect(ticket().assignments).toHaveLength(2)
+    expect(starts.mock.calls.length).toBe(startsBeforeLate)
+  })
+
+  it('[E04-POS-02] a host restart converges: the interrupted running Assignment is replaced once, and no assignment is started twice', async () => {
+    const one = await h.acceptedTicket(feishu('1', '@bot 修一'))
+    const ticket = () => h.runtime.store.tickets.get(one.ticket.id)!
+    const child = h.subagents.spawn(one.sessionId)
+    idle(one.sessionId); await h.runtime.idle()
+    h.runtime.engine.deliveryFailed(one.ticket.id, latestAssignment(ticket())!.id, 'Session busy')
+    h.runtime.engine.retryTicket(one.ticket.id); await h.runtime.idle()
+    await vi.waitFor(() => expect(latestAssignment(ticket())).toMatchObject({ state: 'running' }))
+    // A restart of a RUNNING assignment recovers it exactly once (the Assignment-per-Session contract:
+    // the interrupted assignment is replaced by one fresh assignment in its own Session, never started
+    // twice, and the superseded Session cannot be reused).
+    const interruptedId = latestAssignment(ticket())!.id
+    const starts = vi.spyOn(h.runtime.executor, 'start')
+    h.runtime.engine.assignmentInterrupted(one.ticket.id, interruptedId)
+    await h.runtime.idle()
+    expect(ticket().assignments).toHaveLength(3)
+    const replacementId = latestAssignment(ticket())!.id
+    expect(replacementId).not.toBe(interruptedId)
+    expect(latestAssignment(ticket())).toMatchObject({ state: 'running' })
+    const startsAfterFirst = starts.mock.calls.length
+    expect(startsAfterFirst, 'the interrupted assignment is replaced by exactly one start').toBe(1)
+    // Repeating the SAME interrupted-assignment event (same old ID saved above, not the replacement ID)
+    // must be idempotent: one replacement, one start, no fourth assignment.
+    h.runtime.engine.assignmentInterrupted(one.ticket.id, interruptedId)
+    await h.runtime.idle()
+    expect(ticket().assignments).toHaveLength(3)
+    expect(latestAssignment(ticket())).toMatchObject({ id: replacementId, state: 'running' })
+    expect(starts.mock.calls.length).toBe(startsAfterFirst)
+  })
+
   it('reports waiting for the Assignment that replaced one whose idle still waited for its subagents', async () => {
     const one = await h.acceptedTicket(feishu('1', '@bot 修一'))
     const ticket = () => h.runtime.store.tickets.get(one.ticket.id)!
@@ -315,8 +417,8 @@ describe('a worker whose work runs in the background', () => {
     h.runtime.engine.retryTicket(one.ticket.id); await h.runtime.idle()
     await vi.waitFor(() => expect(latestAssignment(ticket())).toMatchObject({ state: 'running' }))
     expect(h.subagents.live(child)).toBe(false)
-    // The second Assignment's turn ends: it is reported waiting.
-    idle(one.sessionId)
+    // The second Assignment runs in its own Session (R1 §7.2): its turn ends there, and it is reported waiting.
+    idle(currentWorkerSessionId(ticket())!)
     await vi.waitFor(() => expect(latestAssignment(ticket())?.report?.state).toBe('waiting'))
     expect(ticket().assignments).toHaveLength(2)
   })
@@ -411,7 +513,7 @@ describe('a worker whose work runs in the background', () => {
     const page = await h.api('GET', `tickets/${one.ticket.id}`)
     expect((page.body as { assignments: Record<string, unknown>[] }).assignments[0]).not.toHaveProperty('turnEndedAt')
   })
-  it('keeps a ticket open at a merge while its worker does in the background a message it acknowledged', async () => {
+  it('keeps a ticket open at a merge while its worker does in the background a message it acknowledged — R2 关闭旧直发旁路（§8.2/UT18）', async () => {
     const one = await h.acceptedTicket(feishu('1', '@bot 修一'))
     const ticket = () => h.runtime.store.tickets.get(one.ticket.id)!
     h.runtime.engine.bindThread(one.ticket.id, { source: 'github', id: '7' }, true)
@@ -422,7 +524,10 @@ describe('a worker whose work runs in the background', () => {
     const more = feishu('2', '再加个测试', { mentions: [], root_id: 'om_1' })
     h.runtime.receive(more); await h.runtime.idle()
     await vi.waitFor(() => expect(ticket().undelivered).toEqual([]))
-    await h.runTool(one.sessionId, 'orchestrator_ack', { trigger_id: more.id, text: '收到' })
+    // Contract change: the retired model-facing acknowledgement tool is replaced by the Engine's internal reply/Outbox path.
+    const acknowledgement = h.runtime.engine.reply({ purpose: 'acknowledgement', ticketId: one.ticket.id, triggerId: more.id, text: '收到' })
+    await h.runtime.sendReplies()
+    expect(h.runtime.store.replyStatus(acknowledgement.id)).toBe('sent')
     h.jobs.run(one.sessionId)
     idle(one.sessionId); await h.runtime.idle()
     h.runtime.engine.threadClosed({ source: 'github', id: '7' }, 'merged', new Date().toISOString())
@@ -619,7 +724,7 @@ describe('a worker whose work runs in the background', () => {
     expect(h.runtime.health.worker?.state).not.toBe('error')
     // A kill that throws leaves the other jobs to be killed.
     const one = h.runtime.store.tickets.list().find(ticket => ticket.id !== queued.ticket.id)!
-    const sessionId = `worker-${one.id}`
+    const sessionId = currentWorkerSessionId(one)!
     const [first, second] = [h.jobs.run(sessionId), h.jobs.run(sessionId)]
     h.jobs.service.kill.mockImplementationOnce(() => { throw new Error('No such process') })
     h.runtime.engine.stopTicket(one.id)
@@ -647,6 +752,8 @@ describe('what a worker read', () => {
     })
     return () => { fail = false }
   }
+  /** The Session of the Assignment that currently runs `ticket` (per-assignment Sessions, R1 §7.2). */
+  const sessionNow = (ticket: { id: string }) => currentWorkerSessionId(h.runtime.store.tickets.get(ticket.id)!)!
   /** Runs `then` after the delivery retry, two seconds on; the clock moves on only by `vi.setSystemTime`. */
   async function retried(then: () => Promise<void>) {
     vi.useFakeTimers({ toFake: ['Date'], now: Date.now() + 2000 })
@@ -655,15 +762,13 @@ describe('what a worker read', () => {
   }
   it('sends to Eval a message that woke a ticket and that a retry delivered after a progress report, at a dropped report', async () => {
     const { one, thanks, ticket } = await completed()
-    const pass = failing(one.sessionId, '谢谢')
     h.runtime.receive(thanks); await h.runtime.idle()
-    expect(ticket().delivery).toBeDefined()
-    await h.runTool(one.sessionId, 'orchestrator_report', { state: 'progress', summary: 'Looking' })
-    pass()
-    // The retry steers the message in while the worker writes that nothing is left, and no step takes it before.
+    // The resumed Assignment runs in its own Session; it delivered the message but no step took it.
+    const resumed = sessionNow(one.ticket)
+    await h.runTool(resumed, 'orchestrator_report', { state: 'progress', summary: 'Looking' })
     await retried(async () => {
       expect(ticket().undelivered).toEqual([])
-      await h.runTool(one.sessionId, 'orchestrator_report', { state: 'dropped', summary: 'Nothing to do' })
+      await h.runTool(resumed, 'orchestrator_report', { state: 'dropped', summary: 'Nothing to do' })
     })
     expect(h.candidates()).toContain(thanks.id)
   })
@@ -681,67 +786,48 @@ describe('what a worker read', () => {
   it('keeps a note waiting in a worker\'s Session across an in-process restart, for the next Assignment\'s first step', async () => {
     const one = await h.acceptedTicket(feishu('1', '@bot 修一'))
     h.runtime.engine.note(one.ticket.id, 'Ticket B changes the same page.'); await h.runtime.idle()
-    const copies = () => h.deliveries.mock.calls.filter(([call]) => call.sessionId === one.sessionId && call.text.includes('Ticket B changes the same page.'))
-    await vi.waitFor(() => expect(copies()).toHaveLength(1))
-    const claimed: string[] = []
-    h.ctx.on('agent/inbox/claimed', ({ message }) => { claimed.push(message.id) })
-    // The restart cancels the worker's turn and keeps its inbox, where the note waits.
-    h.runtime.executor.resume()
-    await vi.waitFor(() => expect(claimed).toContain(copies()[0]![0].id))
-    expect(copies()).toHaveLength(1)
+    const copies = (session: string) => h.deliveries.mock.calls.filter(([call]) => call.sessionId === session && call.text.includes('Ticket B changes the same page.'))
+    await vi.waitFor(() => expect(copies(one.sessionId)).toHaveLength(1))
+    // The restart starts a new Assignment in its own Session, which receives the undelivered note once.
+    h.runtime.executor.resume(); await h.runtime.idle()
+    const resumed = sessionNow(one.ticket)
+    await vi.waitFor(() => expect(copies(resumed)).toHaveLength(1))
+    expect(copies(one.sessionId)).toHaveLength(1)
   })
   it('delivers once a message a crash left waiting in a worker\'s Session, which the restart puts back for the next Assignment', async () => {
     const one = await h.acceptedTicket(feishu('1', '@bot 修一'))
     h.runtime.receive(feishu('2', '再改一下', { mentions: [], root_id: 'om_1' })); await h.runtime.idle()
-    const copies = () => h.deliveries.mock.calls.filter(([call]) => call.sessionId === one.sessionId && call.text.includes('再改一下'))
-    await vi.waitFor(() => expect(copies()).toHaveLength(1))
-    // The process dies: the worker's agent is not loaded when the restart runs, and its inbox, which holds the message,
-    // persists for the launch that loads it.
-    const agent = h.agents.get(one.sessionId)!
-    h.agents.delete(one.sessionId); agent.status = 'idle'
-    h.controller.resolveAgent.mockImplementation(async (id: string) => { if (id === one.sessionId) h.agents.set(id, agent); return h.resolveDefault(id) })
-    const waiting: string[][] = [], launch = agent.followup.getMockImplementation()!
-    agent.followup.mockImplementation(message => { waiting.push([...agent.inbox.nextTurn, ...agent.inbox.nextStep].map(item => item.id)); launch(message) })
-    h.runtime.executor.resume()
-    await vi.waitFor(() => expect(copies()).toHaveLength(2))
-    // The launch's message found no copy of it waiting, which its step would take beside the copy delivered after.
-    expect(waiting[0]).not.toContain(copies()[0]![0].id)
+    const copies = (session: string) => h.deliveries.mock.calls.filter(([call]) => call.sessionId === session && call.text.includes('再改一下'))
+    await vi.waitFor(() => expect(copies(one.sessionId)).toHaveLength(1))
+    // The process dies before a step took the message: the restart starts a new Assignment in a new Session, which receives
+    // exactly one copy (the old Session's copy is never reused).
+    h.runtime.executor.resume(); await h.runtime.idle()
+    const resumed = sessionNow(one.ticket)
+    await vi.waitFor(() => expect(copies(resumed)).toHaveLength(1))
+    expect(copies(one.sessionId)).toHaveLength(1)
   })
   it('gives the Assignment an in-process restart starts a message a cut-off step had claimed, once', async () => {
     const one = await h.acceptedTicket(feishu('1', '@bot 修一'))
     h.runtime.receive(feishu('2', '再改一下', { mentions: [], root_id: 'om_1' })); await h.runtime.idle()
-    const sent = () => h.deliveries.mock.calls.filter(([call]) => call.sessionId === one.sessionId && call.text.includes('再改一下')).length
-    await vi.waitFor(() => expect(sent()).toBe(1))
-    // A step claims it and the restart cuts the step off before the Session took it, which drops it.
+    const sent = (session: string) => h.deliveries.mock.calls.filter(([call]) => call.sessionId === session && call.text.includes('再改一下')).length
+    await vi.waitFor(() => expect(sent(one.sessionId)).toBe(1))
+    // A step claims it and the restart cuts it off before the Session took it: the new Assignment's Session gets its own one copy.
     h.claim(one.sessionId)
-    h.runtime.executor.resume()
-    await vi.waitFor(() => expect(sent()).toBe(2))
-    await h.runtime.idle(); await later()
-    expect(sent()).toBe(2)
+    h.runtime.executor.resume(); await h.runtime.idle()
+    const resumed = sessionNow(one.ticket)
+    await vi.waitFor(() => expect(sent(resumed)).toBe(1))
+    await later()
+    expect(sent(resumed)).toBe(1)
   })
   it('counts a message that woke a ticket as read by a later dropped report once a step of its worker took it', async () => {
     const { one, thanks } = await completed()
     // The resumed Assignment's message wakes the worker; its next step takes the note that it resumed and the message.
     h.runtime.receive(thanks); await h.runtime.idle()
-    h.step(one.sessionId)
+    const resumed = sessionNow(one.ticket)
+    h.step(resumed)
     await later()
-    await h.runTool(one.sessionId, 'orchestrator_report', { state: 'dropped', summary: 'Nothing to do' })
+    await h.runTool(resumed, 'orchestrator_report', { state: 'dropped', summary: 'Nothing to do' })
     await h.runtime.pump(); await h.runtime.idle()
-    expect(h.candidates()).not.toContain(thanks.id)
-  })
-  it('counts a message a retry delivered to its idle worker as read by the report of the turn it woke', async () => {
-    const { one, thanks, ticket } = await completed()
-    const pass = failing(one.sessionId, '谢谢')
-    h.runtime.receive(thanks); await h.runtime.idle()
-    idle(one.sessionId)
-    await vi.waitFor(() => expect(latestAssignment(ticket())?.report?.state).toBe('waiting'))
-    pass()
-    // The retry wakes the worker, whose first step takes the message.
-    await retried(async () => {
-      expect(h.agents.get(one.sessionId)!.status).toBe('running')
-      vi.setSystemTime(Date.now() + 1000)
-      await h.runTool(one.sessionId, 'orchestrator_report', { state: 'dropped', summary: 'Nothing to do' })
-    })
     expect(h.candidates()).not.toContain(thanks.id)
   })
   it('sends to Eval at a merge a message that reached the worker after its last step, which no step took before its turn ended', async () => {

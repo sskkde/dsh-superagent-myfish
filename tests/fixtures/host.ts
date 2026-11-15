@@ -9,6 +9,7 @@ import { join } from 'node:path'
 import { vi, type Mock } from 'vitest'
 import type { UserMessage } from '@deepseek-ai/dsh-llm'
 import { Runtime } from '../../src/app/runtime.ts'
+import { currentWorkerSessionId } from '../../src/executor/dsh.ts'
 import { Store } from '../../src/app/store.ts'
 import { SettingsSchema } from '../../src/policy.ts'
 import { feishuKind, feishuTrigger } from '../../src/sources/feishu.ts'
@@ -131,9 +132,13 @@ export function subagentRuntime(agents: Map<string, FakeAgent>) {
   return { service, settle, spawn, live: (id: string) => !!children.get(id)?.live }
 }
 
-/** @param seed - writes to the database before the Runtime opens it, such as records an earlier version stored. */
-export async function startRuntime(seed?: (store: Store) => void) {
-  const directory = mkdtempSync(join(tmpdir(), 'orchestrator-host-'))
+/**
+ * @param seed - writes to the database before the Runtime opens it, such as records an earlier version stored.
+ * @param options.directory - reuse an existing state directory (a real restart); otherwise a fresh temp directory.
+ * @param options.keep - leave the directory on stop, so a later `startRuntime` can reopen the same SQLite/Runtime.
+ */
+export async function startRuntime(seed?: (store: Store) => void, options: { directory?: string; keep?: boolean } = {}) {
+  const directory = options.directory ?? mkdtempSync(join(tmpdir(), 'orchestrator-host-'))
   const AGENT = join(directory, 'agent-gh'), BOT = join(directory, 'lark-bot')
   const repository = { default_branch: 'master', permissions: { push: true } }
   vi.spyOn(Commands.prototype, 'gh').mockImplementation(async args => args[1] === 'user' ? { login: 'agent-bot' } : repository)
@@ -167,10 +172,9 @@ export async function startRuntime(seed?: (store: Store) => void) {
   const deliveries = vi.fn<(request: Delivery) => void>()
   let http!: HttpHandler
   const resolveDefault = async (id: string) => agents.has(id) ? { agent: agents.get(id) } : { error: { code: 'session/not-found' } }
-  const controller = {
-    create: vi.fn(async ({ sessionId }: { sessionId: string }) => {
-      if (agents.has(sessionId)) return
-      const agentCtx = new Context()
+  // Builds one fake Session without publishing it, so `agents.create` can run `setup` before it resolves (RC2 order).
+  const buildSession = (sessionId: string) => {
+    const agentCtx = new Context()
       const sessionTools = new Map<string, RegisteredTool>()
       tools.set(sessionId, sessionTools)
       const register = (tool: RegisteredTool) => { sessionTools.set(tool.name, tool); return () => sessionTools.delete(tool.name) }
@@ -224,10 +228,16 @@ export async function startRuntime(seed?: (store: Store) => void) {
           ctx.emit('agent/status', { agent, status: 'idle' } as never)
         })
       })
-      agents.set(sessionId, { id: sessionId, ctx: agentCtx, inbox, followup: deliver('queue'), steer: deliver('steer'), inject: vi.fn(), session, cancel,
-        get status() { return status }, set status(next: string) { status = next; if (next === 'idle') for (const wake of idle.splice(0)) wake() },
-        // Once its turn ended, as DSH's does.
-        whenIdle: () => status === 'idle' ? Promise.resolve() : new Promise<void>(resolve => { idle.push(resolve) }) } as never)
+    const agent = { id: sessionId, ctx: agentCtx, inbox, followup: deliver('queue'), steer: deliver('steer'), inject: vi.fn(), session, cancel,
+      get status() { return status }, set status(next: string) { status = next; if (next === 'idle') for (const wake of idle.splice(0)) wake() },
+      // Once its turn ended, as DSH's does.
+      whenIdle: () => status === 'idle' ? Promise.resolve() : new Promise<void>(resolve => { idle.push(resolve) }) }
+    return agent
+  }
+  const controller = {
+    create: vi.fn(async ({ sessionId }: { sessionId: string }) => {
+      if (agents.has(sessionId)) return
+      agents.set(sessionId, buildSession(sessionId) as never)
     }),
     selectModel: vi.fn(async () => {}), resolveAgent: vi.fn(resolveDefault), rename: vi.fn(async () => {}),
     prompt: vi.fn(() => { throw new Error('Plugin delivery must not use user RPC') }),
@@ -236,6 +246,16 @@ export async function startRuntime(seed?: (store: Store) => void) {
   const reader = { read: async () => ({ events: [] }), [Symbol.asyncDispose]: async () => {} }
   const persistence = { flush: vi.fn(async () => {}), open: vi.fn(async () => reader) }
   const webServer = { host: '127.0.0.1', port: 3082, register: (route: { handler: HttpHandler }) => { http = route.handler; return () => {} } }
+  // R2 §8.2 contract change: production `Sessions.ensure` only creates through `ctx.agents.create({setup})`, so the fake
+  // implements that API (setup completes before publish) instead of the removed controller fallback.
+  ;(agents as unknown as { create: unknown }).create = async ({ sessionId, setup }: {
+    sessionId: string; setup: (agentCtx: Context, agent: unknown) => Promise<void>
+  }) => {
+    const agent = buildSession(sessionId)
+    await setup(agent.ctx, agent)
+    agents.set(sessionId, agent as never)
+    return { agent, dispose: async () => {} }
+  }
   const jobs = jobRegistry(id => agents.get(id))
   const subagents = subagentRuntime(agents)
   const services = { agents, llm: { resolveCallConfig: vi.fn(async (value: unknown) => value) }, sessionController: controller,
@@ -276,10 +296,10 @@ export async function startRuntime(seed?: (store: Store) => void) {
   async function acceptedTicket(trigger: Trigger) {
     runtime.receive(trigger)
     await runtime.idle()
-    const result = await route({ kind: 'accept', trigger_id: trigger.id, title: `Fix ${trigger.id}`, worktree_name: 'fix-regression', acknowledgement: '收到，修复回归。' })
+    const result = await route({ kind: 'accept', trigger_id: trigger.id, title: `Fix ${trigger.id}`, worktree_name: 'fix-regression' })
     await runtime.idle()
     const ticket = runtime.store.tickets.get((result.ticket as { ticket_id: string }).ticket_id)!
-    return { trigger, ticket, sessionId: `worker-${ticket.id}` }
+    return { trigger, ticket, sessionId: currentWorkerSessionId(ticket)! }
   }
   async function api(method: string, path: string, json?: unknown) {
     let status = 0, text = ''
@@ -288,12 +308,14 @@ export async function startRuntime(seed?: (store: Store) => void) {
     await http(req, { writeHead: (code: number) => { status = code }, end: (data: string) => { text = data } })
     return { status, body: JSON.parse(text) as Record<string, unknown> }
   }
-  async function stop() { await runtime.stop(); vi.restoreAllMocks(); rmSync(directory, { recursive: true, force: true }) }
+  async function stop() { await runtime.stop(); vi.restoreAllMocks(); if (!options.keep) rmSync(directory, { recursive: true, force: true }) }
   /** The Session's model takes its next step, which takes the messages steered in since its last. */
   const step = (sessionId: string) => { steps.get(sessionId)!() }
   /** A step of the worker claims what waits for it, and is cut off before the Session took it. */
   const claim = (sessionId: string) => { claims.get(sessionId)!() }
-  return { runtime, ctx, directory, agents, tools, deliveries, relays, candidates, runTool, route, acceptedTicket, api, controller, subprocess, hooks, resolveDefault, stop,
+  /** The session of the Assignment that currently runs `ticket` (R1 §7.2: one session per assignment). */
+  const acceptedSession = (ticket: Trigger extends never ? never : Parameters<typeof currentWorkerSessionId>[0]) => currentWorkerSessionId(ticket)!
+  return { runtime, ctx, directory, agents, tools, deliveries, relays, candidates, runTool, route, acceptedTicket, acceptedSession, api, controller, subprocess, hooks, resolveDefault, stop,
     jobs, subagents, step, claim }
 }
 export type Host = Awaited<ReturnType<typeof startRuntime>>

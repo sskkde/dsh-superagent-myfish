@@ -1,13 +1,13 @@
 /** Lifecycle, prompt/tool/skill decoration, message delivery, and budget retry tracking for orchestrator and worker DSH sessions. */
 import type { Context } from '@deepseek-ai/cordis'
-import type { Agent } from '@deepseek-ai/dsh-agent'
+import type { Agent, AgentHandle } from '@deepseek-ai/dsh-agent'
 import type { MessageId } from '@deepseek-ai/dsh-llm'
 import { scopeParentOf } from '@deepseek-ai/dsh-scope'
 import type { SessionId } from '@deepseek-ai/dsh-session'
 import { dirname } from 'node:path'
 import { z } from 'zod'
-import { key, liveTicket, type Ticket } from '../core/index.ts'
-import { mandateInstructions, ticketOfSession } from '../executor/dsh.ts'
+import { key, liveTicket, type ExecutionRef, type Ticket } from '../core/index.ts'
+import { assignmentOfSession, mandateInstructions, ticketOfSession } from '../executor/dsh.ts'
 import type { HealthEntry } from '../infra/health.ts'
 import { AgentDelivery, messageId } from './delivery.ts'
 import type { Effects } from './effects.ts'
@@ -34,8 +34,17 @@ export interface SessionsHost {
   closing(): boolean
   /** Execution environment variables for `ticket`, rendered into its worker's system prompt. */
   environment(ticket: Ticket): Variable[]
-  /** Tools to register on the main Session (`ticket === undefined`) or on `ticket`'s worker Session. */
-  tools(agent: Agent, ticket?: Ticket): Tool[]
+  /**
+   * Tools to register on the main Session (`ticket === undefined`) or on `ticket`'s worker Session. `execution` is the
+   * Assignment that Session was opened for, which the worker's tools cite on every report (R1 §7.2).
+   */
+  tools(agent: Agent, ticket?: Ticket, execution?: ExecutionRef): Tool[]
+  /**
+   * R3 §3.1: the delegated task budget guard of one real worker dispatch, evaluated on EVERY tool call against the
+   * ticket's durable budget. A refusal string blocks the call; absent means the host has no budget ledger and the
+   * call proceeds (tests and hosts without an executor budget).
+   */
+  budgetRefusal?(ticketId: string, tool: string): string | undefined
 }
 
 /**
@@ -53,36 +62,27 @@ declare module '@deepseek-ai/cordis' {
   }
 }
 /**
- * The DSH tools an Executor Session works with: files, search, the shell and its jobs, the web, skills, its todo list and
- * subagents. It gets no other tool the profile has, whenever it was registered: none that asks or shows a person something,
- * changes the profile, schedules work or starts goals outside the worker slots, the pause and a person's hold, starts or
- * messages other Sessions, or edits documents.
+ * The DSH tools an Executor Session works with: read-only local file access, skills and its todo list. It gets no other
+ * tool the profile has, whenever it was registered: none that writes or edits files, reaches the network (`web_search`/
+ * `web_fetch`), runs a shell, asks or shows a person something, changes the profile, schedules work or starts goals outside
+ * the worker slots, starts or messages other Sessions, spawns subagents, or edits documents. 未验证能力默认关闭
+ * （§8.3/UT19）：web/subagent/写类工具需要后续批次的 scoped grant 与已验证 guard 才能单独启用。
  */
-const WORK_TOOLS = ['read', 'write', 'edit', 'read_image', 'glob', 'grep', 'bash', 'pwsh', 'job_output', 'job_list', 'job_kill', 'web_search',
-  'web_fetch', 'skill', 'todo_write', 'subagent', 'list_subagent_models', 'send_message', 'list_agents', 'interrupt_agent']
-/** What the main Session is told when it would wait: what it waits for comes to it, and a waiting step holds back the next. */
-const NO_WAIT = 'Reports, follow_up notices, new candidates and a background job\'s end with its output arrive by themselves as messages; '
-  + 'end the turn instead of waiting for them.'
-/** What a main Session under `standard` is told when its command would wait the shell's default. */
-const DEFAULT_WAIT = 'This shell waits up to 60 seconds by default: pass timeoutMs of at most 30000, or run_in_background, '
-  + 'as a waiting step holds back new candidates.'
-/** `sleep` at a command position: the start, after ; & | ( { ! ` or a newline, or after a keyword or a command that runs it. */
-const SLEEP = /(?:^|[;&|({!`\n]|\b(?:do|then|else|elif|if|while|until|time|exec|nohup|command|env)\s)\s*(?:\S*\/)?sleep\b/
-/**
- * The main Session's guard: it refuses a bash command that runs sleep or asks to hold the step longer than 30 seconds, and a
- * job wait longer than 5 seconds. Under `standard`, as a main Session created before the router preset runs, the shell holds
- * a command 60 seconds and a job wait lasts 30 seconds by default, so a command needs a timeout or the background, and a
- * job wait its timeout; the router preset ends both after 5 seconds.
- */
-function noWait({ name, arguments: input }: { name: string; arguments: unknown }, routed: () => boolean): string | undefined {
-  const args = (input ?? {}) as { command?: unknown; timeoutMs?: unknown; run_in_background?: unknown; wait?: unknown; timeout_ms?: unknown }
-  if (name === 'bash') {
-    const sleeps = typeof args.command === 'string' && SLEEP.test(args.command)
-    if (sleeps || typeof args.timeoutMs === 'number' && args.timeoutMs > 30_000) return NO_WAIT
-    if (args.timeoutMs === undefined && args.run_in_background !== true && !routed()) return DEFAULT_WAIT
-  }
-  if (name === 'job_output' && args.wait === true && (typeof args.timeout_ms === 'number' ? args.timeout_ms > 5_000 : !routed())) return NO_WAIT
-  return undefined
+const WORK_TOOLS = ['read', 'read_image', 'glob', 'grep', 'skill', 'todo_write']
+
+/** Explicit local tool surface for role sessions; unknown tools fail closed rather than bypassing inherited-scope restrictions. */
+export const ALLOWED_LOCAL_TOOLS = Object.freeze([
+  'orchestrator_read', 'orchestrator_route', 'orchestrator_ticket_retry', 'orchestrator_ticket_request_status',
+  'orchestrator_ticket_note', 'orchestrator_trigger_requeue', 'orchestrator_eval', 'orchestrator_eval_read', 'orchestrator_eval_decide',
+  'orchestrator_thread_unsubscribe', 'orchestrator_settings_save', 'orchestrator_policy_sync', 'orchestrator_prompts_save',
+  'orchestrator_thread_unrelated', 'orchestrator_thread_follow', 'orchestrator_trigger_handback', 'orchestrator_report',
+] as const)
+
+/** Rejects a role-local tool surface that is unknown, duplicated, or named like a direct-send tool. */
+export function assertLocalToolSurface(names: readonly string[]): void {
+  const allowed = new Set<string>(ALLOWED_LOCAL_TOOLS)
+  const invalid = names.filter((name, index) => !allowed.has(name) || name.startsWith('send') || names.indexOf(name) !== index)
+  if (invalid.length) throw new Error(`Unexpected local tool surface: ${[...new Set(invalid)].join(', ')}`)
 }
 
 /**
@@ -94,6 +94,8 @@ export class Sessions {
   private readonly agentDelivery: AgentDelivery
   /** Decorated agents mapped to their registered disposers and skill scope until the agent is disposed or `Sessions.dispose()` runs. */
   private readonly bindings = new Map<Agent, SessionBinding>()
+  /** Session IDs whose prompt, skill, tool, and model setup is composed inside `ctx.agents.create`. */
+  private readonly setupSessions = new Set<string>()
   private readonly retryHealth = new RetryHealth()
   private readonly ctx: Context
   /** Registers ordered `relay` and `notice` effect handlers that deliver to the main Session. */
@@ -118,7 +120,12 @@ export class Sessions {
       this.retryHealth.observe(agent.id, event)
       this.updateModelHealth()
     })
-    ctx.on('agent/created', async ({ agent }) => { await this.decorate(agent); return undefined })
+    ctx.on('agent/created', async ({ agent }) => {
+      // The registry announces our create() only after setup; avoid decorating its unpublished scope a second time.
+      if (this.setupSessions.has(agent.id)) return undefined
+      await this.decorate(agent, agent.ctx)
+      return undefined
+    })
     // Opening a Session in DSH's Web UI before its first turn may select the default preset for it: select ours again. After
     // its first turn DSH refuses any selection, which leaves it as it is.
     ctx.inject(['agentPresets'], child => {
@@ -134,24 +141,70 @@ export class Sessions {
       if (status === 'idle' && !this.host.closing()) { this.retryHealth.clear(agent.id); this.updateModelHealth() }
     })
   }
-  /** Resolves or creates session `id` in workspace `cwd`, initializes its role model, decorates it with prompts/skills/tools, sets `danger-full-access` permissions, and renames it to `title`. */
+  /**
+   * Resolves or creates session `id` in workspace `cwd`, initializes its role model and decorates it with
+   * prompts/skills/tools. It grants no permissions preset; the role's visible tools and call guards supply its limits.
+   * R2 fail closed（§8.2）：创建只走 `ctx.agents.create({setup})`（setup 在发布前完成），缺该 API 直接抛错，
+   * 不再退回旧 controller 创建路径；复用既有会话必须带有我们 setup 路径写入的已验证代次记录，
+   * 否则 fence（不装饰、不投递），由部署侧移除 stale 会话后换代重建。
+   */
   async ensure(id: string, cwd: string, title: string, role: 'orchestrator' | 'worker'): Promise<Agent> {
     const ctx = this.ctx
     let result = await ctx.sessionController.resolveAgent(id as SessionId)
+    let agent: Agent
+    let createdHandle: AgentHandle | undefined
     if ('error' in result && result.error.code === 'session/not-found') {
-      const workspace = await ctx.workspaceRegistry.create(cwd)
-      // A Session keeps the preset it was created with, one of the bundle's own (cordis.patch.yml).
-      await ctx.sessionController.create({ sessionId: id as SessionId, workspaceId: workspace.id,
-        agentPreset: role === 'worker' ? WORKER_PRESET : ROUTER_PRESET })
-      result = await ctx.sessionController.resolveAgent(id as SessionId)
+      const settings = this.host.store.settings()
+      const model = role === 'orchestrator' ? settings.eval.model : settings.executor.model
+      const create = (ctx.agents as unknown as { create?: unknown }).create
+      if (typeof create !== 'function') {
+        // 生产 fail closed：单测需要旧接缝时显式实现 agents.create({setup})（见 tests/runtime.spec.ts 的 fake）。
+        throw new Error(`SESSION_SETUP_API_MISSING: cannot create ${id} without ctx.agents.create({setup}); the legacy creation fallback is closed`)
+      }
+      createdHandle = await this.createViaAgentsSetup(id, cwd, role, model)
+      agent = createdHandle.agent
+      // 换代登记：setup 路径创建并验证过的会话记入 KV（同一权威 Store），复用与重启只认这一记录。
+      const previous = this.host.store.get(KV.sessions.verified(id))
+      this.host.store.set(KV.sessions.verified(id), { generation: (previous?.generation ?? 0) + 1, at: new Date().toISOString() })
+    } else if ('error' in result) {
+      throw result.error
+    } else {
+      // 代次 fence：没有已验证记录的既有会话（旧版本/外部创建）不得复用——不装饰、不投递、不接管。
+      if (this.host.store.get(KV.sessions.verified(id)) === undefined) {
+        throw new Error(`SESSION_UNVERIFIED_GENERATION: ${id} has no verified role-session record; refusing to reuse an unverified session (remove the stale session so the next ensure creates a verified generation)`)
+      }
+      const settings = this.host.store.settings()
+      agent = result.agent
+      await initializeRoleModel(ctx, agent, role === 'orchestrator' ? settings.eval.model : settings.executor.model)
+      await this.decorate(agent, agent.ctx)
     }
-    if ('error' in result) throw result.error
-    const settings = this.host.store.settings()
-    await initializeRoleModel(ctx, result.agent, role === 'orchestrator' ? settings.eval.model : settings.executor.model)
-    await this.decorate(result.agent)
-    ctx.permissionPresets.set(result.agent.session, 'danger-full-access')
-    await ctx.sessionController.rename({ sessionId: id as SessionId, title })
-    return result.agent
+    try {
+      await ctx.sessionController.rename({ sessionId: id as SessionId, title })
+    } catch (error) {
+      await createdHandle?.dispose().catch(() => { /* Preserve the rename failure. */ })
+      throw error
+    }
+    return agent
+  }
+  /**
+   * Creates a role Agent with all plugin contributions installed before the host publishes its session or agent.
+   * This is the only creation path (R2 §8.2): the setup API must exist, and the record written after it is what a later
+   * reuse checks. The R2 isolated-host `role_setup_order` check in `tests/fixtures/myfish-isolated-host.mjs --stage r2`
+   * demonstrates the create → setup → commit → created order on the production RC2 0.2.1-rc.2 host.
+   */
+  private async createViaAgentsSetup(id: string, cwd: string, role: 'orchestrator' | 'worker', model: Parameters<typeof initializeRoleModel>[2]): Promise<AgentHandle> {
+    const ctx = this.ctx
+    const setup = async (agentCtx: Context, agent: Agent): Promise<void> => {
+      await initializeRoleModel(agentCtx, agent, model)
+      await this.decorate(agent, agentCtx)
+    }
+    this.setupSessions.add(id)
+    try {
+      return await ctx.agents.create({ sessionId: id as SessionId, meta: { cwd,
+        agentPreset: role === 'worker' ? WORKER_PRESET : ROUTER_PRESET }, setup })
+    } finally {
+      this.setupSessions.delete(id)
+    }
   }
   /** Returns whether `sessionId` already holds the message delivered under `requestId`, or `false` if the session does not exist. */
   async holds(sessionId: string, requestId: string): Promise<boolean> {
@@ -203,9 +256,9 @@ export class Sessions {
     return revision === this.promptVersion(sessionId).revision || (this.host.store.get(KV.sessions.prompts(sessionId)) ?? []).includes(revision)
   }
   /** Returns a tool registrar for `agent` that renders tool output as JSON text and attaches `output.image` as an image when present. */
-  private registerTool(agent: Agent, binding: SessionBinding): RegisterTool {
+  private registerTool(agentCtx: Context, binding: SessionBinding): RegisterTool {
     return (name, description, schema, execute) => {
-      binding.disposers.push(agent.ctx.tools.register({ name, description, parameters: z.toJSONSchema(schema),
+      binding.disposers.push(agentCtx.tools.register({ name, description, parameters: z.toJSONSchema(schema),
         output: { schema: { type: 'object', additionalProperties: true }, render: (_args, value) => {
           const text = { type: 'text' as const, text: JSON.stringify(value) }
           const image = value && typeof value === 'object' && 'image' in value ? (value as { image: never }).image : undefined
@@ -229,56 +282,56 @@ export class Sessions {
     const ticketId = ticketOfSession(agent.id)
     return ticketId === undefined ? undefined : this.host.store.tickets.get(ticketId)
   }
-  private async decorate(agent: Agent): Promise<void> {
+  private async decorate(agent: Agent, agentCtx: Context = agent.ctx): Promise<void> {
     if (this.bindings.has(agent)) return
     const host = this.host
     const master = agent.id === host.masterId
     const ticket = master ? undefined : this.ticketOf(agent)
-    if (!master && !ticket) { this.limitSubagent(agent); return }
+    if (!master && !ticket) { this.limitSubagent(agent, agentCtx); return }
     const binding: SessionBinding = { disposers: [] }
     this.bindings.set(agent, binding)
-    this.retryHealth.restore(agent.id, agent.session.snapshotEvents())
-    if (agent.status === 'idle') this.retryHealth.clear(agent.id)
-    this.updateModelHealth()
-    // Disable variable interpolation so literal ${{ ... }} expressions in team prompts are preserved.
-    binding.disposers.push(agent.ctx.systemPrompt.section({ name: 'dsh-superagent-policy', order: 9999, interpolate: false, text: context => {
-      const version = this.promptFor(agent, context.signal !== undefined)
-      const current = ticket && host.store.tickets.get(ticket.id)
-      const composed = host.prompts.compose(version.config, master ? 'orchestrator' : 'worker', current ? host.environment(current) : undefined)
-      return `[dsh-superagent prompt revision ${version.revision}]\n${composed}\n${current ? mandateInstructions(current.mandate) : ''}`
-    }, ...(master ? { complete: true } : {}) }))
-    // A recreated skill scope (e.g. after the skills service restarts) starts empty, so reset `binding.skills` before rebinding.
-    const skillScope = agent.ctx.inject(['skills'], scope => {
-      binding.scope = scope
-      binding.skills = undefined
-      this.bindSkills(binding, host.prompts.current())
-    })
-    binding.disposers.push(() => { skillScope.dispose().catch((error: unknown) => { this.ctx.logger.warn('dsh-superagent could not release a skill scope: %s', String(error)) }) })
-    await skillScope
-    // Bail out if the agent was disposed while awaiting the skill scope.
-    if (this.bindings.get(agent) !== binding) return
-    const register = this.registerTool(agent, binding)
-    for (const tool of host.tools(agent, ticket)) register(tool.name, tool.description, tool.schema, tool.execute)
-    if (master) {
-      binding.disposers.push(agent.ctx.tools.restrict({ allow: ['skill', 'bash', 'read', 'read_image', 'job_output', 'job_list', 'job_kill'] }),
-        agent.ctx.tools.guard(execution => noWait(execution, () => this.routed(agent))))
-    } else {
-      // An Executor Session keeps the profile's work tools it has, which DSH requires to be known; its own tools are not masked.
-      binding.disposers.push(...this.workOnly(agent, ticket!.id))
-    }
-  }
-  /**
-   * Whether a Session runs the router preset: as DSH's preset registry last selected it, read through the session projection
-   * on a DSH whose registry has no `presetForSession`, else as it was created; `standard`, the safer caps, when unreadable.
-   */
-  private routed(agent: Agent): boolean {
     try {
-      const presets = this.ctx.get('agentPresets') as { presetForSession?: (session: Agent['session']) => string | null } | undefined
-      const projections = this.ctx.get('sessionProjections') as { stateOf?: (session: Agent['session'], key: string) => unknown } | undefined
-      const selected = typeof presets?.presetForSession === 'function' ? presets.presetForSession(agent.session)
-        : projections?.stateOf?.(agent.session, 'agentPreset')
-      return (selected ?? agent.session.header.agentPreset) === ROUTER_PRESET
-    } catch { return false }
+      this.retryHealth.restore(agent.id, agent.session.snapshotEvents())
+      if (agent.status === 'idle') this.retryHealth.clear(agent.id)
+      this.updateModelHealth()
+      // Disable variable interpolation so literal ${{ ... }} expressions in team prompts are preserved.
+      binding.disposers.push(agentCtx.systemPrompt.section({ name: 'dsh-superagent-policy', order: 9999, interpolate: false, text: context => {
+        const version = this.promptFor(agent, context.signal !== undefined)
+        const current = ticket && host.store.tickets.get(ticket.id)
+        const composed = host.prompts.compose(version.config, master ? 'orchestrator' : 'worker', current ? host.environment(current) : undefined)
+        return `[dsh-superagent prompt revision ${version.revision}]\n${composed}\n${current ? mandateInstructions(current.mandate) : ''}`
+      }, ...(master ? { complete: true } : {}) }))
+      // A recreated skill scope (e.g. after the skills service restarts) starts empty, so reset `binding.skills` before rebinding.
+      const skillScope = agentCtx.inject(['skills'], scope => {
+        binding.scope = scope
+        binding.skills = undefined
+        this.bindSkills(binding, host.prompts.current())
+      })
+      binding.disposers.push(() => { skillScope.dispose().catch((error: unknown) => { this.ctx.logger.warn('dsh-superagent could not release a skill scope: %s', String(error)) }) })
+      await skillScope
+      // Bail out if the agent was disposed while awaiting the skill scope.
+      if (this.bindings.get(agent) !== binding) return
+      const assignment = master ? undefined : assignmentOfSession(agent.id)
+      const ownerEpoch = ticket === undefined || assignment === undefined ? 0 : ticket.assignments.findIndex(item => item.id === assignment) + 1
+      const execution = ticket !== undefined && assignment !== undefined && ownerEpoch > 0
+        ? { ticketId: ticket.id, assignmentId: assignment, ownerEpoch } : undefined
+      const localTools = host.tools(agent, ticket, execution)
+      const register = this.registerTool(agentCtx, binding)
+      for (const tool of localTools) register(tool.name, tool.description, tool.schema, tool.execute)
+      if (master) {
+        binding.disposers.push(agentCtx.tools.restrict({ allow: ['skill', 'read', 'read_image'] }))
+      } else {
+        // An Executor Session keeps the profile's work tools it has, which DSH requires to be known; its own tools are not masked.
+        binding.disposers.push(...this.workOnly(agent, ticket!.id, agentCtx))
+      }
+      // Check the complete scope-local registration once: restrict() does not mask tools registered in this scope.
+      assertLocalToolSurface(localTools.map(tool => tool.name))
+    } catch (error) {
+      this.release(agent)
+      this.retryHealth.clear(agent.id)
+      this.updateModelHealth()
+      throw error
+    }
   }
   /**
    * An Executor Session's tools: only the profile's work tools, which DSH requires to be known, and none once its ticket
@@ -286,13 +339,16 @@ export class Sessions {
    * (see the executor). Read inherited tools through the parent scope, which includes the preset's tools. The global view
    * misses preset tools; the agent's own view also includes local tools such as subagent, which restrict refuses to name.
    */
-  private workOnly(agent: Agent, ticketId: string): (() => void)[] {
+  private workOnly(agent: Agent, ticketId: string, agentCtx: Context = agent.ctx): (() => void)[] {
     const store = this.host.store
     const parent = scopeParentOf(agent)
-    const allow = WORK_TOOLS.filter(name => agent.ctx.tools.get(name, parent))
-    return [agent.ctx.tools.restrict({ allow }), agent.ctx.tools.guard(() => {
+    const allow = WORK_TOOLS.filter(name => agentCtx.tools.get(name, parent))
+    return [agentCtx.tools.restrict({ allow }), agentCtx.tools.guard(() => {
       const current = store.tickets.get(ticketId)
-      return !current || !liveTicket(current) ? 'Ticket ended; new work needs a new authorized ticket' : undefined
+      if (!current || !liveTicket(current)) return 'Ticket ended; new work needs a new authorized ticket'
+      // R3 §3.1: the durable delegated task budget is charged (or refused) on every real dispatch of this Session —
+      // built-in work tools included, not only the registered control tools.
+      return this.host.budgetRefusal?.(ticketId, 'work') ?? undefined
     })]
   }
   /**
@@ -300,7 +356,7 @@ export class Sessions {
    * permissions, gets the same work tools as the worker, and none once the worker's ticket ended. Any other agent is left as
    * it is.
    */
-  private limitSubagent(agent: Agent): void {
+  private limitSubagent(agent: Agent, agentCtx: Context = agent.ctx): void {
     let parent = agent.session.header.parentSession
     // Up the subagents' parents to the worker, which are loaded while their subagents run.
     for (let depth = 0; parent !== undefined && ticketOfSession(parent) === undefined && depth < 8; depth++) {
@@ -308,7 +364,7 @@ export class Sessions {
     }
     const ticketId = parent === undefined ? undefined : ticketOfSession(parent)
     if (ticketId === undefined || !this.host.store.tickets.get(ticketId)) return
-    this.bindings.set(agent, { disposers: this.workOnly(agent, ticketId), subagent: true })
+    this.bindings.set(agent, { disposers: this.workOnly(agent, ticketId, agentCtx), subagent: true })
   }
   /** Register the skills of a prompt version in the agent's skill scope, in place of an earlier version's. */
   private bindSkills(binding: SessionBinding, version: PromptVersion): void {

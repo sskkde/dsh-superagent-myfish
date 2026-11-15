@@ -1,8 +1,8 @@
 /** The Engine's messages to Channels, each by the rule that allows it. */
 import { key } from './ids.ts'
 import { UserError } from './errors.ts'
-import { latestAssignment, liveTicket, ticketOutcome } from './model.ts'
-import type { ChannelRef, Ticket, Trigger } from './model.ts'
+import { executionRefOf, latestAssignment, liveTicket, runningAssignment, ticketOutcome } from './model.ts'
+import type { ChannelRef, ExecutionRef, Ticket, Trigger } from './model.ts'
 import type { ReplyStatus } from './ports.ts'
 import { EnginePart } from './part.ts'
 
@@ -14,6 +14,81 @@ import { EnginePart } from './part.ts'
 export type ReplyRequest =
   | { purpose: 'acknowledgement'; ticketId: string; triggerId: string; text: string }
   | { purpose: 'answer' | 'result' | 'attention'; ticketId?: string; triggerId?: string; question?: string; text: string }
+/**
+ * The closed shape a Dialogue role may submit to the Router (R2 §8.2/UT18): either a chat turn, or a task notice that
+ * may only name the task, its state, an approved neutral file locator and the next action a person must take. Task facts
+ * (document bodies, conclusions, numbers, commands) are rejected by construction — the Router never has to trust a model
+ * to leave them out.
+ */
+export type DialogueStatus = 'queued' | 'running' | 'waiting' | 'blocked' | 'ready' | 'done' | 'failed' | 'cancelled'
+export type DialogueNextAction = 'wait' | 'reply' | 'approve' | 'none'
+export type DialogueFinal =
+  | { readonly kind: 'chat'; readonly text: string }
+  | {
+    readonly kind: 'task_notice'
+    readonly ticketId: string
+    readonly status: DialogueStatus
+    /** Approved neutral file locator: a safe relative path, never prose. */
+    readonly file?: string
+    readonly nextAction?: DialogueNextAction
+  }
+
+/** The closed status vocabulary a task notice may report; anything else is a task fact in disguise. */
+export const DIALOGUE_STATUSES: readonly DialogueStatus[] = ['queued', 'running', 'waiting', 'blocked', 'ready', 'done', 'failed', 'cancelled']
+export const DIALOGUE_NEXT_ACTIONS: readonly DialogueNextAction[] = ['wait', 'reply', 'approve', 'none']
+/** Safe relative locator: no spaces/colons/quotes, so a conclusion cannot be smuggled through the file field. */
+export const DIALOGUE_FILE_PATTERN = /^[A-Za-z0-9][A-Za-z0-9._/-]{0,119}$/
+/** Size bound of a Dialogue chat turn: the closed schema's own teeth, beyond which the Router refuses instead of sending. */
+export const DIALOGUE_TEXT_MAX = 2000
+
+/** Field names a task notice may carry, and the only keys a chat turn may carry. */
+export const DIALOGUE_NOTICE_KEYS = ['kind', 'ticketId', 'status', 'file', 'nextAction'] as const
+export const DIALOGUE_CHAT_KEYS = ['kind', 'text'] as const
+
+/**
+ * Validate a candidate Dialogue output against the closed schema. Returns the frozen value, or a reason code — the
+ * Router treats any reason as "do not send" and re-plans instead of forwarding a partially-trusted object.
+ */
+export function validateDialogueFinal(value: unknown): { ok: true; value: DialogueFinal } | { ok: false; code: string } {
+  if (typeof value !== 'object' || value === null || Array.isArray(value)) return { ok: false, code: 'DIALOGUE_NOT_AN_OBJECT' }
+  const record = value as Record<string, unknown>
+  const kind = record.kind
+  if (kind === 'chat') {
+    const extra = Object.keys(record).filter(key => !(DIALOGUE_CHAT_KEYS as readonly string[]).includes(key))
+    if (extra.length > 0) return { ok: false, code: `DIALOGUE_UNKNOWN_FIELD:${extra[0]}` }
+    if (typeof record.text !== 'string' || record.text.trim() === '') return { ok: false, code: 'DIALOGUE_EMPTY_TEXT' }
+    if (record.text.length > DIALOGUE_TEXT_MAX) return { ok: false, code: 'DIALOGUE_TEXT_TOO_LONG' }
+    return { ok: true, value: Object.freeze({ kind: 'chat', text: record.text }) }
+  }
+  if (kind === 'task_notice') {
+    const extra = Object.keys(record).filter(key => !(DIALOGUE_NOTICE_KEYS as readonly string[]).includes(key))
+    if (extra.length > 0) return { ok: false, code: `DIALOGUE_UNKNOWN_FIELD:${extra[0]}` }
+    if (typeof record.ticketId !== 'string' || record.ticketId === '') return { ok: false, code: 'DIALOGUE_NOTICE_WITHOUT_TICKET' }
+    if (typeof record.status !== 'string' || !(DIALOGUE_STATUSES as readonly string[]).includes(record.status)) {
+      return { ok: false, code: 'DIALOGUE_NOTICE_WITHOUT_STATUS' }
+    }
+    if (record.file !== undefined) {
+      if (typeof record.file !== 'string' || !DIALOGUE_FILE_PATTERN.test(record.file) || record.file.includes('..')) {
+        return { ok: false, code: 'DIALOGUE_NOTICE_BAD_FILE' }
+      }
+    }
+    if (record.nextAction !== undefined) {
+      if (typeof record.nextAction !== 'string' || !(DIALOGUE_NEXT_ACTIONS as readonly string[]).includes(record.nextAction)) {
+        return { ok: false, code: 'DIALOGUE_NOTICE_BAD_NEXTACTION' }
+      }
+    }
+    return {
+      ok: true,
+      value: Object.freeze({
+        kind: 'task_notice', ticketId: record.ticketId, status: record.status as DialogueStatus,
+        ...(record.file === undefined ? {} : { file: record.file as string }),
+        ...(record.nextAction === undefined ? {} : { nextAction: record.nextAction as DialogueNextAction }),
+      }),
+    }
+  }
+  return { ok: false, code: 'DIALOGUE_UNKNOWN_KIND' }
+}
+
 /** A queued message: its id, whether it went out, and whether an earlier request had queued it already. */
 export interface Reply { id: string; status: ReplyStatus; reused: boolean }
 
@@ -36,13 +111,8 @@ export class Replies extends EnginePart {
   reply(request: ReplyRequest): Reply {
     return request.purpose === 'acknowledgement' ? this.acknowledge(request) : this.answer(request)
   }
-  /**
-   * Queue the acknowledgement an accept carries where the message that started the ticket was written, if it has a Channel
-   * and a person wrote it.
-   */
-  acknowledgeAccepted(ticketId: string, trigger: Trigger, text: string): void {
-    if (trigger.channel && trigger.human) this.options.outbox.send({ id: key('ack', trigger.id), channel: trigger.channel, text, kind: 'acknowledgement', ticketId })
-  }
+  /** The trusted execution owner of `ticket`, cited by every outbound intent it composes (R1 §7.2). */
+  private refOf(ticket: Ticket): ExecutionRef | undefined { return executionRefOf(ticket) }
   /** Withdraw a ticket's question for a person from the outbox, unless it went out already. */
   withdrawAttention(attentionId: string): void { this.options.outbox.withdraw(key('attention-reply', attentionId)) }
   private acknowledge(request: Extract<ReplyRequest, { purpose: 'acknowledgement' }>): Reply {
@@ -57,7 +127,8 @@ export class Replies extends EnginePart {
     const existing = this.options.outbox.status(id)
     if (!existing && !trigger.human) throw new UserError('ackNotPerson')
     // Preserve the automatic or first queued acknowledgement.
-    if (!existing) this.options.outbox.send({ id, channel: trigger.channel, text: request.text, kind: 'acknowledgement', ticketId: ticket.id })
+    if (!existing) this.options.outbox.send({ id, channel: ticket.taskChannel ?? trigger.channel, text: request.text, kind: 'acknowledgement',
+      ticketId: ticket.id, execution: this.refOf(ticket) })
     this.takeUp(ticket.id, trigger.id)
     return { id, status: this.options.outbox.status(id) ?? 'pending', reused: existing !== undefined }
   }
@@ -81,15 +152,15 @@ export class Replies extends EnginePart {
     const ready = !ticket || !trigger || ticket.answers?.includes(trigger.id)
     if (request.purpose === 'answer' && !ready && !existing) throw new UserError('noAnswer')
     const asker = attention?.triggerId ? this.repo.triggers.get(attention.triggerId) : undefined
-    const channel = request.purpose === 'answer' ? trigger!.channel : asker?.channel ?? (ticket ? this.sourceChannel(ticket) : undefined)
+    const channel = request.purpose === 'answer' ? (ticket?.taskChannel ?? trigger!.channel) : (ticket?.taskChannel ?? asker?.channel ?? (ticket ? this.sourceChannel(ticket) : undefined))
     if (!channel) throw new UserError('noChannel')
-    this.options.outbox.send({ id, channel, text: request.text, kind: 'reply', ...ticket ? { ticketId: ticket.id } : {} })
+    this.options.outbox.send({ id, channel, text: request.text, kind: 'reply', ...ticket ? { ticketId: ticket.id, execution: this.refOf(ticket) } : {} })
     if (request.purpose === 'answer' && ticket && trigger && ticket.answers?.includes(trigger.id)) {
       ticket.answers = ticket.answers.filter(item => item !== trigger.id)
       this.repo.tickets.save(ticket)
     }
     return { id, status: this.options.outbox.status(id) ?? 'pending', reused: existing !== undefined }
   }
-  /** The conversation a ticket started in: its origin Trigger's Channel, else its first Channel. */
-  private sourceChannel(ticket: Ticket): ChannelRef | undefined { return this.source(ticket)?.channel ?? ticket.channels[0] }
+  /** The conversation a ticket's results go to: its private task channel, else the one it started in. */
+  private sourceChannel(ticket: Ticket): ChannelRef | undefined { return ticket.taskChannel ?? this.source(ticket)?.channel ?? ticket.channels[0] }
 }

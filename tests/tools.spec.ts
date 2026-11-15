@@ -1,10 +1,12 @@
 /** Session tool registration, role-scoped resource reads, and routing/settings tool contracts. */
+// Contract change: legacy free-form reply/ack tools are removed from role sessions, not left with weaker safety assertions.
 import { afterEach, beforeEach, expect, it, vi } from 'vitest'
 import { TICKET_STATES } from '../src/app/cards.ts'
 import { builtInBase, builtInParts, defaultPrompts } from '../src/app/prompts.ts'
 import { UserError } from '../src/core/index.ts'
 import { KV } from '../src/kv.ts'
 import { RESOURCES } from '../src/app/resources.ts'
+import { ALLOWED_LOCAL_TOOLS, assertLocalToolSurface } from '../src/app/sessions.ts'
 import { CliError, Commands } from '../src/infra/commands.ts'
 import { IM_WORDS, NOTE_WORDS } from '../src/infra/text.ts'
 import { CHAT, feishu, startRuntime, type Host } from './fixtures/host.ts'
@@ -109,6 +111,7 @@ it('answers every routing tool in one shape: the decision it recorded, why, and 
   const card = expect.objectContaining({ ticket_id: ticket.id })
   const run = (name: string, args: unknown) => h.runTool(h.runtime.masterId, name, args)
   const route = async (item: Record<string, unknown>) => ((await run('orchestrator_route', { decisions: [item] })).results as unknown[])[0]
+  // B01: with exactly one live ticket on this conversation, the Router resolves it as the exact attach target.
   const other = feishu('3', '@bot 顺便看看这个')
   h.runtime.receive(other); await h.runtime.idle()
   expect(await route({ kind: 'attach', ticket_id: ticket.id, trigger_id: other.id })).toEqual({ trigger_id: other.id, kind: 'attach',
@@ -135,7 +138,10 @@ it('answers every routing tool in one shape: the decision it recorded, why, and 
 
 it('routes several triggers in one call, in order, and answers a refused or failed item without undoing the others', async () => {
   const { ticket } = await h.acceptedTicket(feishu('1', '@bot 修一下回归'))
-  const thanks = feishu('2', '@bot 谢谢'), request = feishu('3', '@bot 另一个问题'), other = feishu('4', '@bot 顺便看看这个'), more = feishu('6', '@bot 还有这个')
+  const thanks = feishu('2', '@bot 谢谢'), request = feishu('3', '@bot 另一个问题'), other = feishu('4', '@bot 顺便看看这个'), more = feishu('6', '@bot 还有这个', { chat_id: 'oc_other' })
+  // `more` lives in its own one-ticket conversation: its Router target resolves there, so the attach
+  // reaches the Engine and its unexpected failure is recorded without undoing the others.
+  const third = await h.acceptedTicket(feishu('7', '@bot 聊天另一侧的请求', { chat_id: 'oc_other' }))
   for (const trigger of [thanks, request, other, more]) h.runtime.receive(trigger)
   await h.runtime.idle()
   // One attach fails unexpectedly, as a busy database would.
@@ -148,19 +154,59 @@ it('routes several triggers in one call, in order, and answers a refused or fail
     { kind: 'ignore', trigger_id: thanks.id, reason: 'Thanks only.' },
     // A stop without its ticket is refused, alone.
     { kind: 'stop', trigger_id: request.id },
-    { kind: 'accept', trigger_id: request.id, title: 'Other', worktree_name: 'fix-other', acknowledgement: '收到。' },
+    { kind: 'accept', trigger_id: request.id, title: 'Other', worktree_name: 'fix-other' },
+    // B01: an attach whose trigger has no single live ticket on its channel is refused before the Engine runs —
+    // the model-chosen ticket id never picks the target (this trigger is a fresh group message, not a thread reply).
     { kind: 'attach', trigger_id: other.id, ticket_id: 'no-such-ticket' },
-    { kind: 'attach', trigger_id: more.id, ticket_id: ticket.id },
+    // B01: an attach on a two-ticket conversation is refused at the Router before the Engine runs —
+    // the model-chosen ticket id never picks the target (this trigger is a bare group message).
+    { kind: 'attach', trigger_id: more.id, ticket_id: third.ticket.id },
   ] }) as { results: Record<string, unknown>[] }
   expect(results).toEqual([
     { trigger_id: thanks.id, kind: 'ignore', decision: 'ignore', reason: 'Thanks only.' },
     { trigger_id: request.id, kind: 'stop', refused: 'stop needs ticket_id' },
     expect.objectContaining({ trigger_id: request.id, kind: 'accept', decision: 'accept', ticket: expect.objectContaining({ title: 'Other' }) }),
-    { trigger_id: other.id, kind: 'attach', refused: 'Unknown ticket' },
+    { trigger_id: other.id, kind: 'attach', refused: 'Attach needs the Router-resolved exact ticket of this trigger; reply to its message or hand it back first' },
     // An unexpected failure recorded nothing, which the item may be sent again for.
     { trigger_id: more.id, kind: 'attach', refused: 'Not recorded: database is locked; retry this item' },
   ])
-  expect(h.runtime.store.tickets.list()).toHaveLength(2)
+  expect(h.runtime.store.tickets.list()).toHaveLength(3)
+})
+
+it('[B01-NEG-01] attach on a bare same-group message with two live tickets is refused, and a model-changed ticket_id never moves the target', async () => {
+  // Two live tickets on the SAME group conversation: a bare (non-referencing) message has no Router
+  // target, so attach is refused no matter which ticket the model names.
+  await h.acceptedTicket(feishu('1', '@bot 修一下回归'))
+  const second = await h.acceptedTicket(feishu('2', '@bot 另一件事'))
+  const bare = feishu('5', '@bot 顺便看看这个')
+  h.runtime.receive(bare); await h.runtime.idle()
+  const route = async (item: Record<string, unknown>) => ((await h.runTool(h.runtime.masterId, 'orchestrator_route', { decisions: [item] })).results as unknown[])[0]
+  const firstTicket = h.runtime.store.tickets.list().find(ticket => ticket.id !== second.ticket.id)!
+  expect(await route({ kind: 'attach', ticket_id: firstTicket.id, trigger_id: bare.id }))
+    .toEqual({ trigger_id: bare.id, kind: 'attach',
+      refused: 'Attach needs the Router-resolved exact ticket of this trigger; reply to its message or hand it back first' })
+  expect(await route({ kind: 'attach', ticket_id: second.ticket.id, trigger_id: bare.id }))
+    .toEqual({ trigger_id: bare.id, kind: 'attach',
+      refused: 'Attach needs the Router-resolved exact ticket of this trigger; reply to its message or hand it back first' })
+  // A thread reference is delivered to its ticket's worker (product flow); the model attaching it to the
+  // OTHER ticket is refused at the Router — the conversation resolves two live tickets, no release.
+  const referenced = feishu('6', '@bot 这个也归它管', { root_id: 'om_1' })
+  h.runtime.receive(referenced); await h.runtime.idle()
+  expect(await route({ kind: 'attach', ticket_id: second.ticket.id, trigger_id: referenced.id }))
+    .toEqual({ trigger_id: referenced.id, kind: 'attach',
+      refused: 'Attach needs the Router-resolved exact ticket of this trigger; reply to its message or hand it back first' })
+  expect(h.runtime.store.tickets.get(second.ticket.id)!.inputs.some(input => input.kind === 'trigger' && input.triggerId === referenced.id)).toBe(false)
+})
+
+it('[B05-POS-01] the current owner of an assignment reads its ticket resources; the fence is per call', async () => {
+  const { ticket, sessionId } = await h.acceptedTicket(feishu('1', '@bot 修一下回归'))
+  // The live owner reads normally right after acceptance (its ref is the running assignment's).
+  expect(await h.runTool(sessionId, 'orchestrator_read', { resource: `ticket/${ticket.id}` }))
+    .toMatchObject({ ticket_id: ticket.id })
+  // After the ticket ends, the SAME Session's read is refused by the per-call fence, not at open time.
+  h.runtime.engine.stopTicket(ticket.id)
+  await expect(h.runTool(sessionId, 'orchestrator_read', { resource: `ticket/${ticket.id}` }))
+    .rejects.toThrow(/ticketEnded|Ticket has ended|ended/)
 })
 
 it('refuses alone an item that lacks a field its kind needs or breaks a field\'s limit, naming the field, and ignores unused fields', async () => {
@@ -168,7 +214,7 @@ it('refuses alone an item that lacks a field its kind needs or breaks a field\'s
   for (const trigger of triggers) h.runtime.receive(trigger)
   await h.runtime.idle()
   const [a, b, c, d, e] = triggers.map(trigger => trigger.id) as [string, string, string, string, string]
-  const accept = { kind: 'accept', title: 'Fix', acknowledgement: '收到。' }
+  const accept = { kind: 'accept', title: 'Fix' }
   const { results } = await h.runTool(h.runtime.masterId, 'orchestrator_route', { decisions: [
     { ...accept, trigger_id: a },
     { ...accept, trigger_id: b, worktree_name: 'one-two-three-four-five' },
@@ -193,7 +239,7 @@ it('decides a candidate\'s batch with its card\'s trigger: a second accept keeps
   h.runtime.receive(first); h.runtime.receive(second)
   await h.runtime.settings.pause(false, 'panel')
   await h.runtime.pump(); await h.runtime.idle()
-  const accept = { kind: 'accept', worktree_name: 'retitle', acknowledgement: '收到。' }
+  const accept = { kind: 'accept', worktree_name: 'retitle' }
   const { results } = await h.runTool(h.runtime.masterId, 'orchestrator_route', { decisions: [
     { ...accept, trigger_id: first.id, title: 'Retitle' },
     { ...accept, trigger_id: second.id, title: 'Another title' },
@@ -212,8 +258,10 @@ it('states each routing field\'s limit in its description, which the schema leav
   type Schema = { parameters: { properties: { decisions: { items: { properties: Record<string, { description?: string }> } } } } }
   const fields = (h.tools.get(h.runtime.masterId)!.get('orchestrator_route') as unknown as Schema).parameters.properties.decisions.items.properties
   const limits: Record<string, string[]> = { title: ['200 characters'], worktree_name: ['kebab-case', '32 characters'],
-    acknowledgement: [`${IM_WORDS} words`], note: [`${NOTE_WORDS} words`, 'Never add implementation instructions'], reason: ['500 characters'] }
+    note: [`${NOTE_WORDS} words`, 'Never add implementation instructions'], reason: ['500 characters'] }
   for (const [field, phrases] of Object.entries(limits)) for (const phrase of phrases) expect(fields[field]!.description, field).toContain(phrase)
+  // R2 §8.2: the decider has no free-text expression field at all; acknowledgement is Dialogue's to compose.
+  expect(fields).not.toHaveProperty('acknowledgement')
 })
 
 it('stops one follow-up for each ticket it reached, in one call', async () => {
@@ -237,7 +285,7 @@ it('ignores a proactive candidate from its card beside other decisions, marked s
   const { results } = await h.runTool(h.runtime.masterId, 'orchestrator_route', { decisions: [
     { kind: 'ignore', trigger_id: chat.id, reason: 'Lunch chat.' },
     { kind: 'ignore', trigger_id: thanks.id, reason: 'Thanks only.' },
-    { kind: 'accept', trigger_id: proposal.id, title: 'Shorter title', worktree_name: 'short-title', acknowledgement: '收到。' },
+    { kind: 'accept', trigger_id: proposal.id, title: 'Shorter title', worktree_name: 'short-title' },
   ] }) as { results: Record<string, unknown>[] }
   expect(results).toEqual([
     { trigger_id: chat.id, kind: 'ignore', decision: 'ignore', reason: 'Ignored from its card, without a rule assessment; Lunch chat.' },
@@ -246,21 +294,52 @@ it('ignores a proactive candidate from its card beside other decisions, marked s
   ])
 })
 
-it('returns where a reply stands: sent, or dropped when its conversation can no longer receive it', async () => {
+it('returns where an internal Engine reply stands while R2 关闭旧直发旁路（§8.2/UT18）', async () => {
   const { ticket, sessionId } = await h.acceptedTicket(feishu('1', '@bot 修一下回归'))
+  // Contract change: no role scope exposes free-form send tools; Engine delivery remains internal through the unique Outbox.
+  for (const sessionTools of h.tools.values()) {
+    expect([...sessionTools.keys()]).not.toContain('orchestrator_reply')
+    expect([...sessionTools.keys()]).not.toContain('orchestrator_ack')
+  }
+  expect(ALLOWED_LOCAL_TOOLS).not.toContain('orchestrator_reply')
+  expect(ALLOWED_LOCAL_TOOLS).not.toContain('orchestrator_ack')
+  expect(() => assertLocalToolSurface([...ALLOWED_LOCAL_TOOLS, 'orchestrator_reply'])).toThrow('Unexpected local tool surface')
+  expect(() => assertLocalToolSurface([...ALLOWED_LOCAL_TOOLS, 'orchestrator_ack'])).toThrow('Unexpected local tool surface')
   await h.runTool(sessionId, 'orchestrator_report', { state: 'ready', summary: 'Done.' })
-  const reply = (text: string) => h.runTool(h.runtime.masterId, 'orchestrator_reply', { ticket_id: ticket.id, purpose: 'result', text })
-  expect(await reply('修好了。')).toEqual({ status: 'sent' })
+  const sent = h.runtime.engine.reply({ ticketId: ticket.id, purpose: 'result', text: '修好了。' })
+  await h.runtime.sendReplies()
+  expect(h.runtime.store.replyStatus(sent.id)).toBe('sent')
   vi.mocked(Commands.prototype.lark).mockRejectedValue(new CliError('the message was withdrawn', 230011))
-  expect(await reply('修好了，请看 PR。')).toEqual({ status: 'dropped' })
+  const dropped = h.runtime.engine.reply({ ticketId: ticket.id, purpose: 'result', text: '修好了，请看 PR。' })
+  await h.runtime.sendReplies()
+  expect(h.runtime.store.replyStatus(dropped.id)).toBe('dropped')
 })
 
-it('checks an acknowledgement against the IM word limit, not a character count', async () => {
+it('has no free-text acknowledgement field: a model-supplied acknowledgement is refused as an unknown field', async () => {
   const trigger = feishu('1', '@bot 修一下回归')
   h.runtime.receive(trigger); await h.runtime.idle()
-  const accept = (acknowledgement: string) => h.route({ kind: 'accept', trigger_id: trigger.id, title: 'Fix', worktree_name: 'fix-regression', acknowledgement })
-  await expect(accept(words(IM_WORDS + 1))).rejects.toThrow(`at most ${IM_WORDS} words`)
-  expect(await accept(words(IM_WORDS))).toMatchObject({ decision: 'accept', ticket: { title: 'Fix' } })
+  const ticketsBefore = h.runtime.store.tickets.list().length
+  await expect(h.runTool(h.runtime.masterId, 'orchestrator_route', { decisions: [
+    { kind: 'accept', trigger_id: trigger.id, title: 'Fix', worktree_name: 'fix-regression', acknowledgement: '收到，这就修。' },
+  ] })).rejects.toThrow(/Unrecognized key/)
+  expect(h.runtime.store.tickets.list().length).toBe(ticketsBefore)
+})
+
+it('[UT18-NEG-02] the route has no Dialogue bypass: free text is refused by the closed schema and creates no ticket', async () => {
+  const trigger = feishu('2', '@bot 修一下另一个回归')
+  h.runtime.receive(trigger); await h.runtime.idle()
+  const ticketsBefore = h.runtime.store.tickets.list().length
+  await expect(h.runTool(h.runtime.masterId, 'orchestrator_route', { decisions: [
+    { kind: 'accept', trigger_id: trigger.id, title: 'Too long', worktree_name: 'fix-too-long', acknowledgement: 'a'.repeat(2001) },
+  ] })).rejects.toThrow(/Unrecognized key/)
+  expect(h.runtime.store.tickets.list().length).toBe(ticketsBefore)
+  expect(h.runtime.store.triggers.disposition(trigger.id)?.decisionId).toBeUndefined()
+  // The decider still accepts the request itself; the acknowledgement is a separate Dialogue turn.
+  const { results: accepted } = await h.runTool(h.runtime.masterId, 'orchestrator_route', { decisions: [
+    { kind: 'accept', trigger_id: trigger.id, title: 'Fine', worktree_name: 'fix-fine' },
+  ] }) as { results: Record<string, unknown>[] }
+  expect(accepted[0]).toMatchObject({ trigger_id: trigger.id, kind: 'accept', decision: 'accept' })
+  expect(h.runtime.store.tickets.list().length).toBe(ticketsBefore + 1)
 })
 
 it('saves a settings block by name, a Source\'s block with the Source\'s id', async () => {
@@ -292,7 +371,7 @@ it('previews a prompt configuration without saving it, and saves one only agains
 
 it('releases the tools it registered for a Session once its agent is disposed, and leaves the other Sessions\' tools', async () => {
   const { ticket } = await h.acceptedTicket(feishu('1', '@bot 修一下回归'))
-  const worker = `worker-${ticket.id}`
+  const worker = h.acceptedSession(ticket)
   expect(h.tools.get(worker)!.size).toBeGreaterThan(0)
   h.ctx.emit('agent/disposed', { agent: h.agents.get(worker) } as never)
   expect([h.tools.get(worker)!.size, h.tools.get(h.runtime.masterId)!.size > 0]).toEqual([0, true])
@@ -337,7 +416,9 @@ it('reads a ticket with the ids it is tied to, its reports by assignment, and it
   expect([earlier.items.map(item => (item as { id?: string }).id), earlier.next_offset]).toEqual([['a4', 'a3', 'a2'], 6])
   expect(await read(details.assignments.next_resource!, { offset: 6 })).toEqual({ next_offset: null,
     items: [expect.objectContaining({ id: 'a1', report: expect.objectContaining({ read: `ticket/${ticket.id}/report/a1` }) })] })
-  expect(await h.runTool(sessionId, 'orchestrator_read', { resource: `ticket/${ticket.id}/report/a1` })).toMatchObject({ text: report(1).summary })
+  // B05: this worker Session's ref was superseded by the synthetic re-save, so its per-call fence refuses the read;
+  // the earlier reports stay reachable for the current owner through the main Session's orchestrator_read (below).
+  await expect(h.runTool(sessionId, 'orchestrator_read', { resource: `ticket/${ticket.id}/report/a1` })).rejects.toThrow(/Assignment has ended|assignmentEnded/)
   expect(JSON.stringify(details).length).toBeLessThan(3000)
   const page = await read(details.inputs.items[0]!.read!) as { text: string }
   expect(page.text).toContain('check the margin on mobile as well.')
@@ -381,7 +462,7 @@ it('shows a candidate with its thread\'s tickets open first, the tickets it reac
   const second = feishu('2', '@bot 另一个问题', { root_id: 'om_1' })
   h.runtime.receive(second); await h.runtime.idle()
   await handBack(second.id)
-  const b = (await h.route({ kind: 'accept', trigger_id: second.id, title: 'Other', worktree_name: 'fix-other', acknowledgement: '收到。' })).ticket as
+  const b = (await h.route({ kind: 'accept', trigger_id: second.id, title: 'Other', worktree_name: 'fix-other' })).ticket as
     { ticket_id: string }
   h.runtime.engine.stopTicket(b.ticket_id)
   // A follow-up reaches the live ticket without an Eval; handed back, its candidate shows where it went.
@@ -478,14 +559,14 @@ it('gives a worker the other messages of the request its ticket was accepted fro
   await h.runtime.receive(first); await h.runtime.receive(second)
   await h.runtime.settings.pause(false, 'panel')
   await h.runtime.pump(); await h.runtime.idle()
-  const accepted = await h.route({ kind: 'accept', trigger_id: second.id, title: 'Retitle', worktree_name: 'retitle', acknowledgement: '收到。' })
+  const accepted = await h.route({ kind: 'accept', trigger_id: second.id, title: 'Retitle', worktree_name: 'retitle' })
   await h.runtime.idle()
   const ticket = h.runtime.store.tickets.get((accepted.ticket as { ticket_id: string }).ticket_id)!
   const other = ticket.origin.triggerIds.find(id => id !== ticket.origin.triggerId)!
   expect(ticket.origin.triggerIds).toHaveLength(2)
-  const message = h.relays(`worker-${ticket.id}`)[0]!
+  const message = h.relays(h.acceptedSession(ticket))[0]!
   expect(message.batch).toEqual([expect.objectContaining({ trigger_id: other, preview: expect.any(String), read: `trigger/${other}` })])
-  const page = await h.runTool(`worker-${ticket.id}`, 'orchestrator_read', { resource: `ticket/${ticket.id}` })
+  const page = await h.runTool(h.acceptedSession(ticket), 'orchestrator_read', { resource: `ticket/${ticket.id}` })
   expect(page).toMatchObject({ batch: [{ trigger_id: other, read: `trigger/${other}` }] })
-  expect(await h.runTool(`worker-${ticket.id}`, 'orchestrator_read', { resource: `trigger/${other}` })).toMatchObject({ trigger_id: other })
+  expect(await h.runTool(h.acceptedSession(ticket), 'orchestrator_read', { resource: `trigger/${other}` })).toMatchObject({ trigger_id: other })
 })

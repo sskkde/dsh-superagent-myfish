@@ -38,7 +38,8 @@ Shutdown cancels turns, waits for passes, effects and agents, restores the proce
 | --- | --- | --- |
 | Setup | `src/app/setup.ts` | Resolves the repository and the accounts by probing their CLIs the way worker shells run them, writes and applies the workers' environment and command shims, and keeps the setup problems; Settings checks a changed account through it, and restarts through it, which runs setup again |
 | Passes | `src/app/passes.ts` | One pass at a time, every two seconds and whenever a command asks: the due effects, then `Engine.evaluateDue`; a Source's Trigger reaches the Engine through it |
-| Outbox | `src/app/outbox.ts` | The Engine's `Outbox` port, and the only writer of the receipts: `send` keeps a message's receipt and queues its `reply` effect in one transaction, and the effect's handler sends it through `SourceRegistry.send`; a message waits while its Source is off, and is dropped when the conversation is gone or not listened to |
+| Outbox | `src/app/outbox.ts` | The Engine's `Outbox` port, and the only writer of the receipts: `send` keeps a message's receipt and queues its `reply` effect in one transaction, and the effect's handler sends it through `SourceRegistry.send`; a message waits while its Source is off, and is dropped when the conversation is gone or not listened to. For a Source that declares `durableDelivery` (R1 §7.3) the attempt ledger is committed before dispatch, so an `unknown` attempt stays frozen and only a provably unsubmitted failure re-enters the bounded retry |
+| Artifacts | `src/app/artifacts.ts` | The R3 ArtifactPort (contract §7): `publish`/`publish_status_only` seal document and artifact bytes into the content-addressed archive first and only then publish the manifest `ready`; `prepare_delivery` stages the deterministic single-Markdown or bounded-ZIP package (fixed mechanical ZIP with CRC read-back verification); `inspect` is metadata-only and historical reads stay closed in R3; `revoke` denies durably before its best-effort cleanup, and startup reconciliation converges crash-window orphans on file evidence without re-running anything |
 | Notices | `src/app/notices.ts` | Converts domain events and worker activity into main-Session messages. `eventNotice` handles domain notices; `reportRelay` forwards questions immediately, keeps ordinary progress on its Ticket, and relays other reports; `followupRelay` names the Tickets that own a human follow-up. Relays arriving during a turn are delivered together at its next step through the DeepSeek Harness inbox |
 
 ### Engine
@@ -245,6 +246,7 @@ Each model request binds the Session to the current prompt revision. The revisio
 | Glue | Translates |
 | --- | --- |
 | `src/app/runtime.ts` | The composition root: builds the parts with the interfaces they use, registers the routes and the Source host, and starts and stops dsh-superagent |
+| `src/app/artifacts.ts` | The R3 ArtifactPort (contract §7): sealing and hash binding of task documents into the content-addressed archive, the deterministic single-Markdown or bounded-ZIP package with CRC read-back verification, metadata-only inspection, durable revocation and startup reconciliation |
 | `src/app/notices.ts` | Domain events and worker reports into notices and relays for the main Session |
 | `src/app/tools/main.ts`, `src/app/tools/executor.ts` | Tool arguments of the main Session and the Executor Sessions into calls of the core classes, and their results into cards |
 | `src/app/http.ts`, `src/app/views/`, `src/app/api.ts` | HTTP requests into calls, and Store reads into the panel's views; `api.ts` types every route for the panel |
@@ -316,7 +318,8 @@ Some generic modules still refer directly to GitHub or Feishu:
 | `src/app/runtime.ts` | The Runtime, the composition root, with its start and stop |
 | `src/app/setup.ts` | Setup, and `setupChanged`, whether a save changes a field setup reads |
 | `src/app/passes.ts` | Passes, the pass scheduler |
-| `src/app/outbox.ts` | The Outbox: the Engine's `Outbox` port, the receipts and the `reply` effects that send them |
+| `src/app/outbox.ts` | The Outbox: the Engine's `Outbox` port, the receipts, the `reply` effects that send them and the durable attempt ledger of a Source that declares `durableDelivery` |
+| `src/app/artifacts.ts` | The R3 ArtifactPort (contract §7): sealing and hash binding of task documents into the content-addressed archive, the deterministic single-Markdown or bounded-ZIP package with CRC read-back verification, metadata-only inspection, durable revocation and startup reconciliation |
 | `src/app/notices.ts` | The main Session's notices and relays: `eventNotice`, `reportRelay`, `resultRelay` and `followupRelay` |
 | `src/app/store.ts` | The Store, and `Receipt`, a message of the outbox |
 | `src/app/store-read.ts` | `storeReads`: the Store's read queries for the views, the tools and the Sources' polls, which never write |
@@ -397,9 +400,16 @@ Some generic modules still refer directly to GitHub or Feishu:
 | `src/client/locales.ts` | All copy in both languages, and the glossary of [001 Domain model](001-domain.md) |
 | `src/client/client.css`, `css.d.ts` | The panel's stylesheet, loaded as text |
 | `src/contract/schema-v1.ts` | R1 schema v1 runtime validators (`NormalizedInbound`, `AuthContext`, `Audience`, `ExecutionRef`): strict unknown-field rejection, event-key recomputation and a 32 KiB UTF-8 cap |
-| `src/router/accept.ts` | R1 accept seam: transport-auth binding, event-key idempotent receive, one Ticket per event, owner fencing and the Outbox six-state machine (MOCK layer; durable Store is a later batch) |
-| `src/channel/qq-channel.ts` | R1 host-side ChannelPort: validates a bridge-normalized inbound, derives transport auth, runs the idempotent accept seam and returns structured receipts; registers with `qqBridge` when present |
-| `src/channel/store.ts` | R1 synthetic SQLite store: durable receive ledger plus ticket/owner rows so dedup and ownership survive an isolated host restart (W3-4) |
+| `src/router/admission.ts` | R2 admission barrier: durable per-scope deny/allow with a monotone epoch; `require()` refuses before running the operation (deny-before-reuse), and the record survives a barrier rebuild from the same store |
+| `src/router/source-dependencies.ts` | R2 source lineage: consumer→source refs/generation without content, invalidation/revocation, staleness queries the Router uses to fence stale projections |
+| `src/router/session-index.ts` | R2 session index: audience-filtered listing (group viewers never see private or other groups), bounded slices that carry revision/generation/purpose, and no existence side channel |
+| `src/router/role-queues.ts` | R2 role queues: one active batch per (role, session), coalesce/max-wait/max-pending bounds, a separate notice queue with age promotion, and cancel that never touches Tickets |
+| `src/router/tool-profile.ts` | R2 tool profile: the five-set intersection (`router_required ∩ principal_grant ∩ role_allowed ∩ ticket_mandate ∩ current_state`) with a stable hash, per-scope restrict + monotone guard (scope-local tools included), dispatch/time budget checks, and the trusted-root path resolver |
+| `src/router/approval.ts` | R2 approval adapter: a narrow Mandate/Approval store (not a second审批库) that binds one approval to具体 event/id, action, args, target, audience, expiry and single consumption |
+| `src/router/role-sessions.ts` | R2 role sessions: real `ctx.agents.create({..., setup})` creation with the prompt snapshot, profile and guard bound before publication; generation-fenced handles with no `danger-full-access` |
+| `src/router/decide.ts` | R2 deterministic routing decision: deny/silent/dialogue/brain/ticket by identity, subscription, scope, approval reference, active ticket and task intent — ordinary chat never mints a Ticket |
+| `src/router/accept.ts` | R1 accept seam: transport-auth binding, event-key idempotent receive with a payload digest, one Ticket per event, owner fencing and the Outbox six-state machine (MOCK layer; the R1 channel batch wires it to the original Store) |
+| `src/channel/qq-channel.ts` | R1 host-side ChannelPort: authenticates the bridge transport session (constant-time token compare, bot identity bound to the session), validates and ACL-checks each normalized inbound (default-deny without `channelPolicy`), commits the idempotent receive record with the original `Engine.receive` in one `repo.atomic` and returns structured receipts; also exports the `qq` SourceKind whose send is the bridge router-only seam |
 | `src/channel/acl.ts` | R1 host-side ACL: private chats must match the owner list, groups the allowed-group list, and the audience must agree with the transport auth (W1-3) |
 
 `src/sources/github.ts` and `src/sources/feishu.ts` are also the entries of the two Source plugins, built by `tsdown.config.ts` and exported in `package.json` as `./github-watch` and `./feishu-watch`. The bundle's `cordis.patch.yml` inserts the three plugins, with Feishu disabled.
@@ -431,11 +441,17 @@ Some generic modules still refer directly to GitHub or Feishu:
 | `tests/runtime.spec.ts` | The whole application on a simulated DeepSeek Harness host, through tools and HTTP |
 | `tests/tools.spec.ts` | The Sessions' tools: what `orchestrator_read` reads for each role, and the shapes and checks of the other main Session tools |
 | `tests/runtime-concurrency.spec.ts` | Work that overlaps: Triggers during a pass, Tickets that change during deliveries and launches |
+| `tests/r1-r2-product-path.spec.ts` | R1/R2 product path: the Runtime the plugin starts constructs the Router/role services itself; an admitted message is expressed by Dialogue through the Outbox; a group task is acknowledged into the owner's private channel with its ExecutionRef; the task projection is owner-scoped and revoked when the ticket ends |
+| `tests/e02-apply.spec.ts` | The real plugin entry: `apply(ctx, config)` builds the product Runtime itself, the real QQ bridge's transport authentication admits the handler registration, and an owner's chat drives Router decision → Brain tool → Dialogue acknowledgement → unique Outbox → mock OneBot receipt |
 | `tests/http.spec.ts` | The same-origin and loopback checks, the status of each kind of failure, the body limit, path parameters and queries |
 | `tests/settings.spec.ts` | Settings saves that race a model or account check, a Policy sync that a save outran, and the refusals of the pause, a sync and a block |
 | `tests/views.spec.ts` | What the management views derive from the Store, such as the Thread a dropped message belongs to |
 | `tests/timeline.spec.ts` | A Thread's pages and a Trigger's neighbours by time and then id, with every received Trigger's time in one form |
 | `tests/migration.spec.ts` | The schema 11 migration: every stored record in its current shape, and the refusal of older schemas |
+| `tests/r3-execution.spec.ts` | RT01–RT06/RT23 on the real Store: direct execution without a Worker, the durable task budget's atomic reservations and time cap, handoff deltas with unresolved effects, real close/reopen recovery, cancellation outranking the model queue and the closed task surface |
+| `tests/r3-artifacts.spec.ts` | RT07–RT12/RT09/RT21/RT22: document obligations and the 256 KiB bound, the finalReport crash window, idempotent publishing and superseding revisions, path/denied-name rules, single-MD vs bounded-ZIP packages, the ledger status-only fallback, metadata-only inspection with historical reads closed, quotas, revocation and restore refusal |
+| `tests/r3-outbox.spec.ts` | RT13–RT20: one Outbox for text and artifacts, attempt phases with the `may_have_submitted` boundary, the `file_action_ack` confirmation boundary, the capability gate, bounded retries and unknown discipline, real SIGKILL crash windows via the crash child, final delivery after the Assignment closed, staging hygiene and the no-capture boundary |
+| `tests/r3-isolated.spec.ts` | The R3 vertical chain in the isolated host: authenticated private input through the real bridge and ledger to a direct owner, sealed report, one artifact intent and the `file_action_ack` confirmation, with the closed notice schema and real guard refusals |
 | `tests/store.spec.ts` | Repositories and their working sets, in SQLite as in memory, the kv area, with every key of `KV` spelled only in `src/kv.ts` and the migration, settings history and queries |
 | `tests/prompts.spec.ts` | Prompt validation, assembly and versions |
 | `tests/cards.spec.ts` | The rules the built-in text must state, file by file |
@@ -451,7 +467,13 @@ Some generic modules still refer directly to GitHub or Feishu:
 | `tests/docs.spec.ts` | Numbered documents link only to earlier ones, every local link resolves, no document has merge conflict markers, and this document's tables list every module and every test |
 | `tests/r1-router.spec.ts` | R1 schema v1 and Router accept: forged keys, oversized text, unknown fields, auth mismatch, audience denial, idempotent replay and a single ticket |
 | `tests/r1-ledger.spec.ts` | R1 owner fencing and Outbox six states: handoff, stale and terminal reports, crash to unknown, retry only when provably not submitted |
-| `tests/r1-channel.spec.ts` | R1 channel port: idempotent accept, one ticket, restart dedup, unknown fields, oversize text, forged auth, owner/group policy (dynamic revocation), owner backfill, stale/terminal reports and startup outbox recovery |
+| `tests/r2-context.spec.ts` | R2 index/source/admission: audience-filtered listing and slices, generation staleness after invalidation/revocation, durable deny-before-reuse across a barrier rebuild |
+| `tests/r2-control.spec.ts` | R2 queues/control: serial batches per role, queue-full backpressure with a separate notice queue, age-promoted notices, cancel outside the model queue that leaves Tickets untouched |
+| `tests/r2-profiles.spec.ts` | R2 profiles/approvals/paths: five-set profile with a stable hash, monotone guard denials (epoch/args/terminal/budget), scope-local tool refusal, precise approval consumption, trusted-root path resolution, closed Dialogue schema |
+| `tests/r2-roles.spec.ts` | R2 role sessions: `agents.create` with setup before publication, bound snapshot/profile, no dangerous permission preset, fence/dispose and generation isolation |
+| `tests/r2-isolated.spec.ts` | R2 isolated host chain: boots the real RC2 agent loop plus the fake LLM, creates roles through the real factory, and asserts the first model request carries the role prompt and exactly the profile tools (legacy reply/ack invisible, unverified capabilities absent) |
+| `tests/r1-channel.spec.ts` | R1 channel port on the original Store, Engine, Effects and Outbox: transport sessions, default-deny without a channel policy, owner/group ACL, private actor/conversation mismatch, idempotent receive with digest conflict, restart dedup, one ticket per authorized Decision, the owner fence and the durable attempt ledger (`unknown` frozen, bounded retry only when provably unsubmitted) |
+| `tests/r1-durable.spec.ts` | R1 crash recovery: a real child process is SIGKILLed before the receive write, after the receive commit, inside the decision transaction and after the decision commit, and the reopened original Store shows no orphan Ticket/Assignment and no duplicated receive |
 
 `tests/fixtures/` holds what several tests share: `host.ts`, a simulated DeepSeek Harness host; `panel-server.ts` and `panel.tsx`, the fake management API and the panel around a page; `deployment.ts`, a resolved deployment; `git.ts`, the environment of every git the tests start, which names no repository; and `async.ts`.
 
@@ -468,7 +490,8 @@ One SQLite file, `<stateDir>/orchestrator.sqlite`, which only the Store opens.
 | `ticket` | Tickets with their Mandate, origin, execution, Assignments, Channels, Inputs and the Threads they follow; the generated columns `open`, set while it has not ended, and `active`, set while Inputs are undelivered or the latest Assignment is pending or running | Engine |
 | `decision` | Decisions, by Thread | Engine |
 | `effect` | The effect queue: per kind and key, the payload, its order, failed attempts with the last error, and when it is due | Effects; the schema 11 migration queues what earlier versions kept for the main Session |
-| `outbox` | The receipt of each message for a Channel, by id, with the Ticket it is for and its `status`, `pending`, `sent` or `dropped`, kept so an id is never queued twice; for a dropped message, when and why, as the generated column `dropped`, its time, and a reason code. A message that waits has a `reply` effect, which holds its attempts | The Outbox |
+| `outbox` | The receipt of each message for a Channel, by id, with the Ticket it is for and its `status`, `pending`, `sent` or `dropped`, kept so an id is never queued twice; for a dropped message, when and why, as the generated column `dropped`, its time, and a reason code. A message that waits has a `reply` effect, which holds its attempts; a durable Source also stores its delivery attempt `state`, `attempts` and `may_have_submitted` | The Outbox |
+| `channel_receive` | R1 auxiliary receive record per stable event key: the payload digest, the Trigger it names, the audience and the receive time, committed in the same transaction as its Trigger. Ticket and Assignment rows stay the single task authority | The QQ channel host |
 | `kv` | Every other record, by key | The part that names it |
 
 A generated column is computed from its row's JSON and is empty outside its set, and each has an index over its set, so a pass reads only active work. A database that predates a column gets it when the Store opens it.

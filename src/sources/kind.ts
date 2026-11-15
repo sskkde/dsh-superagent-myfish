@@ -42,15 +42,35 @@ export interface SourcePolicyPart<P extends Record<string, unknown>> {
 /** UI link for a channel address; `triggerId` names the Trigger whose own deep link is preferred when available. */
 export interface ChannelLink { url: string; label: Localized; triggerId?: string }
 export type ChannelLinks = Partial<Pick<Deployment, 'repository' | 'feishu'>>
+/** The adapter proved the message was refused BEFORE submission: the Outbox may retry it within its bounded policy. */
+export class NotSubmittedError extends Error {}
+/**
+ * What the transport actually confirmed for one send attempt (R1 §7.3: a receipt binds the intent, the attempt, the
+ * target and the CONFIRMATION LEVEL — a bare `'sent'` string cannot say which of those a channel proved).
+ * `transport-echo` means the transport echoed our own request back; it is not proof of server persistence or reading.
+ */
+export interface SendConfirmation { level: 'transport-echo' | 'bridge-ack' | 'none'; channel_message_id?: string }
+/** The normalized outcome of one send attempt; `confirmation` is only meaningful for `'sent'`. */
+export interface SendOutcome { status: 'sent' | 'gone' | 'unknown'; confirmation?: SendConfirmation }
 /** Outbound messaging adapter for a source kind's threads. */
 export interface SourceChannel<C> {
   /** Whether a reply may still go to `address`; without it, every address may receive replies. */
   allowed?(address: Record<string, string>, config: C): boolean
   /**
-   * Sends a message idempotently by ID; returns `'gone'` when the target conversation no longer accepts replies.
-   * @throws when delivery failed but may succeed on a later retry.
+   * Sends a message idempotently by ID; returns `'gone'` when the target conversation no longer accepts replies and
+   * `'unknown'` when whether anything was submitted cannot be determined (the durable attempt ledger freezes it).
+   * @throws NotSubmittedError when delivery provably did not submit (the Outbox retries within its bounded policy); other throws mean the attempt may have submitted.
    */
-  send(host: Pick<SourceContext, 'commands'>, message: OutboundMessage): Promise<'sent' | 'gone'>
+  send(host: Pick<SourceContext, 'commands'>, message: OutboundMessage): Promise<'sent' | 'gone' | 'unknown' | SendOutcome>
+  /**
+   * R3 §3.4: the controlled artifact branch of one kind — only the sealed staging copy this Outbox prepared is carried,
+   * and the raw file result (a real non-empty `file_id`) travels back for the `file_action_ack` decision. A kind without
+   * this method cannot receive files: the Outbox refuses before staging or submit.
+   */
+  sendArtifact?(host: Pick<SourceContext, 'commands'>, message: OutboundMessage & { artifact: NonNullable<OutboundMessage['artifact']> },
+    staged: { path: string; bytes: number; sha256: string }): Promise<SendOutcome & { file_id?: string }>
+  /** R3 §3.4: the evidence-backed file capability of this kind; absent or `file_enabled: false` means no file deliveries. */
+  capabilities?(): import('../app/artifacts.ts').ChannelCapabilitiesV1 | undefined
   /** Returns the URL and label for `address`; `url` is empty when `links` lack the required deployment info. */
   link(address: Record<string, string>, links: ChannelLinks): ChannelLink
 }
@@ -83,6 +103,8 @@ export interface TriggerContext {
 }
 /** Pluggable source kind descriptor registered with SourceRegistry. */
 export interface SourceKind<C extends Record<string, unknown> = Record<string, unknown>> {
+  /** When true, the Outbox guards this kind's sends with the durable attempt ledger (R1 §7.3). */
+  durableDelivery?: true
   /** Stable ID; a default instance with the same ID exists when none is stored. */
   kind: string
   title: Localized

@@ -144,6 +144,11 @@ export function validateNormalizedInbound(value: unknown): Result<NormalizedInbo
   if (typeof value.actor.display_name !== 'string') {
     return { ok: false, error: { code: 'INVALID_ACTOR', field: 'actor.display_name' } }
   }
+  // A private conversation is keyed by the other party's QQ id: an actor id that disagrees cannot become the owner's
+  // private audience, so the payload is rejected before any ledger row exists (§7.1).
+  if (channel === 'private' && value.conversation_id !== value.actor.id) {
+    return { ok: false, error: { code: 'PRIVATE_ACTOR_MISMATCH', field: 'actor.id' } }
+  }
   if (!isRecord(value.content) || typeof value.content.text !== 'string') {
     return { ok: false, error: { code: 'INVALID_CONTENT', field: 'content' } }
   }
@@ -151,6 +156,11 @@ export function validateNormalizedInbound(value: unknown): Result<NormalizedInbo
   if (contentExtra.length > 0) return { ok: false, error: { code: 'UNKNOWN_FIELD', field: `content.${contentExtra[0]}` } }
   if (Buffer.byteLength(value.content.text, 'utf8') > NORMALIZED_INBOUND_MAX_BYTES) {
     return { ok: false, error: { code: 'INPUT_TOO_LARGE', field: 'content.text' } }
+  }
+  // R1 的可信入站只有文本：附件型消息（图片/文件/语音/转发）必须由桥侧 fail-closed 拒绝；若仍到达这里，
+  // 空正文说明真正的载荷没有被受控指针表达，按缺内容拒绝，不能当成「无附件的普通文本」接收。
+  if (value.content.text.trim() === '') {
+    return { ok: false, error: { code: 'EMPTY_CONTENT', field: 'content.text' } }
   }
   if (!isRecord(value.signals)) return { ok: false, error: { code: 'INVALID_SIGNALS', field: 'signals' } }
   const signals = value.signals

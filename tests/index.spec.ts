@@ -1,13 +1,20 @@
 import { expect, it, vi } from 'vitest'
 import { Config, type Machine } from '../src/deployment.ts'
+import type { ChannelPolicy } from '../src/channel/acl.ts'
 import { apply } from '../src/index.ts'
 
-// Stub Runtime to capture the resolved Machine settings and restart callback.
-const runtimes = vi.hoisted(() => [] as { machine: Machine; restart: () => void }[])
+// Stub Runtime to capture the resolved Machine settings, the restart callback and the trusted channel-policy
+// accessor `apply` installs (F02: the mock must carry every method apply calls — a missing one fails the test
+// before its own assertions, which is how the real Runtime's setChannelPolicySource was misread as missing).
+const runtimes = vi.hoisted(() => [] as { machine: Machine; restart: () => void; policySource?: () => ChannelPolicy | undefined }[])
 vi.mock('../src/app/runtime.ts', () => ({ Runtime: class {
   ready = Promise.resolve()
+  policySource: (() => ChannelPolicy | undefined) | undefined = undefined
   constructor(_ctx: unknown, readonly machine: Machine, readonly restart: () => void) { runtimes.push(this) }
   configured() { return true }
+  setCoreSource() {}
+  // Same signature as the real Runtime: the accessor is re-read on every use, never a snapshot.
+  setChannelPolicySource(read: () => ChannelPolicy | undefined): void { this.policySource = read }
   async stop() {}
 } }))
 /** Simulate the Cordis loader updating a volatile configuration reference in place. */
@@ -59,4 +66,22 @@ it('refuses keys of the previous configuration before registering anything', asy
   await expect(apply(ctx as never, Config({ stateDir: '/srv/state', github: { cli: 'gh' } } as never))).rejects.toThrow('github (now on the GitHub Source)')
   expect(ctx.on).not.toHaveBeenCalled()
   expect(ctx.inject).not.toHaveBeenCalled()
+})
+
+it('installs the trusted channel-policy accessor that reads the current volatile policy on every call', async () => {
+  const { ctx } = context()
+  const config = Config({ stateDir: '/srv/state',
+    channelPolicy: { ownerIds: ['10001'], allowedGroups: ['20001'], transportToken: 'token-1', hostCapability: 'cap-1' } })
+  await apply(ctx as never, config)
+  // These mock assertions only prove that `apply` installs an accessor reading the CURRENT volatile configuration;
+  // that the real Runtime propagates a revocation to its consumers stays a real-Runtime acceptance duty.
+  const source = runtimes.at(-1)!.policySource
+  expect(typeof source).toBe('function')
+  expect(source?.()).toEqual({ owner_ids: ['10001'], allowed_groups: ['20001'] })
+  // A volatile configuration change applies without a restart: the SAME accessor reads the new grants.
+  commit(config.channelPolicy, { ownerIds: ['10002'], allowedGroups: ['20001'], transportToken: 'token-2', hostCapability: 'cap-2' })
+  expect(source?.()).toEqual({ owner_ids: ['10002'], allowed_groups: ['20001'] })
+  // After a revocation it reads the current (revoked) policy — never a snapshot captured at apply time.
+  commit(config.channelPolicy, { ownerIds: [], allowedGroups: ['20001'], transportToken: 'token-3', hostCapability: 'cap-3' })
+  expect(source?.()).toEqual({ owner_ids: [], allowed_groups: ['20001'] })
 })

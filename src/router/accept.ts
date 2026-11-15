@@ -53,7 +53,22 @@ function sha256(text: string): string {
   return createHash('sha256').update(text, 'utf8').digest('hex')
 }
 
-function payloadDigest(inbound: NormalizedInboundV1, argsDigest: string): string {
+/**
+ * What the digest additionally binds beyond the normalized payload (R1 §7.2: 正文/附件受控指针、目标、
+ * Audience、操作与授权）。The channel host passes the values it actually enforced, so a replay that
+ * changed the target, the audience or the operation cannot be mistaken for a duplicate.
+ */
+export interface DigestContext {
+  /** 本次接收的受控操作标识（当前只有 `receive`）。 */
+  readonly operation?: string
+  /** 实际生效的授权摘要（例如 `group-owner:<owner>`、`private-owner`）。 */
+  readonly authorization?: string
+  /** 受控附件指针（只放允许的定位符，不放正文）；缺省表示该输入没有附件。 */
+  readonly attachments?: readonly string[]
+}
+
+/** Stable digest of the validated inbound event plus the enforced target/audience/operation/authorization (R1 §7.2). */
+export function payloadDigest(inbound: NormalizedInboundV1, argsDigest: string, context: DigestContext = {}): string {
   return sha256(JSON.stringify({
     schema_version: inbound.schema_version,
     source: inbound.source,
@@ -66,6 +81,12 @@ function payloadDigest(inbound: NormalizedInboundV1, argsDigest: string): string
     text: inbound.content.text,
     mentioned_bot: inbound.signals.mentioned_bot,
     reply_to: inbound.signals.reply_to,
+    // 调试/回放标记也入摘要：同一 event_key 以不同来源标记到达是异参冲突，不能静默当作重复
+    injected: inbound.signals.injected,
+    replayed: inbound.signals.replayed,
+    operation: context.operation ?? 'receive',
+    authorization: context.authorization ?? '',
+    attachments: context.attachments ?? [],
     args_digest: argsDigest,
   }))
 }

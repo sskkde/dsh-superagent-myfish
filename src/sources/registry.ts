@@ -1,5 +1,6 @@
 /** Registry of installed Source kinds, their configured instances, and the Engine's SourceScope implementation. */
 import type { ChannelRef, OutboundMessage, ScopeResult, SourceScope, Trigger } from '../core/index.ts'
+import type { SendOutcome } from './kind.ts'
 import type { Commands } from '../infra/commands.ts'
 import { HealthBoard, type HealthEntry } from '../infra/health.ts'
 import { AdmissionTableSchema, type Settings } from '../policy.ts'
@@ -90,12 +91,29 @@ export class SourceRegistry implements SourceScope {
   }
   /**
    * Sends a message idempotently through its Channel's kind; returns `'waiting'` while the kind is not installed, or
-   * `'gone'` when the target (or a kind without channels) can never receive it.
+   * `'gone'` when the target (or a kind without channels) can never receive it. An artifact payload is narrowed to the
+   * kind's controlled `sendArtifact` branch BEFORE any legacy text adapter runs: a kind without the artifact branch is
+   * refused here, never handed an empty text or a bare path (R3 §3.4).
    */
-  async send(message: OutboundMessage, commands: Commands): Promise<'sent' | 'gone' | 'waiting'> {
+  async send(message: OutboundMessage, commands: Commands, staged?: { path: string; bytes: number; sha256: string }):
+    Promise<'waiting' | 'sent' | 'gone' | 'unknown' | SendOutcome> {
     const kind = this.kinds.get(message.channel.source)
     if (!kind) return 'waiting'
-    return kind.channel ? kind.channel.send({ commands }, message) : 'gone'
+    if (!kind.channel) return 'gone'
+    if (message.artifact !== undefined) {
+      if (kind.channel.sendArtifact === undefined || staged === undefined) return 'gone'
+      // The adapter may answer with a bare status or a structured outcome; the Outbox maps the file_id evidence itself.
+      return await kind.channel.sendArtifact({ commands }, message as OutboundMessage & { artifact: NonNullable<OutboundMessage['artifact']> }, staged)
+    }
+    // The adapter may answer with a bare status (older kinds) or with a structured outcome that also names the
+    // transport's confirmation level; the Outbox normalizes both before it persists the attempt.
+    return await kind.channel.send({ commands }, message)
+  }
+  /** Whether the installed kind for `source` declares the durable delivery attempt ledger (R1 §7.3); an uninstalled kind never does. */
+  durable(source: string): boolean { return this.kinds.get(source)?.durableDelivery === true }
+  /** R3 §3.4: the verified file capability of the kind behind `source`; absent means files are refused before staging. */
+  artifactCapability(source: string): import('../app/artifacts.ts').ChannelCapabilitiesV1 | undefined {
+    return this.kinds.get(source)?.channel?.capabilities?.()
   }
   link(channel: ChannelRef, links: ChannelLinks): ChannelLink {
     const link = this.kinds.get(channel.source)?.channel?.link(channel.address, links)

@@ -29,7 +29,7 @@ export function directionAllowed(value: unknown): value is AdmissionDirection {
 }
 export interface Assessment {
   decision: 'accept' | 'ignore' | 'unavailable'; rule_assessments: RuleAssessment[]; direction: unknown
-  title: string; scope: string; reason: string; intent_evidence?: string | null; acknowledgement?: string | null; worktree_name?: string
+  title: string; scope: string; reason: string; intent_evidence?: string | null; worktree_name?: string
 }
 /**
  * Validate an assessment against enabled rules and convert it into an engine `AssessmentOutcome`.
@@ -56,7 +56,7 @@ export function assessmentOutcome(assessment: Assessment, settings: Pick<Setting
     const proposal = { title, scope, worktree_name: name }
     return { kind: 'ignore', audit: { ...audit, would_accept: true, proposal }, reason: { code: 'observed', values: { text: assessment.reason } } }
   }
-  return { kind: 'accept', title, scope, reason: assessment.reason, ...(assessment.acknowledgement ? { acknowledgement: assessment.acknowledgement } : {}),
+  return { kind: 'accept', title, scope, reason: assessment.reason,
     rules: matches.map(match => match.rule_id), audit, ...(name ? { name } : {}) }
 }
 const DEFAULT_RULES = [
@@ -94,14 +94,34 @@ export const ExecutorConfigSchema = z.object({
   directory: z.string().trim().refine(path => path === '' || path.startsWith('/'), 'An absolute path, or empty for <stateDir>/work').default(''),
   prepare: z.string().max(LIMITS.prepareCommand).default(''),
   blockedCommands: z.array(CommandNameSchema).default([]),
+  /**
+   * R3 §3.1: the delegated task budget of one ticket, taken from the approved policy as bounded positive integers —
+   * never 0 or Infinity. The budget is durable on the Ticket: a handoff, restart or re-evaluation never resets it.
+   */
+  taskBudget: z.object({
+    maxDispatches: z.number().int().min(1).max(4096).default(64),
+    wallTimeMs: z.number().int().min(1000).max(86_400_000).default(1_800_000),
+    maxTokens: z.number().int().min(1).max(100_000_000).default(65_536),
+  }).strict().default(() => ({ maxDispatches: 64, wallTimeMs: 1_800_000, maxTokens: 65_536 })),
 }).strict()
 export const SourceInstanceSchema = z.object({ enabled: z.boolean().default(true), config: z.record(z.string(), z.unknown()).default({}) }).strict()
+/**
+ * R3 §3.3: the artifact delivery constraints, bounded positive integers with the contract's initial values —
+ * per-task entries and bytes, and the managed archive quota. Quotas stop new archives; they never delete old
+ * versions or source files, and they never block a cancellation, revocation or status-only fallback.
+ */
+export const DeliveryLimitsSchema = z.object({
+  maxFilesPerTask: z.number().int().min(1).max(32).default(32),
+  maxTaskBytes: z.number().int().min(1).max(52_428_800).default(52_428_800),
+  archiveQuotaBytes: z.number().int().min(1024).max(1_073_741_824).default(1_073_741_824),
+}).strict().default(() => ({ maxFilesPerTask: 32, maxTaskBytes: 52_428_800, archiveQuotaBytes: 1_073_741_824 }))
 export const SettingsSchema = z.object({
   paused: z.boolean().default(false),
   sources: z.record(z.string().regex(/^[a-z][a-z0-9-]*$/), SourceInstanceSchema).default({}),
   policy: PolicyConfigSchema.default(() => PolicyConfigSchema.parse({})),
   eval: EvalConfigSchema.default(() => EvalConfigSchema.parse({})),
   executor: ExecutorConfigSchema.default(() => ExecutorConfigSchema.parse({})),
+  delivery: DeliveryLimitsSchema.default(() => DeliveryLimitsSchema.parse({})),
 }).strict()
 export type Settings = z.infer<typeof SettingsSchema>
 export type SettingsBlock = 'policy' | 'eval' | 'executor' | `source:${string}`

@@ -1,15 +1,28 @@
 /** Reliable outbound message delivery backed by persistent receipts and retried reply effects. */
-import type { OutboundMessage, Outbox as OutboxPort, ReplyStatus } from '../core/index.ts'
+import { createHash } from 'node:crypto'
+import { latestAssignment, runningAssignment, type OutboundMessage, type Outbox as OutboxPort, type ReplyStatus } from '../core/index.ts'
 import type { Commands } from '../infra/commands.ts'
 import { checkedImText } from '../infra/text.ts'
 import type { SourceRegistry } from '../sources/registry.ts'
+import { NotSubmittedError } from '../sources/kind.ts'
 import { FAILURES_BEFORE_ERROR, Later, type Effects } from './effects.ts'
+import { FILE_ACTION_ACK, type SealedDeliveryRefV1 } from './artifacts.ts'
 import type { Store } from './store.ts'
 
+const addressKey = (channel: OutboundMessage['channel']): string => `${channel.source}:${channel.address.kind}:${channel.address.conversation_id}`
+const toTaskChannel = (channel: OutboundMessage['channel'], task: OutboundMessage['channel']): boolean => addressKey(channel) === addressKey(task)
+/** The initial bounded retry total for one artifact intent (R3 §3.4): only provably-not-submitted attempts consume it. */
+export const MAX_ARTIFACT_ATTEMPTS = 2
+
 export interface OutboxHost {
-  readonly store: Pick<Store, 'atomic' | 'receipts'>
+  readonly store: Pick<Store, 'atomic' | 'receipts' | 'deliveries' | 'tickets' | 'triggers'>
   readonly effects: Pick<Effects, 'enqueue' | 'cancel' | 'handle' | 'idle'>
-  readonly sources: Pick<SourceRegistry, 'instance' | 'channelAllowed' | 'send'>
+  readonly sources: Pick<SourceRegistry, 'instance' | 'channelAllowed' | 'send' | 'durable' | 'artifactCapability'>
+  /**
+   * The R3 ArtifactPort: staging of sealed packages for one attempt, and its release. Optional so a host without the
+   * ArtifactPort keeps working for text — the first artifact intent without it is refused before staging or submit.
+   */
+  readonly artifacts?: Pick<import('./artifacts.ts').Artifacts, 'prepareDelivery' | 'releaseStage'>
   readonly commands: Commands
   paused(): boolean
 }
@@ -22,11 +35,30 @@ export interface OutboxHost {
 export class Outbox implements OutboxPort {
   constructor(private readonly host: OutboxHost) {
     host.effects.handle('reply', (_payload, id) => this.deliver(id), { limit: () => host.paused() ? 0 : 1, retry: [5000, 300_000] })
+    // R1 §7.3 recovery: residual `sending` attempts converge to `unknown` (may have submitted)
+    // and are never re-sent by a plain retry.
+    host.store.atomic(() => { host.store.deliveries.reconcileSending() })
   }
   /** Record a message receipt and enqueue its delivery effect atomically; duplicate message IDs are ignored. */
   send(message: OutboundMessage): void {
     // Validate IM reply length here; acknowledgements are already validated when decided.
     if (message.kind === 'reply' && message.channel.source === 'feishu') checkedImText(message.text)
+    // R1 §7.2: every ticket-bound intent names its exact owner; a ticketId-only path (or a ref for another ticket) is refused
+    // at the submit entry instead of being treated as never stale.
+    if (message.ticketId !== undefined) {
+      if (message.execution === undefined) throw new Error('EXECUTION_REF_REQUIRED: a ticket-bound message needs a trusted Assignment ref')
+      if (message.execution.ticketId !== message.ticketId) throw new Error('EXECUTION_REF_MISMATCH: the ref names another ticket')
+    }
+    // R3 §3.4: a file is an artifact payload with its manifest, package hash and delivery key — never a path in the
+    // legacy text string. An artifact intent is always ticket-bound (its obligation lives with the task).
+    if (message.artifact !== undefined) {
+      const payload = message.artifact
+      if (message.ticketId === undefined || message.execution === undefined) throw new Error('ARTIFACT_INTENT_UNBOUND: a file delivery names its ticket and owner')
+      if (!Number.isSafeInteger(payload.manifestRevision) || payload.manifestRevision < 1) throw new Error('ARTIFACT_INTENT_INVALID: manifest revision')
+      if (!(payload.bytes > 0) || !/^[0-9a-f]{64}$/.test(payload.packageSha256) || payload.deliveryKey === '' || payload.filename === '') {
+        throw new Error('ARTIFACT_INTENT_INVALID: package payload')
+      }
+    }
     const { store, effects } = this.host
     store.atomic(() => { if (store.receipts.add(message)) effects.enqueue('reply', message.id, {}) })
   }
@@ -36,17 +68,169 @@ export class Outbox implements OutboxPort {
     store.atomic(() => { if (store.receipts.withdraw(id)) effects.cancel('reply', id) })
   }
   sent(): Promise<void> { return this.host.effects.idle('reply') }
+  /** Whether the receipt's cited execution no longer owns its ticket (or the intent is not legal in its terminal state). */
+  private stale(receipt: { kind: OutboundMessage['kind']; ticketId?: string; channel: OutboundMessage['channel']; execution?: OutboundMessage['execution']; artifact?: OutboundMessage['artifact'] }): boolean {
+    // Persisted pre-ref receipts (ticketId only) have no trusted owner: never dispatch them, settle as superseded.
+    if (receipt.ticketId !== undefined && receipt.execution === undefined) return true
+    const execution = receipt.execution
+    if (execution === undefined) return false
+    const ticket = this.host.store.tickets.get(execution.ticketId)
+    if (ticket !== undefined) {
+      // R1-1: a group-origin ticket's result belongs to its verified private task channel; legacy group tickets without one,
+      // and any intent addressed elsewhere (including the original group), are dropped instead of leaking to the group.
+      // A private-origin ticket may address any of its own subscribed channels (no group mapping existed to verify).
+      const origin = this.host.store.triggers.get(ticket.origin.triggerId)?.channel
+      const groupOrigin = origin?.address?.kind === 'group'
+      if (groupOrigin && (ticket.taskChannel === undefined || !toTaskChannel(receipt.channel, ticket.taskChannel))) return true
+      // R3 §3.4: a file delivery always goes to the ticket's private task target (its own private conversation when the
+      // task started private) — a group target, or any other conversation, is stale even for a private-origin ticket.
+      if (receipt.artifact !== undefined) {
+        const target = ticket.taskChannel ?? (origin?.address?.kind === 'private' ? origin : undefined)
+        if (target === undefined || !toTaskChannel(receipt.channel, target)) return true
+      }
+    }
+    if (ticket === undefined) return true
+    const cited = ticket.assignments[execution.ownerEpoch - 1]
+    if (cited === undefined || cited.id !== execution.assignmentId) return true
+    const current = runningAssignment(ticket) ?? latestAssignment(ticket)
+    if (current?.id !== cited.id) return true
+    // A final result and a fixed terminal PR notice may still go out after the ticket ends; a late acknowledgement or
+    // attention message may not.
+    return ticket.ended !== undefined && receipt.kind !== 'reply' && receipt.kind !== 'notice'
+  }
   private async deliver(id: string): Promise<void> {
     const { store, sources, commands } = this.host
     const receipt = store.receipts.get(id)
     if (receipt?.status !== 'pending') return
+    // R1 §7.2: an intent composed under a superseded Assignment, or one that asks to acknowledge a terminal ticket, is never
+    // dispatched. The check runs at the submit entry against the live ledger, not at composition time.
+    if (this.stale(receipt)) {
+      store.atomic(() => {
+        if (receipt.delivery !== undefined) store.deliveries.settle(receipt.id, 'superseded', receipt.delivery.may_have_submitted)
+        store.receipts.settle(receipt, 'channelIgnored')
+      })
+      return
+    }
     if (!sources.instance(receipt.channel.source)?.enabled) throw new Later('The Source is off or not installed')
     // Hold later messages for the same ticket and conversation behind an earlier pending message until it exceeds the failure threshold.
     if (store.receipts.behind(id, FAILURES_BEFORE_ERROR)) throw new Later('An earlier message of this ticket to this conversation waits')
     if (!sources.channelAllowed(receipt.channel)) { store.receipts.settle(receipt, 'channelIgnored'); return }
+    const durable = sources.instance(receipt.channel.source) !== undefined && sources.durable(receipt.channel.source)
+    if (durable) {
+      // R1 §7.3: durable attempt ledger. unknown/sent are terminal (never re-sent); the attempt is committed BEFORE
+      // dispatch and `may_have_submitted` immediately before the external submit (R3 §3.4). Only a provably-not-submitted
+      // failure (NotSubmittedError) downgrades to failed and re-enters the bounded retry.
+      const ledger = receipt.delivery
+      if (ledger?.state === 'unknown' || ledger?.state === 'sent') return
+      if (receipt.artifact !== undefined && (ledger?.attempts ?? 0) >= MAX_ARTIFACT_ATTEMPTS) {
+        // R3 §3.4: the same intent accumulates at most two submit attempts; unknown spends none of them and is never auto-retried.
+        store.atomic(() => store.deliveries.settle(id, 'failed', ledger?.may_have_submitted === true))
+        return
+      }
+      // R3 §3.4: capability gate BEFORE staging or submit. Missing, unverified, oversized or wrong-mode file capability
+      // refuses the attempt as provably not submitted (the intent pauses, the artifact stays sealed).
+      const capability = receipt.artifact === undefined ? undefined : sources.artifactCapability(receipt.channel.source)
+      const payload = receipt.artifact
+      if (payload !== undefined) {
+        const usable = capability !== undefined && capability.file_enabled === true
+          && capability.staging_modes.includes('local_path')
+          && (capability.verified_max_file_bytes === undefined || payload.bytes <= capability.verified_max_file_bytes)
+          && (capability.verified_max_wire_bytes === undefined || payload.bytes <= capability.verified_max_wire_bytes)
+          && (capability.allowed_mime.length === 0 || capability.allowed_mime.some(mime => payload.filename.toLowerCase().endsWith(mime)))
+        if (!usable) {
+          store.atomic(() => {
+            const attemptId = store.deliveries.begin(id, { payloadSha256: payload.packageSha256, targetDigest: targetDigestOf(receipt.channel) })
+            if (attemptId !== undefined) store.deliveries.resolveAttempt(id, attemptId, 'not_submitted', undefined, 'CAPABILITY_NOT_VERIFIED')
+            store.deliveries.settle(id, 'failed', false)
+          })
+          return
+        }
+      }
+      let attemptId: string | undefined
+      let staged: SealedDeliveryRefV1 | undefined
+      store.atomic(() => {
+        attemptId = store.deliveries.begin(id, { payloadSha256: payload?.packageSha256, targetDigest: targetDigestOf(receipt.channel) })
+      })
+      if (attemptId === undefined) return
+      if (payload !== undefined) {
+        const artifacts = this.host.artifacts
+        if (artifacts === undefined) {
+          store.atomic(() => store.deliveries.resolveAttempt(id, attemptId!, 'not_submitted', undefined, 'ARTIFACT_PORT_UNAVAILABLE'))
+          store.atomic(() => store.deliveries.settle(id, 'failed', false))
+          return
+        }
+        try {
+          staged = artifacts.prepareDelivery(payload.manifestId, attemptId, id)
+        } catch (error) {
+          store.atomic(() => store.deliveries.resolveAttempt(id, attemptId!, 'not_submitted', undefined, 'STAGE_FAILED'))
+          store.atomic(() => store.deliveries.settle(id, 'failed', false))
+          throw new Later(`Staging failed; retrying: ${String(error).slice(0, 200)}`)
+        }
+      }
+      let sent: 'waiting' | 'sent' | 'gone' | 'unknown' | { status: 'sent' | 'gone' | 'unknown'; confirmation?: { level: string; channel_message_id?: string }; file_id?: string }
+      try {
+        // R3 §3.4: the durable `may_have_submitted` write happens immediately before the external submit — from here on
+        // a crash or timeout conservatively means unknown, whatever the local code believes it "had time to do".
+        store.atomic(() => store.deliveries.maySubmit(id, attemptId!))
+        sent = await sources.send(receipt, commands, staged === undefined ? undefined : { path: staged.stagingPath, bytes: staged.bytes, sha256: staged.packageSha256 })
+      } catch (error) {
+        if (error instanceof NotSubmittedError) {
+          store.atomic(() => store.deliveries.resolveAttempt(id, attemptId!, 'not_submitted', undefined, 'NOT_SUBMITTED'))
+          store.atomic(() => store.deliveries.settle(id, 'failed', false))
+          if (staged !== undefined) this.host.artifacts?.releaseStage(staged.stagingId)
+          throw new Later(`Not submitted; retrying: ${String(error.message).slice(0, 200)}`)
+        }
+        // Unexplained failure: converge to unknown (may have submitted); plain retries never re-send.
+        store.atomic(() => store.deliveries.resolveAttempt(id, attemptId!, 'unknown', undefined, 'SUBMIT_OUTCOME_UNCLEAR'))
+        store.atomic(() => store.deliveries.settle(id, 'unknown', true))
+        return
+      }
+      if (sent === 'waiting') throw new Later('The Source is not installed')
+      const result = typeof sent === 'string' ? { status: sent } : sent
+      if (result.status === 'unknown') {
+        store.atomic(() => store.deliveries.resolveAttempt(id, attemptId!, 'unknown', undefined, 'OUTCOME_UNKNOWN'))
+        store.atomic(() => store.deliveries.settle(id, 'unknown', true))
+        return
+      }
+      if (receipt.artifact !== undefined) {
+        // R3 §3.4: only a trusted file action with a REAL non-empty file_id confirms; a wrapper ok, a temporary path or a
+        // missing/null file_id is unknown (never re-sent, never repaired).
+        const fileId = typeof (result as { file_id?: unknown }).file_id === 'string' ? (result as { file_id: string }).file_id : ''
+        if (result.status === 'sent' && fileId !== '') {
+          store.atomic(() => {
+            store.deliveries.resolveAttempt(id, attemptId!, 'confirmed', { level: FILE_ACTION_ACK, file_id: fileId,
+              ...(result.confirmation?.channel_message_id !== undefined ? { message_id: result.confirmation.channel_message_id } : {}) })
+            store.deliveries.settle(id, 'sent', true, { level: FILE_ACTION_ACK, ...(result.confirmation?.channel_message_id !== undefined ? { channel_message_id: result.confirmation.channel_message_id } : {}) })
+          })
+          store.receipts.settle(receipt, 'sent')
+          if (staged !== undefined) this.host.artifacts?.releaseStage(staged.stagingId)
+          return
+        }
+        store.atomic(() => store.deliveries.resolveAttempt(id, attemptId!, 'unknown', undefined, 'FILE_ACK_INCOMPLETE'))
+        store.atomic(() => store.deliveries.settle(id, 'unknown', true))
+        return
+      }
+      // 成功发送时把渠道确认层级与渠道消息 id 一并落到 attempt 上（§7.3：回执要绑定确认层级）。
+      store.atomic(() => store.deliveries.settle(id, 'sent', true, result.confirmation))
+      store.receipts.settle(receipt, result.status === 'gone' ? 'channelGone' : 'sent')
+      if (staged !== undefined) this.host.artifacts?.releaseStage(staged.stagingId)
+      return
+    }
     // A permanently unreachable target (such as a recalled message or deleted Issue) settles as `channelGone` so its receipt prevents retries.
-    const result = await sources.send(receipt, commands)
-    if (result === 'waiting') throw new Later('The Source is not installed')
-    store.receipts.settle(receipt, result === 'gone' ? 'channelGone' : 'sent')
+    if (receipt.artifact !== undefined) {
+      // R3 §3.4: a file never rides a legacy fire-and-forget path — without the durable attempt ledger it is refused
+      // before any submit, and the artifact stays sealed.
+      store.atomic(() => store.deliveries.settle(id, 'failed', false))
+      return
+    }
+    const sent = await sources.send(receipt, commands)
+    if (sent === 'waiting') throw new Later('The Source is not installed')
+    const result = typeof sent === 'string' ? { status: sent } : sent
+    store.receipts.settle(receipt, result.status === 'gone' ? 'channelGone' : 'sent')
   }
+}
+
+/** The delivery target's digest, bound into every attempt record (contract §8.1). */
+function targetDigestOf(channel: OutboundMessage['channel']): string {
+  return createHash('sha256').update(`${channel.source}:${channel.address.kind}:${channel.address.conversation_id}:${channel.thread}`, 'utf8').digest('hex')
 }

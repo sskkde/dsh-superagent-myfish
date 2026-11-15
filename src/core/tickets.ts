@@ -30,8 +30,11 @@ export class Tickets extends EnginePart {
   constructor(options: EngineOptions, private readonly replies: Replies) { super(options) }
 
   /**
-   * Create the ticket an accept decided, under `mandate`, with the Channels and Threads of the Eval's Triggers, its first
-   * Assignment, and the acknowledgement the accept carries, and queue its launch. Its origin is the admissible Trigger that
+   * Create the ticket an accept decided, under `mandate`, with the Channels and Threads of the Eval's Triggers and its
+   * first Assignment. The first Assignment runs in `direct` mode (R3 §3.1): the Brain executes bounded short tasks itself
+   * in a task-execution round, and only a handoff starts a Worker; the Executor's launch path is never called for it.
+   * Natural expression (the acknowledgement) is not composed here: the Dialogue
+   * role does that from a closed notice request after the creation commits (R2 §8.2). Its origin is the admissible Trigger that
    * gave the Eval its strength, or the Eval's last Trigger for an Eval recorded before `primary` existed.
    */
   create(id: string, decisionId: string, mandate: Mandate, evaluation: Pick<Evaluation, 'triggerIds' | 'primary'>,
@@ -46,12 +49,22 @@ export class Tickets extends EnginePart {
       const channel = this.repo.triggers.get(triggerId)?.channel
       if (channel && !ticket.channels.some(item => sameChannel(item, channel))) ticket.channels.push(channel)
     }
+    // R1 §7.1: a task accepted from a group is private by default. Its material, role context and acknowledgements go to the
+    // owner's verified private conversation, never back to the group; without that verified mapping the task fails closed.
+    const groupOrigin = primary?.channel?.address?.kind === 'group'
+    if (groupOrigin) {
+      const taskChannel = primary?.privateChannel
+      if (taskChannel === undefined) throw new UserError('noChannel')
+      ticket.taskChannel = taskChannel
+    }
     ticket = this.options.prepareTicket?.(ticket, outcome) ?? ticket
-    const assignment = this.newAssignment(ticket)
+    // R3 §3.1: the Router's trusted execution mode decides the first Assignment's owner; absent defaults to the
+    // classic delegated Worker launch, and a direct Assignment never starts through the Executor's launch path.
+    const assignment = this.newAssignment(ticket, outcome.executionMode ?? 'delegated')
+    ticket.ledgerRevision = 1
     this.repo.tickets.save(ticket)
     for (const triggerId of triggerIds) for (const ref of this.repo.triggers.get(triggerId)?.threads ?? []) this.subscribe(id, ref)
-    if (outcome.acknowledgement && primary) this.replies.acknowledgeAccepted(id, primary, outcome.acknowledgement)
-    this.options.executor.start(this.require(id), assignment)
+    if (assignment.mode !== 'direct') this.options.executor.start(this.require(id), assignment)
     this.emit('ticket.created', { ticketId: id, decisionId, strength: mandate.strength })
   }
   /**
@@ -171,8 +184,9 @@ export class Tickets extends EnginePart {
     if (!canRetry(ticket) || !latest) throw new UserError('notRetryable')
     this.endAssignment(ticket, latest, 'retried')
     this.requeueUntaken(ticket, latest)
-    const assignment = this.newAssignment(ticket)
+    const assignment = this.newAssignment(ticket, 'delegated')
     ticket.updatedAt = this.now()
+    ticket.ledgerRevision = (ticket.ledgerRevision ?? 0) + 1
     this.repo.tickets.save(ticket)
     this.options.executor.stop(ticket, latest, 'retried')
     this.options.executor.start(ticket, assignment)
@@ -229,7 +243,9 @@ export class Tickets extends EnginePart {
   }
   /**
    * Add an Input once (idempotently) and ask the Executor to deliver it, or to launch again a pending Assignment whose launch
-   * failed once no person is waited for: a Policy change alone does not launch it again.
+   * failed once no person is waited for: a Policy change alone does not launch it again. A `direct` Assignment is not a
+   * worker: its inputs wait for the task-execution round (and for a handoff, which requeues untaken ones), and the
+   * Executor's launch and delivery paths are never driven for it.
    */
   addInput(ticket: Ticket, input: TicketInput): void {
     if (ticket.inputs.some(existing => existing.id === input.id)) return
@@ -240,6 +256,7 @@ export class Tickets extends EnginePart {
     this.repo.tickets.save(ticket)
     if (!liveTicket(ticket) || held) return
     const running = runningAssignment(ticket), latest = latestAssignment(ticket)
+    if (running?.mode === 'direct' || (running === undefined && latest?.mode === 'direct')) return
     if (running) this.options.executor.deliver(ticket, running)
     else if (latest?.state === 'pending' && !waitsForPerson(ticket)) this.options.executor.start(ticket, latest)
   }
@@ -260,7 +277,8 @@ export class Tickets extends EnginePart {
     if (first?.kind !== 'trigger') return
     const at = this.now()
     delete ticket.ended; ticket.updatedAt = at
-    const assignment = this.newAssignment(ticket)
+    const assignment = this.newAssignment(ticket, 'delegated')
+    ticket.ledgerRevision = (ticket.ledgerRevision ?? 0) + 1
     // Prepend the resumed marker so it is delivered ahead of the waiting messages.
     const resumed: TicketInput = { id: key('input', ticket.id, 'resumed', first.triggerId), kind: 'resumed', triggerId: first.triggerId, at }
     ticket.inputs.push(resumed); ticket.undelivered.unshift(resumed.id)
@@ -318,7 +336,8 @@ export class Tickets extends EnginePart {
   restart(ticket: Ticket, running: Assignment, reason: string, note: string): void {
     this.endAssignment(ticket, running, reason)
     this.requeueUntaken(ticket, running)
-    const assignment = this.newAssignment(ticket)
+    const assignment = this.newAssignment(ticket, 'delegated')
+    ticket.ledgerRevision = (ticket.ledgerRevision ?? 0) + 1
     const at = this.now()
     const input: TicketInput = { id: key('input', ticket.id, 'restart', assignment.id), kind: 'text', text: note, at }
     ticket.inputs.push(input); ticket.undelivered.push(input.id); ticket.updatedAt = at
@@ -326,13 +345,14 @@ export class Tickets extends EnginePart {
     this.options.executor.start(ticket, assignment)
   }
   /**
-   * Put back, ahead of what waits, the Trigger Inputs delivered to `replaced` that no step of its worker took: a cancel may
+   * Put back, ahead of what waits, the Inputs delivered to `replaced` that no step of its worker took: a cancel may
    * have dropped them, or a step that claimed them was cut off, and the new Assignment's launch takes a copy still waiting
    * in the Session out, so its delivery is the only one. An earlier end let go of what earlier Assignments left.
    */
   private requeueUntaken(ticket: Ticket, replaced: Assignment): void {
-    const untaken = ticket.inputs.filter(input => input.kind === 'trigger' && input.readAt === null && input.deliveredTo === replaced.id
-      && !ticket.undelivered.includes(input.id))
+    // Notes and triggers are what a person or a thread sent the worker; one-off notices (a restart's recovery text) are not.
+    const untaken = ticket.inputs.filter(input => 'deliveredTo' in input && input.deliveredTo === replaced.id
+      && !ticket.undelivered.includes(input.id) && (input.kind === 'note' || (input.kind === 'trigger' && input.readAt === null)))
     ticket.undelivered.unshift(...untaken.map(input => input.id))
   }
   /**
@@ -353,6 +373,7 @@ export class Tickets extends EnginePart {
       && (!readBefore(input, until) || ticket.undelivered.includes(input.id)) ? [input.id] : []))
     // An end dated earlier, such as a PR's merge, does not move the ticket's last change back.
     ticket.ended = { at, by, outcome, ...why }; ticket.undelivered = []; ticket.updatedAt = this.now()
+    ticket.ledgerRevision = (ticket.ledgerRevision ?? 0) + 1
     delete ticket.attention; delete ticket.delivery
     // The Assignments the end stops end with it; the ticket's end says why.
     for (const assignment of stopping) { assignment.state = 'ended'; assignment.endedAt = at }
@@ -378,11 +399,40 @@ export class Tickets extends EnginePart {
     return report?.state !== 'ready' || ticket.undelivered.length > 0 || later
   }
   /** Add a pending Assignment; a failed delivery to the one before it no longer concerns the ticket. */
-  private newAssignment(ticket: Ticket): Assignment {
-    const assignment: Assignment = { id: key('assignment', ticket.id, String(ticket.assignments.length)), state: 'pending', createdAt: this.now() }
+  private newAssignment(ticket: Ticket, mode?: 'direct' | 'delegated'): Assignment {
+    const assignment: Assignment = { id: key('assignment', ticket.id, String(ticket.assignments.length)), state: 'pending', createdAt: this.now(), ...(mode ? { mode } : {}) }
     ticket.assignments.push(assignment)
     delete ticket.delivery
     return assignment
+  }
+  /**
+   * Hand the ticket's remaining work to a Worker (R3 §3.1): the caller has already validated the trusted ref against the
+   * current Assignment, so the old owner is fenced before this runs. The old Assignment ends (`handedOff`), a new
+   * delegated Assignment starts, and only the delta reaches the new owner: the inputs the old owner never took are
+   * requeued, and the old report's unresolved effects and input watermark travel in the handoff note as facts — never as
+   * a re-run of the original request.
+   */
+  handoffToWorker(ticket: Ticket, note?: string): Ticket {
+    const running = runningAssignment(ticket) ?? latestAssignment(ticket)
+    if (!running || running.mode === 'delegated') throw new Error('HANDOFF_NEEDS_DIRECT_OWNER')
+    const report = running.report
+    const facts = [
+      ...(report?.unresolvedEffects?.length ? [`Unresolved effects (verify, never redo blindly): ${report.unresolvedEffects.join('; ')}`] : []),
+      ...(report?.watermark ? [`Input watermark of the previous owner: ${report.watermark}`] : []),
+      ...(note ? [note] : []),
+    ]
+    const previous = report?.revision
+    this.endAssignment(ticket, running, 'handedOff')
+    const assignment = this.newAssignment(ticket, 'delegated')
+    ticket.updatedAt = this.now()
+    ticket.ledgerRevision = (ticket.ledgerRevision ?? 0) + 1
+    const input: TicketInput = { id: key('input', ticket.id, 'handoff', assignment.id), kind: 'text', at: ticket.updatedAt,
+      text: `Handed off after ${ticket.assignments.length - 1} owner${ticket.assignments.length > 2 ? 's' : ''}${previous ? ` (last report revision ${previous})` : ''}. Continue the assignment from the delivered inputs.${facts.length ? `\n${facts.join('\n')}` : ''}` }
+    ticket.inputs.push(input); ticket.undelivered.push(input.id)
+    this.repo.tickets.save(ticket)
+    this.options.executor.start(this.require(ticket.id), assignment)
+    this.emit('assignment.ended', { ticketId: ticket.id, assignmentId: running.id, reason: 'handedOff' })
+    return this.require(ticket.id)
   }
   private endAssignment(ticket: Ticket, assignment: Assignment, reason: string): void {
     assignment.state = 'ended'; assignment.endedAt = this.now(); assignment.endedReason = reason

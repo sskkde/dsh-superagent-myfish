@@ -1,48 +1,111 @@
 /**
- * R1-W1-4（ISOLATED）：ChannelPort —— QQ 桥 router-only 入站的宿主侧接缝。
+ * R1 收口（ISOLATED）：QQ 可信入口 —— transport 认证会话、逐事件策略、原权威账本接入。
  *
- * 桥把已门禁/去重的 `NormalizedInbound` 交进来；本端口：
- *   - 用 schema v1 严格校验（未知字段/超限/伪造 key 一律拒绝）；
- *   - 以 transport 事实构造 `AuthContext`（正文/模型 JSON 无法覆盖身份）；
- *   - 经 `RouterAccept` 幂等接收，至多建一张 Ticket；
- *   - 把结果作为结构化回执返回桥，桥只追踪、不回落旧路径。
- *
- * 去重/Ticket 落 SQLite（W3-4 合成 Store）；跨重启保持。不是产品 Store，也不发 QQ。
+ * 相对 W1-3/W1-4 合成层的实质变化（方案 §7.1/§7.2）：
+ *   - AuthContext 不再从 normalized payload 派生：桥必须先经 server 侧令牌认证建立
+ *     TransportSession（绑定 bot_id），事件只在持有有效会话时被处理；
+ *   - 缺 channelPolicy（未配置/两个名单皆空）一律拒绝，不再"缺配置跳过 ACL"；
+ *   - 接收走原权威 Store：稳定 key 的 channel_receive 摘要记录与 Engine.receive 在同一
+ *     `repo.atomic` 内提交，之后才回 accepted；普通聊天只有可靠接收记录，不建 Ticket
+ *     （Ticket 只能由授权 Decision/Mandate 经原 Engine 创建）；
+ *   - 同键同摘要返回原接收引用，异摘要返回 IDEMPOTENCY_CONFLICT；
+ *   - report 围栏只读校验原 Ticket/Assignment（terminal/stale 判定），不再维护第二份 owner 表；
+ *   - 提供 `qq` SourceKind：出站经原 Outbox→SourceRegistry→桥 router-only 发送 seam，
+ *     返回 sent/gone/unknown 供原 Outbox 的持久 attempt 账本使用。
  */
-import { join } from 'node:path'
-import type { AuthContextV1, NormalizedInboundV1 } from '../contract/schema-v1.ts'
+import { timingSafeEqual } from 'node:crypto'
+import { randomUUID } from 'node:crypto'
+import { z } from 'zod'
+import type { Store } from '../app/store.ts'
+import type { ChannelRef, ReceiveResult, Trigger } from '../core/index.ts'
+import { isoTime } from '../core/index.ts'
+import type { AuthContextV1, ChannelV1 } from '../contract/schema-v1.ts'
 import { bindAuthToInbound, validateExecutionRef, validateNormalizedInbound } from '../contract/schema-v1.ts'
-import { RouterAccept, type AcceptOutcome, type FenceOutcome } from '../router/accept.ts'
+import { payloadDigest } from '../router/accept.ts'
+import { decide, type Decision } from '../router/decide.ts'
+import type { Ticket } from '../core/index.ts'
 import { authorize, type ChannelPolicy } from './acl.ts'
-import { SqliteChannelStore, channelDbPath, type ChannelTicketRecord } from './store.ts'
+import type { FenceOutcome } from '../router/accept.ts'
+import { NotSubmittedError } from '../sources/kind.ts'
 
 export type QqChannelReceipt =
-  | { status: 'accepted'; ticket_id: string; receive_id: string }
-  | { status: 'duplicate'; ticket_id: string; receive_id: string }
+  | { status: 'accepted'; receive_id: string }
+  | { status: 'duplicate'; receive_id: string }
   | { status: 'conflict'; code: string }
   | { status: 'rejected'; code: string; field?: string }
 
-export interface QqOutboxOutcome { ok: boolean; code?: string; state?: string; attempts?: number; may_have_submitted?: boolean }
+/** 一次桥→宿主的已认证 transport 会话；bot 身份在此绑定，事件正文无法伪造。 */
+export interface TransportSession {
+  id: string
+  bot_id: number
+  authenticated_at_ms: number
+}
 
-export interface QqChannelPort {
-  handler(inbound: unknown): Promise<QqChannelReceipt>
-  /** QR04：当前 owner 的晚报围栏；final 只允许当前 assignment/epoch。 */
+export interface QqBridgeSendResult {
+  status: 'sent' | 'unknown' | 'failed'
+  provably_not_submitted?: boolean
+  message_id?: string
+  reason?: string
+}
+
+/** The structured result of one bridge file action (R3 §3.4): only a real non-empty file_id can become `file_action_ack`. */
+export interface QqBridgeFileResult {
+  status: 'sent' | 'unknown' | 'failed'
+  provably_not_submitted?: boolean
+  file_id?: string | null
+  message_id?: string
+  action?: string
+  reason?: string
+}
+
+export interface QqChannelHostDeps {
+  /** 原权威仓储（orchestrator.sqlite）。 */
+  store: Store
+  /** 原接收入口（Runtime.receive → passes.receive → Engine.receive）。 */
+  receive: (trigger: Trigger) => ReceiveResult | Promise<ReceiveResult>
+  /** 逐事件读取的宿主 ACL 策略；undefined 或空名单 = 未配置 = 拒绝。 */
+  policy: () => ChannelPolicy | undefined
+  /** 逐事件读取的 transport 令牌；未配置时认证一律拒绝。 */
+  transportToken: () => string | undefined
+  /** 桥的 router-only 文本发送 seam（结构化回执）。 */
+  sendViaBridge: (payload: { channel: ChannelV1; conversation_id: string; text: string; client_msg_id: string })
+    => Promise<QqBridgeSendResult>
+  /** R3 §3.4: 桥的受控文件 seam（host capability 保护；staging 路径由宿主 ArtifactPort 生成）。 */
+  sendViaBridgeFile?: (payload: { channel: ChannelV1; conversation_id: string; path: string; name: string; client_msg_id: string })
+    => Promise<QqBridgeFileResult>
+  /** R3 §3.4: 已验证文件能力的可信读取器（来自持久 KV 证据，不由对端自报）。 */
+  fileCapabilities?: () => import('../app/artifacts.ts').ChannelCapabilitiesV1 | undefined
+  /** Whether processing is paused under the current settings (Router's policy input). */
+  paused?: () => boolean
+  /**
+   * Post-commit dispatch of the Router decision: the product Runtime schedules the Brain or Dialogue role turn. It runs
+   * only after the durable receive committed, so no role ever sees a message the ledger does not hold.
+   */
+  afterReceive?: (trigger: Trigger, decision: Decision) => void
+}
+
+export interface QqChannelHost {
+  /** server 策略认证：令牌恒时比较，bot 身份绑定进会话。 */
+  authenticateTransport(tokenRaw: string, botId: number): { ok: true; session_id: string } | { ok: false; code: string }
+  handler(inboundRaw: unknown, sessionRef?: { session_id?: string }): Promise<QqChannelReceipt>
+  /** 只读围栏：校验 ref 指向当前 ticket 的当前 assignment/epoch。 */
   report(refRaw: unknown, final: boolean): FenceOutcome
-  outboxStart(intentId: string): QqOutboxOutcome
-  /** 崩溃恢复：sending → unknown（may_have_submitted=true），不可重试。 */
-  outboxCrash(intentId: string): QqOutboxOutcome
-  outboxSettle(intentId: string, result: 'sent' | 'unknown' | 'failed', provablyNotSubmitted?: boolean): QqOutboxOutcome
-  outboxState(intentId: string): QqOutboxOutcome
-  tickets(): ChannelTicketRecord[]
   close(): void
 }
 
-function transportAuth(inbound: NormalizedInboundV1): AuthContextV1 {
+export const QQ_SOURCE = 'qq'
+
+function channelOf(channel: ChannelV1, conversationId: string, mentioned: boolean): 'direct' | 'mention' | undefined {
+  if (channel === 'private') return 'direct'
+  return mentioned ? 'mention' : undefined
+}
+
+function authFromSession(session: TransportSession, inbound: { actor: { id: string }; bot_id: number; channel: ChannelV1; conversation_id: string }): AuthContextV1 {
   return {
     schema_version: 1,
     issued_by: 'transport',
     actor_id: inbound.actor.id,
-    bot_id: inbound.bot_id,
+    bot_id: session.bot_id,
     channel: inbound.channel,
     conversation_id: inbound.conversation_id,
     owner_private: inbound.channel === 'private',
@@ -50,90 +113,306 @@ function transportAuth(inbound: NormalizedInboundV1): AuthContextV1 {
   }
 }
 
-function receiptOf(outcome: AcceptOutcome): QqChannelReceipt {
-  switch (outcome.status) {
-    case 'accepted':
-      return { status: 'accepted', ticket_id: outcome.receive.execution?.ticket_id ?? '', receive_id: outcome.receive.receive_id }
-    case 'duplicate':
-      return { status: 'duplicate', ticket_id: outcome.receive.execution?.ticket_id ?? '', receive_id: outcome.receive.receive_id }
-    case 'conflict':
-      return { status: 'conflict', code: outcome.code }
-    case 'rejected':
-      return { status: 'rejected', code: outcome.code, ...(outcome.field === undefined ? {} : { field: outcome.field }) }
-  }
+/** Live tickets a replied-to trigger belongs to (open only, plus whether an ended one owns it so it is not resurrected). */
+function ticketsOfTrigger(store: Store, triggerId: string): Ticket[] {
+  return store.tickets.list().filter(ticket => ticket.origin.triggerId === triggerId || ticket.origin.triggerIds.includes(triggerId)
+    || ticket.inputs.some(input => input.kind === 'trigger' && input.triggerId === triggerId))
+}
+/** Open tickets whose delivery target is this conversation (private DM: the owner's task channel; group: its channels). */
+function ticketsOfConversation(store: Store, conversationId: string, kind: 'private' | 'group'): Ticket[] {
+  return store.tickets.list().filter(ticket => ticket.ended === undefined && [ticket.taskChannel, ...ticket.channels]
+    .some(channel => channel !== undefined && channel.thread === conversationId && (channel.address?.kind ?? 'group') === kind))
 }
 
-export function createQqChannelPort(stateDir: string, options: { policy?: ChannelPolicy | (() => ChannelPolicy | undefined) } = {}): QqChannelPort {
-  const store = new SqliteChannelStore(channelDbPath(stateDir))
-  const accept = new RouterAccept({
-    store,
-    createTicket: (input) => store.createTicket({ event_key: input.event_key, audience: input.audience }),
+/**
+ * Router decision for one authenticated QQ event. Only a reply reference or the single live ticket of a private
+ * conversation resolves an exact Ticket; anything ambiguous is a clarification, never a fan-out (R1 §7.1 precise
+ * continuation). The actor/bot/conversation fields come from the transport session, not the message body.
+ */
+/** An explicit stop command from an owner: the only message that may authorize stopping a running ticket (R2 §8.1). */
+export function isControlCommand(trigger: Trigger, policy: ChannelPolicy): boolean {
+  // Injected/replayed frames are never a person's command, whatever their text or actor id says.
+  if (trigger.human !== true || trigger.addressed === undefined || !policy.owner_ids.includes(trigger.actor.id)) return false
+  return /^\s*(?:stop|cancel)\b|^\s*(?:停止|取消|别做了|不做了)/iu.test(trigger.text)
+}
+
+/** A precise approval reference: an owner's private message that names the approval id and the decision, nothing else. */
+export function approvalReference(trigger: Trigger, policy: ChannelPolicy, inbound: { channel: ChannelV1; conversation_id: string }): { id: string; decision: 'approve' | 'reject' } | undefined {
+  if (trigger.human !== true || trigger.channel?.address?.kind !== 'private' || !policy.owner_ids.includes(trigger.actor.id)) return undefined
+  const match = /^\s*(批准|同意|拒绝|approve|reject)\s+([0-9a-fA-F][0-9a-fA-F-]{7,63})\s*$/u.exec(trigger.text)
+  if (match === null) return undefined
+  return { id: match[2]!, decision: /^(批准|同意|approve)$/iu.test(match[1]!) ? 'approve' : 'reject' }
+}
+
+export function resolveDecision(store: Store, trigger: Trigger, inbound: { channel: ChannelV1; conversation_id: string; bot_id: number },
+  policy: ChannelPolicy, paused: boolean): Decision {
+  const replyTo = typeof trigger.meta.reply_to === 'string' && trigger.meta.reply_to !== '' ? trigger.meta.reply_to : undefined
+  let exact: string | null = null
+  let ambiguous = false
+  if (replyTo !== undefined) {
+    const repliedKey = `qq:v1:${inbound.bot_id}:${inbound.channel}:${inbound.conversation_id}:${replyTo}`
+    const tickets = ticketsOfTrigger(store, repliedKey)
+    const live = tickets.filter(ticket => ticket.ended === undefined)
+    if (live.length === 1) exact = live[0]!.id
+    else if (live.length > 1) ambiguous = true
+    // A reference to a terminal ticket wakes nothing: it is recorded, not resumed.
+  } else if (inbound.channel === 'private') {
+    const active = ticketsOfConversation(store, inbound.conversation_id, 'private')
+    if (active.length === 1) exact = active[0]!.id
+    else if (active.length > 1) ambiguous = true
+  }
+  const addressed = trigger.addressed !== undefined
+  const approval = approvalReference(trigger, policy, inbound)
+  if (approval !== undefined) trigger.meta.approval = approval
+  if (isControlCommand(trigger, policy)) {
+    // The Router resolves the one ticket a stop command may end; no target or several means ask, never guess (R2 §8.1).
+    if (exact !== null) trigger.meta.controlTarget = exact
+  }
+  return decide({
+    knownActor: true,
+    subscribed: true,
+    addressed,
+    fromOwner: policy.owner_ids.includes(trigger.actor.id),
+    policyPaused: paused,
+    scopeDenied: false,
+    hasTaskIntent: addressed && policy.owner_ids.includes(trigger.actor.id),
+    activeTicketId: exact,
+    ambiguousTicket: ambiguous,
+    hasApprovalRef: approval !== undefined,
+    hasControlCommand: isControlCommand(trigger, policy),
   })
-  const outbox = (intentId: string): QqOutboxOutcome => {
-    const row = store.outboxGet(intentId)
-    return row === undefined
-      ? { ok: false, code: 'UNKNOWN_INTENT' }
-      : { ok: true, state: row.state, attempts: row.attempts, may_have_submitted: row.may_have_submitted }
+}
+
+export function createQqChannelHost(deps: QqChannelHostDeps): QqChannelHost {
+  const sessions = new Map<string, TransportSession>()
+  const { store } = deps
+
+  const authenticateTransport = (tokenRaw: string, botId: number): { ok: true; session_id: string } | { ok: false; code: string } => {
+    const expected = deps.transportToken()
+    if (expected === undefined || expected === '') return { ok: false, code: 'TRANSPORT_TOKEN_UNSET' }
+    const a = Buffer.from(String(tokenRaw), 'utf8')
+    const b = Buffer.from(expected, 'utf8')
+    if (a.length !== b.length || !timingSafeEqual(a, b)) return { ok: false, code: 'TRANSPORT_AUTH_FAILED' }
+    if (!Number.isSafeInteger(botId) || botId <= 0) return { ok: false, code: 'INVALID_BOT_ID' }
+    const session: TransportSession = { id: randomUUID(), bot_id: botId, authenticated_at_ms: Date.now() }
+    sessions.set(session.id, session)
+    return { ok: true, session_id: session.id }
   }
+
+  const handler = async (inboundRaw: unknown, sessionRef?: { session_id?: string }): Promise<QqChannelReceipt> => {
+    const validated = validateNormalizedInbound(inboundRaw)
+    if (!validated.ok) {
+      return { status: 'rejected', code: validated.error.code, ...(validated.error.field === undefined ? {} : { field: validated.error.field }) }
+    }
+    const inbound = validated.value
+    // transport 会话必须先存在，且 bot 身份由会话给出 —— 正文/模型 JSON 无法自授权
+    const session = sessionRef?.session_id === undefined ? undefined : sessions.get(sessionRef.session_id)
+    if (session === undefined) return { status: 'rejected', code: 'TRANSPORT_SESSION_REQUIRED' }
+    if (session.bot_id !== inbound.bot_id) return { status: 'rejected', code: 'BOT_ID_MISMATCH' }
+
+    // 缺策略 = 拒绝（fail-closed）；策略逐事件读取，撤权下一事件立即生效
+    const policy = deps.policy()
+    if (policy === undefined || (policy.owner_ids.length === 0 && policy.allowed_groups.length === 0)) {
+      return { status: 'rejected', code: 'CHANNEL_POLICY_MISSING' }
+    }
+    const auth = authFromSession(session, inbound)
+    const bound = bindAuthToInbound(inbound, auth)
+    if (!bound.ok) return { status: 'rejected', code: bound.error.code }
+    const acl = authorize(auth, bound.value.audience, policy)
+    if (!acl.ok) return { status: 'rejected', code: acl.code }
+
+    // R1 §7.1: an execution task asked for in a group is private. The owner's private conversation is derived from the
+    // server-side policy (actor listed as owner) and the transport's own conversation id — never from message content. When
+    // the actor is not a known owner the mapping is absent and the Engine refuses to create a group-visible task.
+    const privateChannel: ChannelRef | undefined = inbound.channel === 'group' && policy.owner_ids.includes(inbound.actor.id)
+      ? { source: QQ_SOURCE, thread: inbound.actor.id, address: { conversation_id: inbound.actor.id, kind: 'private' } }
+      : undefined
+    const trigger: Trigger = {
+      id: inbound.event_key,
+      source: QQ_SOURCE,
+      threads: [{ source: QQ_SOURCE, id: inbound.conversation_id }],
+      actor: { source: QQ_SOURCE, id: inbound.actor.id },
+      // 注入/回放帧是调试流量，不是真实人的消息
+      human: !inbound.signals.injected && !inbound.signals.replayed,
+      addressed: channelOf(inbound.channel, inbound.conversation_id, inbound.signals.mentioned_bot),
+      at: isoTime(new Date(inbound.received_at_ms).toISOString()),
+      text: inbound.content.text,
+      channel: { source: QQ_SOURCE, thread: inbound.conversation_id, address: { conversation_id: inbound.conversation_id, kind: inbound.channel } },
+      ...(privateChannel ? { privateChannel } : {}),
+      meta: {
+        event_key: inbound.event_key,
+        source_event_id: inbound.source_event_id,
+        bot_id: inbound.bot_id,
+        mentioned_bot: inbound.signals.mentioned_bot,
+        reply_to: inbound.signals.reply_to,
+        injected: inbound.signals.injected,
+        replayed: inbound.signals.replayed,
+        audience: bound.value.audience,
+      },
+    }
+    // R1 §7.1/§8.1: the trusted Router places the message before it reaches the Engine. A reply or the one live ticket of
+    // this private conversation maps to exactly one Ticket; ambiguity is recorded without fan-out and answered as a
+    // clarification; a new addressed intent goes to the Brain role, never straight to a worker.
+    if (isControlCommand(trigger, policy)) trigger.meta.control = true
+    const decision = resolveDecision(store, trigger, inbound, policy, deps.paused?.() ?? false)
+    trigger.meta.route = decision.action === 'ticket' && decision.ticketId !== null
+      ? { mode: 'exact', ticketId: decision.ticketId }
+      : { mode: 'none' }
+    // 摘要绑定实际操作/授权/目标（R1 §7.2）：audience 来自 ACL 绑定结果，authorization 记录实际生效的授权口径。
+    // 群侧口径必须包含实际生效的 allowed_groups（而不只是 owner_ids），否则撤/换群授权不会改变摘要；
+    // owners 与 groups 都进摘要，任一变化都表现为「同键异参冲突」。
+    // 当前 normalized inbound 只有 content.text（QQ 附件由桥侧 fail-closed 拒绝），因此 attachments 显式为 []；
+    // 若未来引入附件必须在此登记受控指针，不能继续写空数组。
+    const authorization = bound.value.audience.kind === 'group'
+      ? `group-owner:owners=${(policy.owner_ids ?? []).join(',')};groups=${(policy.allowed_groups ?? []).join(',')}`
+      : 'private-owner'
+    const digest = payloadDigest(inbound, '', {
+      operation: 'receive',
+      authorization,
+      attachments: [],
+    })
+
+    // 原账本上的可靠接收：摘要记录与 Engine.receive 在同一事务内提交
+    try {
+      const result = store.atomic(() => {
+        const existing = store.channelReceive.get(inbound.event_key)
+        if (existing !== undefined) {
+          if (existing.payload_sha256 !== digest) return { status: 'conflict' as const }
+          void deps.receive(trigger) // 已入库：幂等重放，Engine 以 trigger.id 去重
+          return { status: 'duplicate' as const }
+        }
+        void deps.receive(trigger)
+        store.channelReceive.put({
+          event_key: inbound.event_key,
+          payload_sha256: digest,
+          args_digest: '',
+          trigger_id: inbound.event_key,
+          audience: bound.value.audience,
+          received_at_ms: Date.now(),
+        })
+        return { status: 'accepted' as const }
+      })
+      if (result.status === 'conflict') return { status: 'conflict', code: 'IDEMPOTENCY_CONFLICT' }
+      if (result.status === 'accepted') deps.afterReceive?.(trigger, decision)
+      return { status: result.status, receive_id: inbound.event_key }
+    } catch {
+      return { status: 'rejected', code: 'RECEIVE_TRANSACTION_FAILED' }
+    }
+  }
+
+  const report = (refRaw: unknown, _final: boolean): FenceOutcome => {
+    void _final // 终态只能由原 Engine 的执行路径写入；本围栏只读
+    const ref = validateExecutionRef(refRaw)
+    if (!ref.ok) return 'unknown_ref'
+    const ticket = store.tickets.get(ref.value.ticket_id)
+    if (ticket === undefined) return 'unknown_ref'
+    if (ticket.ended !== undefined) return 'terminal'
+    const latest = ticket.assignments.at(-1)
+    if (latest === undefined) return 'unknown_ref'
+    if (latest.id !== ref.value.assignment_id) return 'stale_owner'
+    if (ticket.assignments.length !== ref.value.owner_epoch) return 'stale_owner'
+    return 'accepted'
+  }
+
+  return { authenticateTransport, handler, report, close: () => sessions.clear() }
+}
+
+// ---------------------------------------------------------------- qq SourceKind
+
+const QqSourceConfigSchema = z.object({}).strict()
+type QqSourceConfig = z.infer<typeof QqSourceConfigSchema>
+
+const QqPolicyPartSchema = z.object({ allowed: z.array(z.object({ id: z.string().trim().min(1), name: z.string().trim().optional() }).strict()).default([]) }).passthrough()
+
+/** `qq` SourceKind：出站经原 Outbox→SourceRegistry，发送结果映射为六态账本输入。 */
+/**
+ * Outbound grant check against the CURRENT host policy (R1 §7.1/§7.3): the ACL that admitted an event is the same ACL
+ * that must still allow the outbound target when the Outbox actually dispatches. `policy()` is read on every check, so
+ * revoking a group/owner grant stops queued receipts instead of letting them ride a stale admission decision.
+ */
+export function policyAllowsTarget(policy: ChannelPolicy | undefined, address: Record<string, string>): boolean {
+  if (policy === undefined) return false
+  const target = address.conversation_id ?? ''
+  if (target === '') return false
+  return address.kind === 'private' ? policy.owner_ids.includes(target) : policy.allowed_groups.includes(target)
+}
+
+export function qqSourceKind(deps: { sendViaBridge: QqChannelHostDeps['sendViaBridge']; sendViaBridgeFile?: QqChannelHostDeps['sendViaBridgeFile'];
+  fileCapabilities?: QqChannelHostDeps['fileCapabilities']; policy?: () => ChannelPolicy | undefined }) {
   return {
-    async handler(inboundRaw: unknown): Promise<QqChannelReceipt> {
-      const validated = validateNormalizedInbound(inboundRaw)
-      if (!validated.ok) {
-        return { status: 'rejected', code: validated.error.code, ...(validated.error.field === undefined ? {} : { field: validated.error.field }) }
-      }
-      const auth = transportAuth(validated.value)
-      const policy = typeof options.policy === 'function' ? options.policy() : options.policy
-      if (policy !== undefined) {
-        const bound = bindAuthToInbound(validated.value, auth)
-        if (!bound.ok) return { status: 'rejected', code: bound.error.code, ...(bound.error.field === undefined ? {} : { field: bound.error.field }) }
-        const acl = authorize(auth, bound.value.audience, policy)
-        if (!acl.ok) return { status: 'rejected', code: acl.code }
-      }
-      return receiptOf(accept.accept(validated.value, auth))
+    kind: QQ_SOURCE,
+    title: { zh: 'QQ（OneBot 桥）', en: 'QQ (OneBot bridge)' },
+    description: { zh: '经受控 QQ 桥 router-only 接缝收发的会话来源。', en: 'Conversations received through the controlled QQ bridge router-only seam.' },
+    schema: QqSourceConfigSchema,
+    fields: [],
+    health: ['qq'],
+    durableDelivery: true as const,
+    scope: () => ({ listened: true, observed: false }),
+    policy: {
+      schema: QqPolicyPartSchema,
+      fields: [{
+        key: 'allowed',
+        label: { zh: '允许发起任务的成员', en: 'Members allowed to originate work' },
+        type: 'rows' as const,
+        columns: [
+          { key: 'id', label: { zh: 'QQ 号', en: 'QQ ID' }, type: 'text' as const },
+          { key: 'name', label: { zh: '备注', en: 'Note' }, type: 'text' as const, optional: true },
+        ],
+      }],
+      explicit: { zh: '私聊机器人或群里 @ 机器人', en: 'Direct message or @mention the bot' },
     },
-    report(refRaw: unknown, final: boolean): FenceOutcome {
-      const ref = validateExecutionRef(refRaw)
-      if (!ref.ok) return 'unknown_ref'
-      const owner = store.ownerOf(ref.value.ticket_id)
-      if (owner === undefined) return 'unknown_ref'
-      if (owner.terminal) return 'terminal'
-      if (owner.assignment_id !== ref.value.assignment_id || owner.owner_epoch !== ref.value.owner_epoch) return 'stale_owner'
-      if (final) store.markTerminal(ref.value.ticket_id, ref.value.assignment_id, ref.value.owner_epoch)
-      return 'accepted'
+    channel: {
+      // 每次出站前由 Outbox 重新调用：撤权后已入队的回执不能再发（无 policy 即默认拒绝）
+      allowed: (address: Record<string, string>, _config?: unknown) => policyAllowsTarget(deps.policy?.(), address),
+      async send(_host: unknown, message: { id: string; channel: { thread: string; address: Record<string, string> }; text: string }) {
+        const conversationId = message.channel.thread
+        // 会话类型在 Trigger.channel.address.kind 里（private 会话的 id 即对方 QQ 号）
+        const channelKind: ChannelV1 = message.channel.address.kind === 'private' ? 'private' : 'group'
+        // 第二道闸：即使调用方跳过了 channelAllowed，撤权后的目标也不交给桥
+        if (!policyAllowsTarget(deps.policy?.(), message.channel.address)) return 'gone' as const
+        const result = await deps.sendViaBridge({ channel: channelKind, conversation_id: conversationId, text: message.text, client_msg_id: message.id })
+        // 成功时把桥的确认层级与渠道消息 id 结构化返回：`sent` 只表示「桥确认了本次 OneBot 请求」，不是 QQ 落库/已读。
+        if (result.status === 'sent') {
+          return {
+            status: 'sent' as const,
+            confirmation: { level: 'transport-echo' as const, ...(result.message_id === undefined ? {} : { channel_message_id: result.message_id }) },
+          }
+        }
+        if (result.status === 'unknown') return 'unknown' as const
+        if (result.provably_not_submitted === true) throw new NotSubmittedError(result.reason ?? 'bridge refused before submission')
+        return 'unknown' as const
+      },
+      link: (address: Record<string, string>) => ({ url: '', label: { zh: `QQ 会话 ${address.conversation_id ?? ''}`, en: `QQ conversation ${address.conversation_id ?? ''}` } }),
+      // R3 §3.4: the evidence-backed file capability, re-read on every gate so a capability withdrawal stops new stages.
+      capabilities: () => deps.fileCapabilities?.(),
+      async sendArtifact(_host: unknown, message: { id: string; channel: { thread: string; address: Record<string, string> }; artifact: { filename: string; manifestId: string } },
+        staged: { path: string; bytes: number; sha256: string }) {
+        const conversationId = message.channel.thread
+        const channelKind: ChannelV1 = message.channel.address.kind === 'private' ? 'private' : 'group'
+        // 第二道闸：即使调用方跳过了 channelAllowed，撤权后的目标也不交给桥（提交前拒绝，可证未提交）。
+        if (!policyAllowsTarget(deps.policy?.(), message.channel.address)) throw new NotSubmittedError('target revoked before submission')
+        const bridgeFile = deps.sendViaBridgeFile
+        if (typeof bridgeFile !== 'function') throw new NotSubmittedError('bridge has no file seam')
+        const result = await bridgeFile({ channel: channelKind, conversation_id: conversationId, path: staged.path,
+          name: message.artifact.filename, client_msg_id: message.id })
+        // 只有真实非空 file_id 才值得被映射成 file_action_ack；其余一切（临时路径、同名文件、null）都不补造。
+        if (result.status === 'sent') {
+          const fileId = typeof result.file_id === 'string' && result.file_id !== '' ? result.file_id : undefined
+          return {
+            status: 'sent' as const,
+            confirmation: fileId === undefined
+              ? { level: 'transport-echo' as const }
+              : { level: 'file_action_ack' as const, ...(result.message_id === undefined ? {} : { channel_message_id: result.message_id }) },
+            ...(fileId === undefined ? {} : { file_id: fileId }),
+            ...(result.reason === undefined ? {} : { reason: result.reason }),
+          }
+        }
+        if (result.status === 'unknown') return 'unknown' as const
+        if (result.provably_not_submitted === true) throw new NotSubmittedError(result.reason ?? 'bridge refused the file before submission')
+        return 'unknown' as const
+      },
     },
-    outboxStart(intentId: string): QqOutboxOutcome {
-      const row = store.outboxGet(intentId)
-      if (row === undefined) {
-        store.outboxPut(intentId, 'sending', 1, false)
-        return outbox(intentId)
-      }
-      if (row.state !== 'queued' && row.state !== 'failed') return { ok: false, code: 'ILLEGAL_TRANSITION' }
-      if (row.state === 'failed' && row.may_have_submitted) return { ok: false, code: 'MAY_HAVE_SUBMITTED' }
-      store.outboxPut(intentId, 'sending', row.attempts + 1, false)
-      return outbox(intentId)
-    },
-    outboxCrash(intentId: string): QqOutboxOutcome {
-      const row = store.outboxGet(intentId)
-      if (row === undefined) return { ok: false, code: 'UNKNOWN_INTENT' }
-      if (row.state !== 'sending') return { ok: false, code: 'ILLEGAL_TRANSITION' }
-      store.outboxPut(intentId, 'unknown', row.attempts, true)
-      return outbox(intentId)
-    },
-    outboxSettle(intentId: string, result: 'sent' | 'unknown' | 'failed', provablyNotSubmitted = false): QqOutboxOutcome {
-      const row = store.outboxGet(intentId)
-      if (row === undefined) return { ok: false, code: 'UNKNOWN_INTENT' }
-      if (row.state !== 'sending') return { ok: false, code: 'ILLEGAL_TRANSITION' }
-      const mayHaveSubmitted = result === 'failed' ? !provablyNotSubmitted : result === 'unknown'
-      const state = result === 'sent' ? 'sent' : result === 'unknown' ? 'unknown' : 'failed'
-      store.outboxPut(intentId, state, row.attempts, mayHaveSubmitted)
-      return outbox(intentId)
-    },
-    outboxState: (intentId: string) => outbox(intentId),
-    tickets: () => store.tickets(),
-    close: () => store.close(),
   }
 }
 
-export function channelPath(stateDir: string): string {
-  return join(stateDir, 'channel.sqlite')
-}
+export { NotSubmittedError }

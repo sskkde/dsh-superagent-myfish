@@ -1,5 +1,5 @@
 /** Ports the core depends on. Sources, policies, assessors, executors, and channels are project-specific. */
-import type { Assignment, ChannelRef, Decision, DecisionKind, Mandate, MandateBasis, Strength, Thread, Ticket, TicketEndBy, TicketOutcome, Trigger }
+import type { Assignment, ChannelRef, Decision, DecisionKind, ExecutionRef, Mandate, MandateBasis, ReportState, Strength, Thread, Ticket, TicketEndBy, TicketOutcome, Trigger }
   from './model.ts'
 import type { Reason } from './reasons.ts'
 
@@ -41,8 +41,14 @@ export type AssessmentOutcome =
   | { kind: 'ignore'; reason: string | Reason; audit?: Record<string, unknown> }
   | { kind: 'unavailable'; reason: string | Reason; audit?: Record<string, unknown> }
   /** An accept: `rules` the assessment matched, `name` the ticket's requested short name, and `note` a routing note for its worker. */
-  | { kind: 'accept'; title: string; scope: string; reason: string | Reason; acknowledgement?: string; rules?: string[]; audit?: Record<string, unknown>;
-    name?: string; note?: string }
+  | { kind: 'accept'; title: string; scope: string; reason: string | Reason; rules?: string[]; audit?: Record<string, unknown>;
+    name?: string; note?: string;
+    /**
+     * R3 §3.1: the Router's trusted execution mode for the first Assignment. Absent defaults to `delegated` (the
+     * classic Worker launch); the QQ Router fixes `direct` for its accepted short tasks — the deciding model cannot
+     * choose it, and a direct first Assignment never starts through the Executor's launch path.
+     */
+    executionMode?: 'direct' | 'delegated' }
   | { kind: 'stop'; ticketId: string; reason: string | Reason; audit?: Record<string, unknown> }
 
 /** Semantic judgement. `request` queues the assessment, idempotently per `evalId`; the outcome returns through `Engine.decide`. */
@@ -68,8 +74,30 @@ export interface Executor {
   stop(ticket: Ticket, assignment: Assignment, reason: string): void
 }
 
-/** A message for a Channel; `ticketId` names the Ticket it is for, when there is one. */
-export interface OutboundMessage { id: string; channel: ChannelRef; text: string; kind: 'acknowledgement' | 'reply' | 'notice'; ticketId?: string }
+/**
+ * The artifact payload of an outbound intent (R3 §3.4, contract §8.1): the sealed package the Outbox delivers. A file is
+ * an artifact payload on the one Outbox — never a path stuffed into the legacy text string, and never a second queue.
+ */
+export interface ArtifactPayload {
+  manifestId: string
+  manifestRevision: number
+  packageArtifactId: string
+  bytes: number
+  packageSha256: string
+  /** The neutral outer filename (`task-<public_id>-r<revision>.md|zip`); not a task fact. */
+  filename: string
+  /** The stable delivery key binding target, notice kind, document origin, manifest revision and package hash. */
+  deliveryKey: string
+  noticeKind: string
+}
+
+/**
+ * A message for a Channel; `ticketId` names the Ticket it is for, when there is one. `execution` is the trusted owner the
+ * message was composed under (R1 §7.2): the sender re-checks it against the live ledger before dispatching, so an intent
+ * queued by a superseded Assignment is never sent.
+ */
+export interface OutboundMessage { id: string; channel: ChannelRef; text: string; kind: 'acknowledgement' | 'reply' | 'notice'; ticketId?: string;
+  execution?: ExecutionRef; artifact?: ArtifactPayload }
 /** A queued message waits (`pending`), went out (`sent`), or was dropped because its conversation can never receive it (`dropped`). */
 export type ReplyStatus = 'pending' | 'sent' | 'dropped'
 /** The messages queued for Channels; the Engine queues them inside its commands, and a sender delivers them later. */
@@ -92,6 +120,8 @@ export interface DomainEvents {
   'ticket.ended': { ticketId: string; by: TicketEndBy; outcome: TicketOutcome; reason?: string }
   'assignment.started': { ticketId: string; assignmentId: string }
   'assignment.ended': { ticketId: string; assignmentId: string; reason: string }
+  /** A report was recorded on the current Assignment (R3 §3.2): the publisher drives document sealing from it. */
+  'assignment.reported': { ticketId: string; assignmentId: string; state: ReportState; hasDocument: boolean; documentKind?: 'result' | 'status_only' }
   'thread.subscribed': { threadKey: string; ticketId: string }
   /** A person dropped every ticket's Subscription, or a ticket's Executor its own, for `reason`. */
   'thread.unsubscribed': { threadKey: string; ticketId: string; by: 'person' | 'executor'; reason?: string }

@@ -1,6 +1,6 @@
 /** Pull request binding, lifecycle observation, and terminal IM notification helpers. */
 import { z } from 'zod'
-import { key, liveTicket, type Follow, type OutboundMessage, type ThreadFact, type Ticket } from '../core/index.ts'
+import { executionRefOf, key, liveTicket, type Follow, type OutboundMessage, type ThreadFact, type Ticket } from '../core/index.ts'
 import type { Deployment } from '../deployment.ts'
 import { sameName } from '../infra/text.ts'
 import type { SourceContext } from './host.ts'
@@ -94,12 +94,17 @@ export function pullEndNotices(ticket: Ticket, request: string, repository: stri
   const follow = latest(follows.filter(item => item.own)) ?? latest(follows)
   if ((outcome !== 'merged' && outcome !== 'closed') || !follow) return []
   const number = pullNumber(follow.thread)!
-  const url = githubPage(repository, number, true)
-  const chinese = /\p{Script=Han}/u.test(request) && !/[\p{Script=Hiragana}\p{Script=Katakana}]/u.test(request)
-  const text = chinese
-    ? outcome === 'merged' ? `[PR #${number}](${url}) 已合并。` : `[PR #${number}](${url}) 已关闭，未合并。`
-    : outcome === 'merged' ? `[PR #${number}](${url}) has merged.` : `[PR #${number}](${url}) was closed without merging.`
-  // GitHub timelines and linked issues already show the merge or closure, so GitHub channels are skipped.
-  return ticket.channels.filter(channel => channel.source !== SOURCE).map(channel => ({
-    id: key('pr-terminal', String(number), channel.source, JSON.stringify(channel.address), outcome), channel, text, kind: 'notice', ticketId: ticket.id }))
+  // R2-2: fixed private status notice; the PR result text stays in the ticket record and Dialogue.
+  const text = '任务状态已更新。'
+  // GitHub timelines and linked issues already show the merge or closure, so GitHub channels are skipped. A group task's
+  // channel is its verified owner-private task channel: the terminal status must never go back to the group (R1 §7.1).
+  const execution = executionRefOf(ticket)
+  if (execution === undefined) return []
+  // A verified private task channel wins. Without one, only private subscribed channels are acceptable: a legacy group
+  // ticket must not get its terminal status back in the group (R1 §7.1).
+  const targets = ticket.taskChannel !== undefined ? [ticket.taskChannel]
+    : ticket.channels.filter(channel => channel.source !== SOURCE && channel.address.kind !== 'group')
+  return targets.map(channel => ({
+    id: key('pr-terminal', String(number), channel.source, JSON.stringify(channel.address), outcome), channel, text, kind: 'notice',
+    ticketId: ticket.id, execution }))
 }

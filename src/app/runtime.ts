@@ -10,17 +10,18 @@ import type {} from '@deepseek-ai/dsh-system-prompt'
 import type {} from '@deepseek-ai/dsh-tools'
 import type {} from '@deepseek-ai/dsh-skill'
 import type {} from '@deepseek-ai/dsh-subprocess'
-import { mkdirSync } from 'node:fs'
+import { closeSync, existsSync, fsyncSync, mkdirSync, openSync, readFileSync, renameSync, unlinkSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { lockSync } from 'proper-lockfile'
-import { Engine, key, reasonText, type EngineForSettings, type ReceiveResult, type Ticket, type Trigger } from '../core/index.ts'
-import { allowedSender, settingsPolicy } from '../policy.ts'
+import { executionRefOf, Engine, key, liveTicket, runningAssignment, latestAssignment, reasonText, threadKey, DIRECT_MAX_DISPATCHES, DIRECT_MAX_TOOL_MS,
+  type ChannelRef, type EngineForSettings, type OutboundMessage, type ReceiveResult, type RoutePlan, type Ticket, type Trigger } from '../core/index.ts'
+import { allowedSender, policyVersion, settingsPolicy } from '../policy.ts'
 import { SourceRegistry } from '../sources/registry.ts'
 import { Commands } from '../infra/commands.ts'
 import type { Deployment, Machine } from '../deployment.ts'
 import { environmentOf, ticketEnvironment, type Variable } from './execution-environment.ts'
 import type { SetupProblem } from '../setup.ts'
-import { DshExecutor, sourceTrigger, triggerMessage, workerSessionId } from '../executor/dsh.ts'
+import { DshExecutor, sourceTrigger, triggerMessage } from '../executor/dsh.ts'
 import { ticketCard } from './cards.ts'
 import { MasterAssessor } from './assessment.ts'
 import { KV } from '../kv.ts'
@@ -36,6 +37,7 @@ import { eventNotice, followupNotice } from './notices.ts'
 import { pullEndNotices } from '../sources/github-pull.ts'
 import { HealthBoard } from '../infra/health.ts'
 import { Outbox } from './outbox.ts'
+import { Artifacts } from './artifacts.ts'
 import { Passes } from './passes.ts'
 import { Setup } from './setup.ts'
 import { feishuSettings } from '../sources/feishu.ts'
@@ -46,7 +48,91 @@ import { sourceContextOf, type SourceContextDeps } from './source-context.ts'
 import type { ResourceHost } from './resources.ts'
 import { mainTools, type MainToolsHost } from './tools/main.ts'
 import { executorTools, type ExecutorToolsHost } from './tools/executor.ts'
+import { createUserMessage } from '@deepseek-ai/dsh-llm'
+import { z } from 'zod'
+import { validateDialogueFinal } from '../core/replies.ts'
+import { AdmissionBarrier, type AdmissionRecord, type AdmissionStore } from '../router/admission.ts'
+import { Approvals } from '../router/approval.ts'
+import { decide, acceptApproval, type Decision } from '../router/decide.ts'
+import { RoleQueues } from '../router/role-queues.ts'
+import { RoleSessions, type RoleOpenInput, type RoleSnapshot } from '../router/role-sessions.ts'
+import { computeProfile, digestOf, type ToolProfile } from '../router/tool-profile.ts'
+import { SessionIndex, type IndexEntry } from '../router/session-index.ts'
+import { SourceDependencies } from '../router/source-dependencies.ts'
+import type { ChannelPolicy } from '../channel/acl.ts'
 
+
+/** Dispatch budget of one role turn (R2 §8.3): at most two real dispatches and 10s of wall time per logical session. */
+const ROLE_MAX_DISPATCHES = 2
+const ROLE_MAX_ELAPSED_MS = 10_000
+/**
+ * R3 §3.1: the tool profile of a direct execution round — the executor's own controlled surface. No shell, interpreter,
+ * build or network tool is ever part of it: unverified capabilities stay closed, and the round's budget is the ticket's
+ * durable direct budget (two dispatches, 10s of tool time for the WHOLE ticket).
+ */
+const TASK_TOOLS: readonly string[] = ['orchestrator_read', 'orchestrator_thread_unrelated', 'orchestrator_thread_follow', 'orchestrator_trigger_handback', 'orchestrator_report']
+/** The only text allowed when a Dialogue turn fails both times: fixed, sanitized, no task facts. */
+export const DIALOGUE_FALLBACK = '（这条消息我暂时没能组织好回复。）'
+
+/** Parse the Router's own conversation scope (`qq:<group|private>:<thread>`); anything else is not a revocable scope. */
+function parseRevocationScope(scope: string): { kind: 'group' | 'private'; thread: string } | undefined {
+  const match = /^qq:(group|private):(.+)$/u.exec(scope)
+  return match === null ? undefined : { kind: match[1] as 'group' | 'private', thread: match[2]! }
+}
+/** The conversation scope of a logical role session (`brain:group:<thread>` / `dialogue:private:<thread>`). */
+function scopeOfLogical(logical: string): string | undefined {
+  const match = /^(?:brain|dialogue):(group|private):(.+)$/u.exec(logical)
+  return match === null ? undefined : `qq:${match[1]}:${match[2]}`
+}
+
+/** The core plugin's read-only identity snapshot (Brain/Dialogue prompt sections and revisions). */
+export interface RoleSnapshotSource {
+  snapshot(input: { role: 'brain' | 'dialogue'; audience: 'group' | 'private' | 'task'; at: string }): {
+    readonly revision: string
+    readonly personaRevision: string
+    readonly diaryRevision: string
+    readonly moodRevision: string
+    readonly sections: readonly { readonly id: string; readonly text: string }[]
+  }
+}
+interface RoleBudget { dispatches: number; startedAt: number; argsDigest: string; epoch: number }
+interface BrainJob { readonly trigger: Trigger; readonly scope: string; readonly logicalSessionId: string; readonly control: boolean
+  /** The unique ticket the Router resolved for a stop command; a model-chosen ticket id is never used. */
+  readonly controlTarget?: string
+  /** The one live ticket on this message's exact channel; attach is allowed only to it (none/several -> refused). */
+  readonly attachTarget?: string
+  decided: boolean; terminal: boolean
+  /** The ticket this decision created, when it was an accept that produced one; the Router drives its direct execution round. */
+  ticketId?: string
+  /** The Session generation this job was admitted under; a revocation bump invalidates it (E03). */
+  readonly generation: number }
+interface DialogueJob {
+  readonly trigger: Trigger
+  readonly logicalSessionId: string
+  readonly scope: string
+  readonly audience: 'group' | 'private' | 'task'
+  /** R3 §3.5: a task notice runs in its own purpose-isolated session; its transcript never mixes with a chat turn. */
+  readonly purpose?: 'chat' | 'task_notice'
+  readonly prompt: string
+  readonly receiptId: string
+  readonly kind: 'reply' | 'acknowledgement' | 'notice'
+  /** Where the message is sent; an acknowledged group task's acknowledgement goes to the owner's private channel. */
+  readonly channel?: ChannelRef
+  readonly ticketId?: string
+  readonly execution?: { ticketId: string; assignmentId: string; ownerEpoch: number }
+  /** B04: only a genuine mouth failure uses this fixed desensitized text; the composed output always wins. */
+  readonly fallbackText?: string
+  /** The Session generation this job was admitted under; a revocation bump invalidates it (E03). */
+  readonly generation: number
+}
+
+/** The assistant text produced after `from` events, or the empty string. */
+function assistantTextSince(agent: Agent, from: number): string {
+  const events = agent.session.snapshotEvents().slice(from).filter(event => event.type === 'assistant/message')
+  const last = events.at(-1)
+  if (last?.type !== 'assistant/message') return ''
+  return last.data.message.content.filter(block => block.type === 'text').map(block => block.text).join('\n').trim()
+}
 // Source plugins interact with dsh-superagent exclusively through the `SourceHost` service interface.
 declare module '@deepseek-ai/cordis' { interface Context { orchestrator: SourceHost } }
 const now = (): string => new Date().toISOString()
@@ -68,6 +154,8 @@ export class Runtime extends Service implements SourceHost {
   readonly executor: DshExecutor
   readonly assessor: MasterAssessor
   readonly outbox: Outbox
+  /** R3 §3.3: the ArtifactPort — controlled immutable sealing, delivery preparation and revocation for task documents. */
+  readonly artifacts: Artifacts
   readonly engine: Engine
   readonly passes: Passes
   readonly ready: Promise<void>
@@ -82,6 +170,34 @@ export class Runtime extends Service implements SourceHost {
   private stopping?: Promise<void>
   private readonly sourceDeps: SourceContextDeps
   private readonly toolHost: MainToolsHost & ExecutorToolsHost
+  /** Product R2 composition (R2 §8): the Router's durable state and the role sessions it drives. */
+  readonly approvals: Approvals
+  readonly admission: AdmissionBarrier
+  readonly roleQueues: RoleQueues
+  readonly roleSessions: RoleSessions
+  readonly sessionIndex: SessionIndex
+  readonly sourceDependencies: SourceDependencies
+  /** Trusted host channel-policy accessor (volatile: the config port is re-read, never cached from model input). */
+  private channelPolicySource?: () => ChannelPolicy | undefined
+  /** Last trusted policy snapshot; the index and admission filters use it, so a removed grant stops immediately. */
+  private channelPolicy?: { owner_ids: string[]; allowed_groups: string[] }
+  /** Durable source tombstones/watermarks loaded BEFORE any role opens (E03 restart recovery). */
+  private readonly sourceTombstones = new Map<string, { generation: number; revision: string | null }>()
+  /** Minimal durable source metadata loaded at startup; the slice text is NOT rehydrated. */
+  private readonly sourceMeta = new Map<string, { id: string; owner: string; audience: 'group' | 'private' | 'self'; groupId: string | null; revision: string; generation: number; at: string }>()
+  private channelPolicyHealthy = true
+  private policyFenced = false
+  private policyFenceUnpersisted = false
+  /** Private DM thread -> verified owner, for revoking a removed owner's private scopes. */
+  private readonly privateThreadOwners = new Map<string, string>()
+  private coreSource?: () => RoleSnapshotSource | undefined
+  private readonly roleBudgets = new Map<string, RoleBudget>()
+  private readonly brainJobs = new Map<string, BrainJob>()
+  /** The conversation AdmissionScope each logical role session belongs to, for the per-call guard. */
+  private readonly roleScopes = new Map<string, string>()
+  private readonly roleTail = new Map<string, Promise<void>>()
+  /** E03 revocation chain: live Session generation per logical session; a revoke swaps it and persists first. */
+  private readonly roleGenerations = new Map<string, number>()
   /** Non-zero while a main-Session tool is executing an Engine command, suppressing self-triggered domain event notices. */
   private quiet = 0
   constructor(ctx: Context, readonly machine: Machine, restart: () => void) {
@@ -121,17 +237,44 @@ export class Runtime extends Service implements SourceHost {
       const sessions = this.sessions = new Sessions({ context: ctx, store, prompts, effects, health: board.claim('models'), masterId,
         lifetime: this.lifetime,
         closing: () => this.closing(), environment,
-        tools: (agent, ticket) => ticket ? executorTools(this.toolHost, ticket) : mainTools(this.toolHost, agent) })
+        tools: (agent, ticket, execution) => ticket ? executorTools(this.toolHost, ticket, execution) : mainTools(this.toolHost, agent),
+        budgetRefusal: (ticketId, tool) => this.workerBudgetGuard()(ticketId, tool) })
       const policyChanged: EngineForSettings['policyChanged'] = (from, to, effects) => { this.engine.policyChanged(from, to, effects) }
       this.settings = new Settings({ store, sources, engine: { policyChanged }, health: board, context: ctx, lifetime: this.lifetime, sessions,
         sourceHost: this, setup, requestPass: () => { this.passes.request() } })
       this.executor = new DshExecutor({ context: ctx, get engine() { return runtime.engine }, store, effects, health: board.claim('worker'), machine,
         lifetime: this.lifetime, sessions, closing: () => this.closing(), paused: () => this.paused(), environment, sourceLink: link,
-        repliedTo: trigger => repliedTo({ store, sources }, trigger) })
+        repliedTo: trigger => repliedTo({ store, sources }, trigger),
+        onDirectPending: ticketId => this.enqueueTaskExecution(ticketId,
+          'The host restarted during this direct execution round. Confirm which effects actually completed before continuing; never redo an effect that is already confirmed or reported unresolved.') })
       this.assessor = new MasterAssessor({ get engine() { return runtime.engine }, commands, get deployment() { return setup.deployment }, effects,
         settings: () => store.settings(), paused: () => this.paused(), threadContext: trigger => sources.threadContext(trigger),
         deliver: (id, text) => sessions.prompt(masterId, id, text, 'steer'), candidateCard: candidate => candidateCard(links, candidate) })
-      const outbox = this.outbox = new Outbox({ store, effects, sources, commands, paused: () => this.paused() })
+      const outbox = this.outbox = new Outbox({ store, effects, sources, commands, paused: () => this.paused(),
+        artifacts: {
+          prepareDelivery: (manifestId, attemptId, intentId) => {
+            const sealed = this.artifacts
+            if (sealed === undefined) throw new Error('ARTIFACTS_UNAVAILABLE')
+            return sealed.prepareDelivery(manifestId, attemptId, intentId)
+          },
+          releaseStage: stagingId => {
+            const sealed = this.artifacts
+            return sealed === undefined ? { released: false } : sealed.releaseStage(stagingId)
+          },
+        } })
+      const artifacts = this.artifacts = new Artifacts({ store, effects, stateDir: machine.stateDir, now: () => new Date().toISOString(),
+        workspaceOf: ticketId => store.tickets.get(ticketId)?.execution?.directory,
+        limits: () => { const settings = store.settings(); return { maxFilesPerTask: settings.delivery.maxFilesPerTask,
+          maxTaskBytes: settings.delivery.maxTaskBytes, archiveQuotaBytes: settings.delivery.archiveQuotaBytes } },
+        authorizationHolds: ticket => {
+          // R3 §3.3: publication requires the CURRENT trusted policy to still list the task's owner; without a readable
+          // policy nothing publishes (fail closed), independent of who asked for the document.
+          const policy = this.channelPolicySource?.()
+          if (policy === undefined) return false
+          const origin = store.triggers.get(ticket.origin.triggerId)
+          return origin !== undefined && policy.owner_ids.includes(origin.actor.id)
+        },
+        onPublished: info => this.onArtifactPublished(info) })
       const { assessor, executor } = this
       const policy = () => settingsPolicy(store.settings(), sources)
       const engine = this.engine = new Engine({ repo: store, scope: sources, policy, assessor, executor,
@@ -144,18 +287,61 @@ export class Runtime extends Service implements SourceHost {
           const followed = !this.quiet && (event.type === 'trigger.received' || event.type === 'ticket.resumed' || event.type === 'trigger.followup')
           const followup = followed ? followupNotice(store, sources, event.data.triggerId) : undefined
           if (followup) sessions.relay(followup.id, followup.text)
-          // Notify the ticket's conversations whenever it ends via a pull request.
+          // B04: a ticket that ended via a pull request is notified through the Dialogue role's closed schema
+          // (one Dialogue turn per trusted target); the mechanical text is only the mouth-failure fallback.
           const ended = event.type === 'ticket.ended' ? store.tickets.get(event.data.ticketId) : undefined
           if (ended && setup.configured()) {
             const request = store.triggers.get(ended.origin.triggerId)?.text ?? ''
-            for (const message of pullEndNotices(ended, request, setup.deployment.repository)) outbox.send(message)
+            runtime.enqueueTicketTerminal(ended.id, pullEndNotices(ended, request, setup.deployment.repository))
+          }
+          // R2 §8.2: an acknowledgement is natural expression, so it is composed by the Dialogue role from a closed notice,
+          // not by the deciding model and not by a mechanical template.
+          if (event.type === 'ticket.created') {
+            const ticket = store.tickets.get(event.data.ticketId)
+            const origin = ticket === undefined ? undefined : store.triggers.get(ticket.origin.triggerId)
+            if (ticket !== undefined && origin !== undefined) {
+              // R2-4: the searchable projection carries the verified owner/audience, and only bounded task metadata.
+              const channel = ticket.taskChannel ?? origin.channel
+              // Persist the minimal source metadata FIRST: a failed write rolls back the ticket transaction and
+              // must not leave an in-memory index projection that no durable tombstone can name.
+              runtime.rememberSourceMeta({ id: `ticket:${ticket.id}`, owner: origin.actor.id,
+                audience: channel?.address?.kind === 'private' ? 'private' : 'group', groupId: channel?.thread ?? null,
+                revision: policyVersion(store.settings()), generation: 1, at: ticket.updatedAt })
+              runtime.sessionIndex.add({ id: `ticket:${ticket.id}`, owner: origin.actor.id,
+                audience: channel?.address?.kind === 'private' ? 'private' : 'group', groupId: channel?.thread ?? null,
+                topic: ticket.title.slice(0, 80), at: ticket.updatedAt, revision: policyVersion(store.settings()), generation: 1,
+                text: ticket.title.slice(0, 600) })
+            }
+            runtime.enqueueTicketAck(event.data.ticketId)
+          }
+          // R3 §3.2: an executor document reported with a Report is sealed by the fixed-code publisher effect after the
+          // report transaction commits — never by a model round and never by an arbitrary write tool.
+          if (event.type === 'assignment.reported' && event.data.hasDocument) {
+            runtime.effects.enqueue('artifact_publish', `artifact:${event.data.ticketId}:${event.data.assignmentId}`,
+              { ticketId: event.data.ticketId, assignmentId: event.data.assignmentId, mode: 'report' })
+          }
+          // A ticket that ended no longer feeds the index, and the material bound to it stops being reusable.
+          // E03: revoke the exact source id/revision/generation through the durable tombstone chain, and fence EVERY
+          // real consumer (other Sessions included) — not only the ticket's own conversation.
+          if (event.type === 'ticket.ended') {
+            const id = `ticket:${event.data.ticketId}`
+            const entry = runtime.sessionIndex.get(id) ?? runtime.sourceMeta.get(id)
+            runtime.revokeSources([{ id, ...(entry === undefined ? {} : { revision: entry.revision, generation: entry.generation }) }], 'ticket ended')
+            // R3 §3.2: an end that carries no executor document gets the ledger's mechanical status-only fallback —
+            // real references only, no reconstructed Report, and it never blocks or delays the control that already happened.
+            const endedHere = store.tickets.get(event.data.ticketId)
+            if (endedHere !== undefined && !endedHere.assignments.some(item => item.report?.document !== undefined)) {
+              runtime.effects.enqueue('artifact_publish', `artifact-status:${event.data.ticketId}`,
+                { ticketId: event.data.ticketId, mode: 'status_only', reason: event.data.outcome })
+            }
           }
         } })
       // Update the `evals` health entry on every pass if an evaluation failed as unavailable within the last hour.
       const evals = board.claim('evals', { state: 'ready', detail: 'No unavailable Eval in the last hour' })
       const evaluateDue = () => { engine.evaluateDue(); evals.set(evalsHealth(store)) }
-      const passes = this.passes = new Passes({ engine: { receive: trigger => engine.receive(trigger), evaluateDue }, effects,
-        health: this.runtimeHealth, lifetime: this.lifetime, configured: () => setup.configured(), closing: () => this.closing() })
+      const passes = this.passes = new Passes({ engine: { receive: trigger => engine.receive(runtime.withRoute(trigger)), evaluateDue }, effects,
+        health: this.runtimeHealth, lifetime: this.lifetime, configured: () => setup.configured(), closing: () => this.closing(),
+        securityTick: () => { this.observeChannelPolicy() } })
       this.sourceDeps = { store, engine, outbox, commands, sources, get ready() { return runtime.ready },
         get deployment() { return setup.deployment }, configured: () => setup.configured(),
         get setupProblem() { return setup.problem }, get feishuProblem() { return setup.feishuProblem }, receive: trigger => passes.receive(trigger) }
@@ -163,6 +349,57 @@ export class Runtime extends Service implements SourceHost {
         get github() { return runtime.context({ kind: 'github', health: ['github'] }) },
         requestPass: () => { passes.request() }, sendReplies: () => outbox.sent(),
         quietly: run => { this.quiet++; try { return run() } finally { this.quiet-- } } }
+      // R2 product composition: approvals and admission live in the same Store as the ticket ledger; role sessions,
+      // queues, the context index and source dependencies are constructed here (not in a fixture) and driven by the QQ
+      // Router path.
+      const authority = {
+        get: (name: string): unknown => store.get(name),
+        set: (name: string, value: unknown): void => { store.set(name, value as never) },
+        keys: (prefix: string): string[] => store.keys(prefix),
+      }
+      this.approvals = new Approvals({ authority })
+      const admissionStore: AdmissionStore = {
+        get: (scope: string) => store.get(KV.router.admission(scope)),
+        set: (record: AdmissionRecord) => { store.set(KV.router.admission(record.scope), record) },
+      }
+      this.admission = new AdmissionBarrier(admissionStore)
+      this.roleQueues = new RoleQueues({ coalesceMs: 0, maxWaitMs: 0, maxPending: 32 })
+      this.sessionIndex = new SessionIndex(entry => this.isEntryAuthorized(entry))
+      this.sourceDependencies = new SourceDependencies()
+      const roleHost = {
+        agents: { create: async (options: unknown) => ctx.agents.create(options as never) as never },
+        snapshot: (input: { role: 'brain' | 'dialogue' | 'worker'; audience: 'group' | 'private' | 'task'; at: string }) => this.roleSnapshot(input),
+        profile: (input: { role: 'brain' | 'dialogue' | 'worker'; purpose?: string; taskRef?: string }) => this.roleProfile(input),
+        decorate: (agentCtx: unknown, _agent: unknown, input: RoleOpenInput) => this.decorateRole(agentCtx, input),
+        scopeLocal: (input: { role: 'brain' | 'dialogue' | 'worker'; purpose?: string; taskRef?: string }) =>
+          input.role === 'brain' ? (input.purpose === 'task-execution' ? [...TASK_TOOLS] : ['brain_decide']) : [],
+        agentOptions: () => store.settings().eval.model ?? {},
+        admissionDenied: (id: string) => this.admissionDeniedForRole(id),
+        projectArguments: (tool: string, args: unknown) => tool === 'brain_decide'
+          ? { trigger_id: (args as { trigger_id?: unknown } | null | undefined)?.trigger_id }
+          : TASK_TOOLS.includes(tool) ? { task_execution: true } : undefined,
+        reserveDispatch: (id: string) => this.reserveDispatch(id),
+        terminal: (id: string) => {
+          const ticket = this.taskTicketOf(id)
+          return ticket !== undefined ? !liveTicket(ticket) : this.brainJobs.get(id)?.terminal === true
+        },
+        dispatchCount: (id: string) => {
+          const ticket = this.taskTicketOf(id)
+          return ticket !== undefined ? (ticket.taskBudget?.dispatches ?? 0) : this.budget(id).dispatches
+        },
+        maxDispatches: () => ROLE_MAX_DISPATCHES,
+        elapsedMs: (id: string) => {
+          const ticket = this.taskTicketOf(id)
+          return ticket !== undefined ? (ticket.taskBudget?.toolMs ?? 0) : Date.now() - this.budget(id).startedAt
+        },
+        maxElapsedMs: () => ROLE_MAX_ELAPSED_MS,
+        expectedArgsDigest: (id: string) => this.taskTicketOf(id) !== undefined ? digestOf({ task_execution: true }) : this.budget(id).argsDigest,
+        policyEpoch: (id: string) => {
+          const ticket = this.taskTicketOf(id)
+          return ticket !== undefined ? ticket.assignments.length : this.budget(id).epoch
+        },
+      }
+      this.roleSessions = new RoleSessions(roleHost)
       this.ready = this.initialize()
     } catch (error) {
       // Release the database and state lock if initialization fails so an in-process restart can reacquire them.
@@ -177,6 +414,8 @@ export class Runtime extends Service implements SourceHost {
   /** Resolved deployment; throws while waiting for setup (`!configured()`). */
   get deployment(): Deployment { return this.setup.deployment }
   configured(): boolean { return this.setup.configured() }
+  /** Whether processing is paused; the Router's policy input. */
+  get processingPaused(): boolean { return this.paused() }
   get setupProblem(): SetupProblem | undefined { return this.setup.problem }
   /** Why the Feishu bot is unavailable even though the Feishu Source configures a CLI. */
   get feishuProblem(): SetupProblem | undefined { return this.setup.feishuProblem }
@@ -191,6 +430,390 @@ export class Runtime extends Service implements SourceHost {
     return ticketEnvironment({ deployment, sources, settings: this.store.settings(), ticket, ...trigger ? { trigger } : {} })
   }
   checkSetup(): void { this.setup.check() }
+  /**
+   * R1 §7.2: a Source that does not hand the Router a route plan gets one here. A message continues the ticket whose own
+   * origin message roots its thread (`root_id`); otherwise exactly one live/resumable ticket is reached, and anything else
+   * is assessed without fanning the message out to the other subscribed tickets.
+   */
+  private withRoute(trigger: Trigger): Trigger {
+    if (trigger.meta?.route !== undefined) return trigger
+    const ids = new Set<string>()
+    for (const key of trigger.threads.map(threadKey)) {
+      const thread = this.store.threads.get(key)
+      for (const id of thread?.subscriptions ?? []) if (!thread?.context?.includes(id)) ids.add(id)
+    }
+    const candidates = [...ids].map(id => this.store.tickets.get(id)).filter((ticket): ticket is Ticket =>
+      ticket !== undefined && (liveTicket(ticket) || (trigger.human && ticket.ended?.by !== 'human')))
+    const root = typeof trigger.meta?.rootId === 'string' ? trigger.meta.rootId : undefined
+    const rooted = root === undefined ? [] : candidates.filter(ticket => {
+      const origin = this.store.triggers.get(ticket.origin.triggerId)
+      return origin?.meta?.messageId === root
+    })
+    const chosen = rooted.length === 1 ? rooted : candidates.length === 1 ? candidates : []
+    const route: RoutePlan = chosen.length === 1 ? { mode: 'exact', ticketId: chosen[0]!.id } : { mode: 'evaluate' }
+    return { ...trigger, meta: { ...trigger.meta, route } }
+  }
+  /** The per-call admission fact for a role session: its own role scope or the conversation scope it belongs to. */
+  admissionDeniedForRole(logicalSessionId: string, admittedGeneration?: number): boolean {
+    // An unreadable/removed trusted policy is a denial for every audience consumer, independent of the
+    // role/scope admission record and of whether the in-memory refs were already cleared.
+    if (this.channelPolicySource !== undefined && !this.channelPolicyHealthy) return true
+    // E03 tool-call point: the profile guard re-reads this on EVERY tool call. A revocation bumps the
+    // durable generation, so a call from a turn opened before the bump is denied even though the in-memory
+    // dependency refs were already cleared (the stale-ref check alone would fail open here).
+    if (admittedGeneration !== undefined && this.sessionGeneration(logicalSessionId) !== admittedGeneration) return true
+    if (this.admission.state(`role:${logicalSessionId}`).denied) return true
+    // A source revoked mid-turn is a live-state denial for every real call of this consumer, independent of
+    // whether its conversation scope was also denied (ticket/source revocation is not a scope deny).
+    if (this.sourceDependencies.isStale(logicalSessionId)) return true
+    const scope = this.roleScopes.get(logicalSessionId)
+    return scope !== undefined && this.admission.state(scope).denied
+  }
+  /** Install the trusted host channel-policy accessor. It is re-read on every security tick, never model input. */
+  setChannelPolicySource(read: () => ChannelPolicy | undefined): void { this.channelPolicySource = read }
+
+  /**
+   * E03 revocation of one SOURCE id/revision/generation, not one scope. Durable order:
+   * source tombstone/watermark and the consumers' bumped Session generations are written first (inside the
+   * caller's transaction when there is one), then, after commit, the projection is torn down, live transcripts
+   * are fenced and unsent drafts are withdrawn. A persistence failure keeps the in-memory tombstone/fence in
+   * force (fail closed) and reports `durable:false`.
+   */
+  private revokeSources(sources: readonly { id: string; revision?: string; generation?: number }[], reason: string,
+    extraConsumers: Iterable<string> = []): { sessions: number; drafts: number; indexEntries: number; durable: boolean } {
+    const ids = [...new Set(sources.map(source => source.id))]
+    const consumers = new Set<string>(extraConsumers)
+    // In-memory consumers plus the DURABLE consumer list (a revocation after restart must fence sessions that
+    // consumed the source before the process restarted and therefore are absent from the in-memory map).
+    for (const id of ids) {
+      for (const consumer of this.sourceDependencies.consumersOf(id)) consumers.add(consumer)
+      for (const consumer of this.durableConsumersOf(id)) consumers.add(consumer)
+    }
+    let durable = true
+    const at = new Date().toISOString()
+    const bumps: { logical: string; generation: number }[] = []
+    for (const logical of consumers) {
+      const generation = this.sessionGeneration(logical) + 1
+      try { this.store.set(KV.router.sessionGeneration(logical), generation) }
+      catch (error) {
+        durable = false
+        // The failed durable bump still fences this process: never reuse the polluted transcript while open.
+        this.roleGenerations.set(logical, generation)
+        this.ctx.logger.warn('dsh-superagent: Session generation persist failed for %s: %s', logical, String(error))
+      }
+      bumps.push({ logical, generation })
+    }
+    const tombstones: { id: string; generation: number; revision: string | null }[] = []
+    for (const source of sources) {
+      const generation = source.generation ?? this.sourceDependencies.latestGeneration(source.id) ?? 1
+      const revision = source.revision ?? null
+      try { this.store.set(KV.router.sourceTombstone(source.id), { generation, revision, reason, at }) }
+      catch (error) {
+        durable = false
+        this.sourceTombstones.set(source.id, { generation, revision })
+        this.ctx.logger.warn('dsh-superagent: source tombstone persist failed for %s: %s', source.id, String(error))
+      }
+      tombstones.push({ id: source.id, generation, revision })
+    }
+    let sessions = 0
+    let drafts = 0
+    let indexEntries = 0
+    const apply = (): void => {
+      for (const bump of bumps) {
+        this.roleGenerations.set(bump.logical, bump.generation)
+        sessions += this.roleSessions.fenceLogicalSession(bump.logical, `source revoked: ${reason}`)
+        this.sourceDependencies.clear(bump.logical)
+        drafts += this.withdrawDraftsFor(bump.logical)
+      }
+      for (const tombstone of tombstones) {
+        this.sourceTombstones.set(tombstone.id, { generation: tombstone.generation, revision: tombstone.revision })
+        if (this.sessionIndex.revoke(tombstone.id)) indexEntries++
+      }
+      // Keep the watermark even after the map entry is gone: a re-bind at or below it must never be current.
+      for (const id of ids) this.sourceDependencies.revoke(id)
+      // Only a fully durable revocation releases the durable consumer/meta records. A generation write failure
+      // keeps them so the next startup can retry the bump instead of reopening an old transcript.
+      if (durable) for (const id of ids) {
+        try { this.store.delete(KV.router.sourceConsumers(id)) } catch { /* The tombstone already fences them. */ }
+        try { this.store.delete(KV.router.sourceMeta(id)) } catch { /* The tombstone already fences them. */ }
+        this.sourceMeta.delete(id)
+      }
+    }
+    // Outside a transaction this runs immediately; inside one it is discarded on rollback and runs after commit.
+    this.store.afterCommit(apply)
+    return { sessions, drafts, indexEntries, durable }
+  }
+
+  /** The conversation-chain revocation (E03): durable deny first, then every real source consumer, not only this scope. */
+  revokeSourceScope(scope: string, reason: string): { denied: string; sessions: number; drafts: number; indexEntries: number; durable: boolean } {
+    let durable = true
+    try { this.admission.deny(scope, reason) }
+    catch (error) {
+      durable = false
+      this.ctx.logger.warn('dsh-superagent: durable scope deny failed for %s: %s', scope, String(error))
+    }
+    const parsed = parseRevocationScope(scope)
+    const affected = new Set<string>()
+    for (const [logical, known] of this.roleScopes) if (known === scope) affected.add(logical)
+    const indexed = parsed === undefined ? [] : this.sessionIndex.entriesInScope(parsed.kind, parsed.thread)
+    const durableEntries = parsed === undefined ? [] : [...this.sourceMeta.values()].filter(meta => parsed.kind === 'group'
+      ? meta.audience === 'group' && meta.groupId === parsed.thread
+      : meta.audience === 'private' && meta.groupId === parsed.thread)
+    const seen = new Set<string>()
+    const entries = [...indexed, ...durableEntries].filter(entry => seen.has(entry.id) ? false : (seen.add(entry.id), true))
+    const result = this.revokeSources(entries.map(entry => ({ id: entry.id, revision: entry.revision, generation: entry.generation })), reason, affected)
+    // Withdraw drafts even when no consumer/entry is known for the scope yet.
+    const drafts = result.drafts + this.withdrawScopeDrafts(scope)
+    return { denied: this.admission.state(scope).denied ? scope : scope, sessions: result.sessions, drafts,
+      indexEntries: result.indexEntries, durable: durable && result.durable }
+  }
+
+  /** Persist minimal source metadata (no text) so a post-restart end still names the exact revision. */
+  private rememberSourceMeta(entry: { id: string; owner: string; audience: 'group' | 'private' | 'self'; groupId: string | null; revision: string; generation: number; at: string }): void {
+    // Persist first: a failed write rolls back the ticket transaction and must not leave a phantom meta.
+    this.store.set(KV.router.sourceMeta(entry.id), entry)
+    this.sourceMeta.set(entry.id, entry)
+  }
+
+  /** Remember a real consumer of a source durably (bind happens before the slice enters the prompt). */
+  private rememberSourceConsumer(sourceId: string, consumer: string): void {
+    const key = KV.router.sourceConsumers(sourceId)
+    const prior = this.store.get(key)
+    const consumers = [...new Set([...(prior?.consumers ?? []), consumer])].sort()
+    this.store.set(key, { consumers, at: new Date().toISOString() })
+  }
+  private durableConsumersOf(sourceId: string): readonly string[] {
+    return this.store.get(KV.router.sourceConsumers(sourceId))?.consumers ?? []
+  }
+
+  /**
+   * Policy unavailability must fence already-admitted consumers durably, not just hide new index entries:
+   * every known consumer's Session generation is bumped (old transcript cannot reopen) and its audience
+   * scope is denied with a reason that a later successful policy read may clear.
+   */
+  private fencePolicyConsumers(reason: string): void {
+    const logicals = new Set<string>([...this.roleGenerations.keys(), ...this.roleScopes.keys()])
+    for (const [id] of this.sourceMeta) for (const consumer of this.durableConsumersOf(id)) logicals.add(consumer)
+    for (const logical of logicals) {
+      const generation = this.sessionGeneration(logical) + 1
+      try {
+        this.store.set(KV.router.sessionGeneration(logical), generation)
+        try { this.store.delete(KV.router.policyFence(logical)) } catch { /* no stale marker */ }
+      } catch (error) {
+        // The in-memory fence is not enough: a later healthy read or a restart must not reopen the old
+        // generation. Persist a retry marker; startup retries the bump before any role session opens.
+        this.ctx.logger.warn('dsh-superagent: policy fence generation failed for %s: %s', logical, String(error))
+        try { this.store.set(KV.router.policyFence(logical), { at: new Date().toISOString() }) }
+        catch (markerError) {
+          // Store cannot persist either record. A filesystem sentinel under stateDir is an independent durable
+          // retry record; if even that fails, the process stays fail-closed and the failure must be handled
+          // operationally (no software can persist without a working store/filesystem).
+          try { this.rememberPolicyFenceOnDisk(logical) }
+          catch (sentinelError) {
+            this.policyFenceUnpersisted = true
+            this.ctx.logger.warn('dsh-superagent: policy fence sentinel failed for %s: %s', logical, String(sentinelError))
+            throw new Error(`E03 policy fence could not be persisted for ${logical}; refusing to continue healthy`)
+          }
+          this.ctx.logger.warn('dsh-superagent: policy fence retry marker used filesystem sentinel for %s', logical)
+        }
+      }
+      this.roleGenerations.set(logical, generation)
+      this.roleSessions.fenceLogicalSession(logical, reason)
+    }
+  }
+
+  /** Number of unsent drafts waiting for this logical consumer's conversation. */
+  private withdrawDraftsFor(logical: string): number {
+    const scope = this.roleScopes.get(logical) ?? scopeOfLogical(logical)
+    return scope === undefined ? 0 : this.withdrawScopeDrafts(scope)
+  }
+  private withdrawScopeDrafts(scope: string): number {
+    const parsed = parseRevocationScope(scope)
+    if (parsed === undefined) return 0
+    const target = `qq:${parsed.kind}:${parsed.thread}`
+    let drafts = 0
+    for (const receipt of this.store.receipts.waiting()) {
+      const thread = receipt.channel?.thread
+      const kind = receipt.channel?.address?.kind === 'private' ? 'private' : 'group'
+      if (thread !== undefined && target === `qq:${kind}:${thread}`) { this.outbox.withdraw(receipt.id); drafts++ }
+    }
+    return drafts
+  }
+  /** The live authority check for an index entry: source tombstone/watermark plus the CURRENT trusted policy. */
+  private isEntryAuthorized(entry: IndexEntry): boolean {
+    const tombstone = this.sourceTombstones.get(entry.id)
+    if (tombstone !== undefined && entry.generation <= tombstone.generation) return false
+    // With a configured policy source, an unreadable/never-read policy is not an allow-all: no audience entry
+    // is served until the trusted accessor succeeds.
+    if (this.channelPolicySource !== undefined && !this.channelPolicyHealthy) return false
+    const policy = this.channelPolicy
+    if (policy === undefined) return true
+    if (entry.audience === 'group') return entry.groupId !== null && policy.allowed_groups.includes(entry.groupId)
+    if (entry.audience === 'private') return policy.owner_ids.includes(entry.owner)
+    return true
+  }
+  /** Refuse a role turn whose consumed sources were revoked while it was composing (tool-call/model-round/send points). */
+  private assertSourcesCurrent(logical: string, admittedGeneration: number): void {
+    if (this.channelPolicySource !== undefined && !this.channelPolicyHealthy) throw new Error('CHANNEL_POLICY_UNAVAILABLE')
+    // A revocation always bumps the consumer's durable generation. Comparing the job's admitted generation
+    // catches it even after the in-memory dependency refs were cleared; the ref check catches a source that
+    // was revoked and rebound at the same generation by a stale path.
+    if (this.sessionGeneration(logical) !== admittedGeneration) throw new Error('ROLE_GENERATION_REVOKED')
+    if (this.sourceDependencies.isStale(logical)) throw new Error('ROLE_SOURCE_REVOKED')
+  }
+  /**
+   * Observe the trusted host policy on every security tick and at startup. A grant removed since the last
+   * snapshot is revoked through the SAME production chain as an explicit revoke; the snapshot is persisted
+   * only after the revocations, so a crash retries instead of assuming the grant is gone.
+   */
+  observeChannelPolicy(policy: () => ChannelPolicy | undefined = this.channelPolicySource ?? (() => undefined)): { revoked: string[]; durable: boolean } {
+    let next: ChannelPolicy | undefined
+    try { next = policy() } catch (error) {
+      // FAIL CLOSED: never keep trusting the last cached grants when the current trusted policy cannot be read.
+      this.channelPolicyHealthy = false
+      if (!this.policyFenced) { this.policyFenced = true; this.fencePolicyConsumers('trusted policy unavailable: read failed') }
+      this.ctx.logger.warn('dsh-superagent: channel policy read failed: %s', String(error))
+      return { revoked: [], durable: false }
+    }
+    if (next === undefined) {
+      // A configured accessor that now reports no policy after a cached grant is a revoked grant, not an
+      // allow-all: keep the old grants out of service and fail closed like a read error.
+      if (this.channelPolicy !== undefined) {
+        this.channelPolicyHealthy = false
+        if (!this.policyFenced) { this.policyFenced = true; this.fencePolicyConsumers('trusted policy unavailable: removed') }
+        return { revoked: [], durable: false }
+      }
+      this.channelPolicyHealthy = true
+      return { revoked: [], durable: true }
+    }
+    // A store failure during the outage fence means the old transcript generation may still be durable.
+    // Do not advertise a healthy policy until the fence has been retried and persisted (startup does that).
+    if (this.policyFenceUnpersisted) return { revoked: [], durable: false }
+    this.channelPolicyHealthy = true
+    const normalized = { owner_ids: [...new Set(next.owner_ids)].sort(), allowed_groups: [...new Set(next.allowed_groups)].sort() }
+    // A working policy clears ONLY the fences created by policy unavailability for scopes it still allows.
+    // Source revocations keep their deny because their reason is not this prefix.
+    this.policyFenced = false
+    const prior = this.channelPolicy
+    this.channelPolicy = normalized
+    if (prior === undefined) {
+      try { this.store.set(KV.router.channelPolicy, normalized) }
+      catch (error) { this.ctx.logger.warn('dsh-superagent: channel policy persist failed: %s', String(error)); return { revoked: [], durable: false } }
+      return { revoked: [], durable: true }
+    }
+    const removedGroups = prior.allowed_groups.filter(id => !normalized.allowed_groups.includes(id))
+    const removedOwners = prior.owner_ids.filter(id => !normalized.owner_ids.includes(id))
+    const revoked: string[] = []
+    let durable = true
+    for (const group of removedGroups) {
+      const result = this.revokeSourceScope(`qq:group:${group}`, 'group removed from the trusted channel policy')
+      revoked.push(`qq:group:${group}`)
+      durable &&= result.durable
+    }
+    for (const owner of removedOwners) {
+      const threads = new Set<string>([owner])
+      for (const entry of this.sessionIndex.entriesForOwner(owner)) if (entry.groupId !== null) threads.add(entry.groupId)
+      for (const [thread, knownOwner] of this.privateThreadOwners) if (knownOwner === owner) threads.add(thread)
+      for (const thread of threads) {
+        const result = this.revokeSourceScope(`qq:private:${thread}`, 'owner removed from the trusted channel policy')
+        revoked.push(`qq:private:${thread}`)
+        durable &&= result.durable
+      }
+    }
+    try { this.store.set(KV.router.channelPolicy, normalized) }
+    catch (error) { durable = false; this.ctx.logger.warn('dsh-superagent: channel policy persist failed: %s', String(error)) }
+    return { revoked, durable }
+  }
+  /** E03 restart recovery: persisted Session generations load before any role session can open (deny-before-reuse). */
+  private recoverSessionGenerations(): void {
+    for (const fullKey of this.store.keys(KV.router.sessionGeneration.prefix)) {
+      const logical = fullKey.slice(KV.router.sessionGeneration.prefix.length)
+      const generation = this.store.get(KV.router.sessionGeneration(logical))
+      if (typeof generation === 'number' && Number.isSafeInteger(generation) && generation >= 1) {
+        this.roleGenerations.set(logical, generation)
+      }
+    }
+  }
+  /** E03 restart recovery: durable source tombstones/watermarks and the last trusted policy load before roles open. */
+  private recoverSourceMeta(): void {
+    for (const fullKey of this.store.keys(KV.router.sourceMeta.prefix)) {
+      const id = fullKey.slice(KV.router.sourceMeta.prefix.length)
+      const meta = this.store.get(KV.router.sourceMeta(id))
+      if (meta !== undefined && Number.isSafeInteger(meta.generation) && meta.generation >= 1) this.sourceMeta.set(id, meta)
+    }
+  }
+  private policyFenceSentinelPath(): string { return join(this.machine.stateDir, '.policy-fence-unpersisted.json') }
+  private rememberPolicyFenceOnDisk(logical: string): void {
+    const path = this.policyFenceSentinelPath()
+    let logicals: string[] = []
+    try { const parsed = JSON.parse(readFileSync(path, 'utf8')); logicals = Array.isArray(parsed.logicals) ? parsed.logicals : [] } catch { logicals = [] }
+    if (!logicals.includes(logical)) logicals.push(logical)
+    const tmp = `${path}.tmp-${process.pid}-${Date.now()}`
+    writeFileSync(tmp, JSON.stringify({ logicals, at: new Date().toISOString() }), { mode: 0o600 })
+    const fd = openSync(tmp, 'r')
+    try { fsyncSync(fd) } finally { closeSync(fd) }
+    renameSync(tmp, path)
+  }
+  /** A filesystem sentinel survives a store outage; retry the marked generations before roles open. */
+  private recoverPolicyFenceSentinel(): void {
+    const path = this.policyFenceSentinelPath()
+    if (!existsSync(path)) return
+    let doc
+    try { doc = JSON.parse(readFileSync(path, 'utf8')) } catch (error) { throw new Error(`E03 policy fence sentinel is unreadable: ${String(error)}`) }
+    for (const logical of Array.isArray(doc?.logicals) ? doc.logicals : []) {
+      const generation = this.sessionGeneration(String(logical)) + 1
+      try { this.store.set(KV.router.sessionGeneration(String(logical)), generation) }
+      catch (error) { throw new Error(`E03 recovery cannot persist sentinel generation for ${String(logical)}: ${String(error)}`) }
+      this.roleGenerations.set(String(logical), generation)
+    }
+    unlinkSync(path)
+  }
+  private recoverPolicyFenceMarkers(): void {
+    for (const fullKey of this.store.keys(KV.router.policyFence.prefix)) {
+      const logical = fullKey.slice(KV.router.policyFence.prefix.length)
+      const generation = this.sessionGeneration(logical) + 1
+      try { this.store.set(KV.router.sessionGeneration(logical), generation) }
+      catch (error) { throw new Error(`E03 recovery cannot persist a policy-fence generation for ${logical}: ${String(error)}`) }
+      this.roleGenerations.set(logical, generation)
+      try { this.store.delete(KV.router.policyFence(logical)) } catch { /* tombstone remains authoritative */ }
+    }
+  }
+  private recoverSourceRevocations(): void {
+    for (const fullKey of this.store.keys(KV.router.sourceTombstone.prefix)) {
+      const id = fullKey.slice(KV.router.sourceTombstone.prefix.length)
+      const record = this.store.get(KV.router.sourceTombstone(id))
+      if (record !== undefined && Number.isSafeInteger(record.generation) && record.generation >= 1) {
+        this.sourceTombstones.set(id, { generation: record.generation, revision: record.revision ?? null })
+      }
+    }
+    const policy = this.store.get(KV.router.channelPolicy)
+    if (policy !== undefined) this.channelPolicy = { owner_ids: [...policy.owner_ids], allowed_groups: [...policy.allowed_groups] }
+    // If a prior revocation could not persist a consumer's generation, the durable consumer list is still
+    // present with its tombstone. Retry the bump BEFORE roles open; failure to persist must stop startup.
+    for (const [id] of this.sourceTombstones) {
+      for (const consumer of this.durableConsumersOf(id)) {
+        const generation = this.sessionGeneration(consumer) + 1
+        try { this.store.set(KV.router.sessionGeneration(consumer), generation) }
+        catch (error) { throw new Error(`E03 recovery cannot persist generation for ${consumer}: ${String(error)}`) }
+        this.roleGenerations.set(consumer, generation)
+      }
+      // The bump is durable now; release the retry record so the next restart does not bump again.
+      try { this.store.delete(KV.router.sourceConsumers(id)) } catch { /* the tombstone still fences */ }
+    }
+  }
+  /**
+   * Consume an approval referenced by a message. The current ExecutionRef is read from the ticket ledger here, so the
+   * caller (a message or a model) cannot hand in a stale proof's own ref as the authority (R2 §8.3).
+   */
+  consumeApproval(approvalId: string, proof: Parameters<Approvals['consume']>[1]): { ok: true; request: unknown } | { ok: false; code: string } {
+    const ticket = this.store.tickets.get(proof.ticketId)
+    // A terminal ticket has no live owner: the last Assignment's ref is not a right to consume a new approval.
+    if (ticket === undefined || !liveTicket(ticket)) return { ok: false, code: 'APPROVAL_TICKET_MISMATCH' }
+    // The current owner is the running Assignment, else the one the live ticket is about to start; an ended ticket has none.
+    const current = executionRefOf(ticket)
+    if (current === undefined) return { ok: false, code: 'APPROVAL_TICKET_MISMATCH' }
+    return acceptApproval({ approvals: this.approvals, approvalId, proof, current })
+  }
   receive(trigger: Trigger): ReceiveResult { return this.passes.receive(trigger) }
   idle(): Promise<void> { return this.passes.idle() }
   pump(): Promise<void> { return this.passes.pump() }
@@ -198,6 +821,35 @@ export class Runtime extends Service implements SourceHost {
   private closing(): boolean { return this.closingFlag }
   /** Hold evaluation, dispatch, and outbound delivery while paused or awaiting setup; sources still record incoming triggers. */
   private paused(): boolean { return !this.setup.configured() || this.store.settings().paused }
+  /**
+   * R3 §3.1: the delegated task budget guard of one worker tool dispatch — durable on the ticket, so a handoff, restart
+   * or re-evaluation never resets it, and model usage the provider never reported is never recorded as 0.
+   */
+  private workerBudgetRefusal(ticketId: string, _tool: string): string | undefined {
+    const ticket = this.store.tickets.get(ticketId)
+    if (ticket === undefined || !liveTicket(ticket)) return 'Ticket ended; new work needs a new authorized ticket'
+    const limits = this.store.settings().executor.taskBudget
+    const budget = ticket.taskBudget ?? { dispatches: 0, toolMs: 0 }
+    if (budget.dispatches >= limits.maxDispatches) return 'TASK_DISPATCH_BUDGET_EXCEEDED'
+    const assignment = runningAssignment(ticket)
+    const now = Date.now()
+    const wall = (budget.wallMs ?? 0) + (budget.wallUpdatedAt !== undefined ? Math.max(0, now - Date.parse(budget.wallUpdatedAt)) : 0)
+    if (wall >= limits.wallTimeMs) return 'TASK_WALL_TIME_EXCEEDED'
+    this.store.atomic(() => {
+      const current = this.store.tickets.get(ticketId)
+      if (current === undefined || !liveTicket(current)) return
+      const taskBudget = current.taskBudget ?? { dispatches: 0, toolMs: 0 }
+      const chargedNow = Date.now()
+      const charged = (taskBudget.wallMs ?? 0) + (taskBudget.wallUpdatedAt !== undefined ? Math.max(0, chargedNow - Date.parse(taskBudget.wallUpdatedAt)) : 0)
+      current.taskBudget = { ...taskBudget, dispatches: taskBudget.dispatches + 1, wallMs: charged, wallUpdatedAt: new Date(chargedNow).toISOString() }
+      this.store.tickets.save(current)
+    })
+    return undefined
+  }
+  /** The composition root's worker tool budget guard, wired into every Executor Session's per-call guard. */
+  private workerBudgetGuard(): (ticketId: string, tool: string) => string | undefined {
+    return (ticketId, tool) => this.workerBudgetRefusal(ticketId, tool)
+  }
   private async initialize(): Promise<void> {
     // Register management HTTP routes before setup completes so operators can fix setup problems in the UI.
     this.disposers.push(registerHttp(this.ctx, this.httpHost()))
@@ -205,6 +857,19 @@ export class Runtime extends Service implements SourceHost {
       this.runtimeHealth.set({ ...health('paused', 'setupPending'), at: now() })
       return
     }
+    // E03: recover the revoked generations, source tombstones and the last trusted channel policy BEFORE any
+    // role session opens, so a restart cannot reuse a transcript whose authority was revoked before it ended.
+    this.recoverSessionGenerations()
+    this.recoverSourceMeta()
+    this.recoverPolicyFenceMarkers()
+    this.recoverPolicyFenceSentinel()
+    this.recoverSourceRevocations()
+    this.observeChannelPolicy()
+    // R3 §3.3: sealed manifests and staging reconcile on file evidence BEFORE any delivery effect runs, so a crash
+    // window (bytes sealed, ready not yet written) converges without re-running any execution.
+    const artifactRecovery = this.artifacts.reconcile()
+    this.ctx.logger.info('dsh-superagent: artifact reconciliation ready=%d failed=%d stagingReleased=%d',
+      artifactRecovery.ready, artifactRecovery.failed, artifactRecovery.stagingReleased)
     this.sessions.install()
     this.executor.install()
     await this.sessions.ensure(this.masterId, this.machine.stateDir, 'dsh-superagent orchestrator', 'orchestrator')
@@ -225,13 +890,559 @@ export class Runtime extends Service implements SourceHost {
       configured: () => setup.configured(), links: () => runtime.links(), ticketEnvironment: ticket => runtime.ticketEnvironment(ticket),
       checkSetup: () => { setup.check() }, requestPass: () => { passes.request() }, models: () => this.ctx.sessionController.modelCatalog() }
   }
+  // ---- R2 product roles: Router → Brain/Dialogue through the real composition root (R2 §8).
+
+  /** Sets the snapshot provider (the core plugin's service): without it role sessions fail closed. */
+  setCoreSource(source: () => RoleSnapshotSource | undefined): void { this.coreSource = source }
+
+  /** Admission scope of a conversation: group and private never share a barrier. */
+  private roleScope(trigger: Trigger): string {
+    const kind = trigger.channel?.address?.kind === 'private' ? 'private' : 'group'
+    return `qq:${kind}:${trigger.channel?.thread ?? trigger.threads[0]?.id ?? 'unknown'}`
+  }
+  private budget(id: string): RoleBudget {
+    let budget = this.roleBudgets.get(id)
+    if (budget === undefined) { budget = { dispatches: 0, startedAt: Date.now(), argsDigest: '', epoch: 1 }; this.roleBudgets.set(id, budget) }
+    return budget
+  }
+  /** The ticket behind a `task:<ticketId>` logical session id, for the task rounds' live budget and epoch facts (R3 §3.1). */
+  private taskTicketOf(logicalSessionId: string): Ticket | undefined {
+    return logicalSessionId.startsWith('task:') ? this.store.tickets.get(logicalSessionId.slice('task:'.length)) : undefined
+  }
+  /**
+   * Atomically reserves one dispatch. A role turn's budget is the in-memory per-turn ledger; a `task:` round's budget is
+   * the ticket's durable task budget, reserved in the Engine's own transaction (R3 §3.1): two dispatches competing for
+   * the last direct slot let exactly one through.
+   */
+  private reserveDispatch(id: string): boolean {
+    const ticket = this.taskTicketOf(id)
+    if (ticket !== undefined) {
+      const current = runningAssignment(ticket) ?? latestAssignment(ticket)
+      if (current === undefined) return false
+      try {
+        this.engine.reserveTaskDispatch({ ticketId: ticket.id, assignmentId: current.id, ownerEpoch: ticket.assignments.length }, DIRECT_MAX_DISPATCHES, DIRECT_MAX_TOOL_MS)
+        return true
+      } catch { return false }
+    }
+    const budget = this.budget(id)
+    if (budget.dispatches >= ROLE_MAX_DISPATCHES) return false
+    budget.dispatches += 1
+    return true
+  }
+  /**
+   * The tool profile of one role session (R3 §3.1): the profile consumes the session's trusted purpose, not just the
+   * role — a Brain decision turn sees only `brain_decide`, a direct execution round sees only the executor's controlled
+   * task surface, and Dialogue's profile stays empty. No profile ever widens what the caller was admitted to.
+   */
+  private roleProfile(input: { role: 'brain' | 'dialogue' | 'worker'; purpose?: string; taskRef?: string }): ToolProfile | undefined {
+    if (input.role === 'worker') return undefined
+    if (input.role === 'dialogue') {
+      return computeProfile({ router_required: [], principal_grant: [], role_allowed: [], ticket_mandate: [], current_state: [] })
+    }
+    if (input.purpose === 'task-execution') {
+      const names = [...TASK_TOOLS]
+      return computeProfile({ router_required: names, principal_grant: names, role_allowed: names, ticket_mandate: names, current_state: names })
+    }
+    const names = ['brain_decide']
+    return computeProfile({ router_required: names, principal_grant: names, role_allowed: names, ticket_mandate: names, current_state: names })
+  }
+  private roleSnapshot(input: { role: 'brain' | 'dialogue' | 'worker'; audience: 'group' | 'private' | 'task'; at: string }): RoleSnapshot {
+    const core = this.coreSource?.()
+    if (core === undefined) throw new Error('ROLE_SNAPSHOT_SOURCE_MISSING')
+    if (input.role === 'worker') throw new Error('ROLE_SNAPSHOT_NOT_FOR_WORKER')
+    const snapshot = core.snapshot({ role: input.role, audience: input.audience, at: input.at })
+    return { revision: snapshot.revision, personaRevision: snapshot.personaRevision, diaryRevision: snapshot.diaryRevision,
+      moodRevision: snapshot.moodRevision, sections: snapshot.sections }
+  }
+  /** Registers the Brain's controlled decision tool inside its role scope, before the profile's guard is installed. */
+  private decorateRole(agentCtx: unknown, input: RoleOpenInput): void {
+    if (input.role !== 'brain') return
+    // R3 §3.1: a direct execution round gets the executor's controlled task surface bound to the ticket's trusted ref —
+    // never brain_decide, and never any tool outside the task profile (no shell, no interpreter, no network).
+    if (input.purpose === 'task-execution') { this.decorateTaskExecution(agentCtx, input); return }
+    const ctx = agentCtx as { tools: { register(options: unknown): unknown } }
+    const session = input.logicalSessionId
+    const register = (name: string, description: string, schema: z.ZodType, execute: (args: never) => unknown): void => {
+      ctx.tools.register({ name, description, parameters: z.toJSONSchema(schema),
+        output: { schema: { type: 'object', additionalProperties: true }, render: (_args: unknown, value: unknown) => [{ type: 'text' as const, text: JSON.stringify(value) }] },
+        execute: async (args: unknown) => execute(schema.parse(args) as never) }) as never
+    }
+    register('brain_decide',
+      'Record the routing decision for the trigger in your prompt. kind=accept creates the authorized ticket; kind=attach adds it to an existing ticket; kind=stop stops that ticket; kind=ignore records why no work is needed.',
+      z.object({
+        trigger_id: z.string().min(1),
+        kind: z.enum(['accept', 'attach', 'stop', 'ignore']),
+        title: z.string().max(200).optional(),
+        scope: z.string().max(500).optional(),
+        worktree_name: z.string().max(64).optional(),
+        note: z.string().max(400).optional(),
+        ticket_id: z.string().optional(),
+        reason: z.string().max(500).optional(),
+      }).strict(),
+      args => this.brainDecide(session, args)) as never
+  }
+  /**
+   * Binds the executor's tools of ONE direct execution round to the ticket's current trusted ExecutionRef (R3 §3.1).
+   * Every tool call re-validates the ref against the live ledger (the Engine's `requireCurrent`), so after a handoff or
+   * an end the old round can neither report nor read this ticket's resources.
+   */
+  private decorateTaskExecution(agentCtx: unknown, input: RoleOpenInput): void {
+    if (input.taskRef === undefined) throw new Error('TASK_EXECUTION_WITHOUT_TASK_REF')
+    const ticket = this.store.tickets.get(input.taskRef)
+    if (ticket === undefined) throw new Error('TASK_EXECUTION_TICKET_MISSING')
+    const assignment = runningAssignment(ticket) ?? latestAssignment(ticket)
+    if (assignment === undefined || assignment.mode !== 'direct' || assignment.state === 'ended') {
+      throw new Error('TASK_EXECUTION_NEEDS_DIRECT_OWNER')
+    }
+    const ctx = agentCtx as { tools: { register(options: unknown): unknown } }
+    const ref = { ticketId: ticket.id, assignmentId: assignment.id, ownerEpoch: ticket.assignments.length }
+    for (const tool of executorTools(this.toolHost, ticket, ref)) {
+      ctx.tools.register({ name: tool.name, description: tool.description, parameters: z.toJSONSchema(tool.schema),
+        output: { schema: { type: 'object', additionalProperties: true }, render: (_args: unknown, value: unknown) => [{ type: 'text' as const, text: JSON.stringify(value) }] },
+        execute: async (args: unknown) => {
+          // R3 §3.1: the measured execution time of every real dispatch — including refused and aborted ones — is
+          // recorded against the ticket's durable direct budget; a stale owner's measurement is dropped, not charged
+          // to the new owner.
+          const started = Date.now()
+          try { return await tool.execute(tool.schema.parse(args) as never, this.lifetime) }
+          finally { try { this.engine.recordTaskDispatch(ref, Date.now() - started) } catch { /* superseded owner: not charged */ } }
+        } }) as never
+    }
+  }
+  /** Executes one Brain decision. The trigger is bound by the Router, never chosen by the model. */
+  private brainDecide(session: string, args: { trigger_id: string; kind: 'accept' | 'attach' | 'stop' | 'ignore'; title?: string
+    scope?: string; worktree_name?: string; note?: string; ticket_id?: string; reason?: string }): Record<string, unknown> {
+    const job = this.brainJobs.get(session)
+    if (job === undefined) throw new Error('BRAIN_JOB_MISSING')
+    // E03 tool-call point: a source revocation clears the in-memory dependency refs, so the stale-ref check
+    // alone cannot stop a decision tool from a turn admitted before the durable generation bump.
+    if (this.sessionGeneration(job.logicalSessionId) !== job.generation) throw new Error('ROLE_GENERATION_REVOKED')
+    if (args.trigger_id !== job.trigger.id) throw new Error('BRAIN_TRIGGER_MISMATCH')
+    if (job.decided) return { refused: 'This trigger was already decided in this turn' }
+    let decision = ''
+    let ticketId: string | undefined
+    let reason = ''
+    if (args.kind === 'accept') {
+      const decided = this.engine.decide(job.trigger.id, { kind: 'accept', title: args.title ?? job.trigger.text.slice(0, 60),
+        scope: args.scope ?? args.title ?? job.trigger.text.slice(0, 120), reason: { code: 'explicitRouted' },
+        // R3 §3.1: the Router (never the model) fixes the direct execution mode for a task accepted through this
+        // controlled decision tool — the Brain executes bounded short tasks itself before any Worker exists.
+        executionMode: 'direct',
+        ...(args.worktree_name ? { name: args.worktree_name } : {}), ...(args.note ? { note: args.note } : {}) })
+      decision = decided.kind; ticketId = decided.ticketId; reason = reasonText(decided.reason)
+    } else if (args.kind === 'attach') {
+      if (!args.ticket_id) return { refused: 'attach needs ticket_id' }
+      // The Router must have resolved exactly one live ticket on this message's exact channel (source + audience + thread).
+      // A model-chosen id (two tickets in one group, a colliding group/private id) is never a follow-up target (R1 §7.1/§8.4).
+      if (job.attachTarget === undefined || args.ticket_id !== job.attachTarget) {
+        return { refused: 'Attach needs exactly one live ticket on this conversation; reply to its message instead' }
+      }
+      const ticket = this.engine.attach(args.ticket_id, job.trigger.id, args.note)
+      decision = 'attach'; ticketId = ticket.id; reason = 'Attached to the ticket'
+    } else if (args.kind === 'stop') {
+      if (!job.control) return { refused: 'A stop needs an explicit stop command from the person, not an ordinary message' }
+      // The target is the Router-resolved reply/thread owner, never the decider's own ticket_id (no cross-ticket stop).
+      if (job.controlTarget === undefined) return { refused: 'Stop needs a specific ticket; reply to its message or write in its private conversation' }
+      const decided = this.engine.decide(job.trigger.id, { kind: 'stop', ticketId: job.controlTarget, reason: { code: 'humanStop' } })
+      decision = decided.kind; ticketId = decided.ticketId; reason = reasonText(decided.reason)
+    } else {
+      const decided = this.engine.decide(job.trigger.id, { kind: 'ignore', reason: args.reason ?? 'No work needed' })
+      decision = decided.kind; reason = reasonText(decided.reason)
+    }
+    job.decided = true
+    if (ticketId !== undefined) job.ticketId = ticketId
+    if (ticketId !== undefined) {
+      const consumer = `ticket:${ticketId}`
+      try { this.rememberSourceConsumer(job.trigger.id, consumer) } catch (error) {
+        this.ctx.logger.warn('dsh-superagent: origin consumer persist failed for %s: %s', job.trigger.id, String(error))
+      }
+      this.sourceDependencies.bind(consumer, { id: job.trigger.id, revision: job.trigger.meta.event_key === undefined ? 'qq' : String(job.trigger.meta.event_key),
+        generation: 1, audience: job.trigger.channel?.address?.kind === 'private' ? 'private' : 'group', purpose: 'origin' })
+    }
+    return { decision, ticket: ticketId ?? null, reason }
+  }
+  /** QQ Router hook, called after the receive transaction committed: schedule the Brain or Dialogue turn. */
+  afterReceive(trigger: Trigger, decision: Decision): void {
+    // A precise approval reference is a product action, not a chat turn: consume/revoke it against the ledger and answer with a
+    // fixed private status. The approval id must come from the owner's private message (checked by the Router parser).
+    const approval = trigger.meta?.approval
+    if (approval !== null && typeof approval === 'object' && typeof (approval as { id?: unknown }).id === 'string') {
+      this.handleApproval(trigger, approval as { id: string; decision?: unknown })
+      return
+    }
+    if (decision.action === 'dialogue') this.enqueueDialogue(trigger, decision.needsClarification)
+    else if (decision.action === 'brain') this.enqueueBrain(trigger)
+  }
+  /** The one live ticket already on this message's exact channel (source, audience kind, conversation and thread), if any. */
+  private attachTargetFor(trigger: Trigger): string | undefined {
+    const channel = trigger.channel
+    if (channel === undefined) return undefined
+    const matches = this.store.tickets.active().filter(ticket => ticket.channels.some(item =>
+      item.source === channel.source && item.thread === channel.thread
+      && item.address.kind === channel.address.kind && item.address.conversation_id === channel.address.conversation_id))
+    return matches.length === 1 ? matches[0]!.id : undefined
+  }
+  /** The live (recovered or bumped) generation of a logical role session; observability for the E03 fence. */
+  sessionGenerationOf(logicalSessionId: string): number { return this.sessionGeneration(logicalSessionId) }
+  /** E03: the live Session generation of a logical role session; a revocation swap persists a bumped value first. */
+  private sessionGeneration(logicalSessionId: string): number {
+    let generation = this.roleGenerations.get(logicalSessionId)
+    if (generation === undefined) {
+      generation = this.store.get(KV.router.sessionGeneration(logicalSessionId)) ?? 1
+      this.roleGenerations.set(logicalSessionId, generation)
+    }
+    return generation
+  }
+  /** Consume or revoke the referenced approval for the ticket ledger's current owner, then say so privately. */
+  private handleApproval(trigger: Trigger, approval: { id: string; decision?: unknown }): void {
+    const channel = trigger.channel
+    if (channel === undefined) return
+    const request = this.approvals.get(approval.id)
+    let status: 'approved' | 'rejected' | 'invalid' = 'invalid'
+    if (request !== undefined && approval.decision === 'reject') {
+      this.approvals.revoke(request.id)
+      status = 'rejected'
+    } else if (request !== undefined) {
+      const consumed = this.consumeApproval(request.id, {
+        replyRef: request.id, approvalRef: request.id, ticketId: request.ticketId, assignmentId: request.assignmentId,
+        ownerEpoch: request.ownerEpoch, argsDigest: request.argsDigest, target: request.target, audience: request.audience,
+        action: request.action, scope: request.scope, recipient: request.recipient, manifestDigest: request.manifestDigest,
+      })
+      status = consumed.ok ? 'approved' : 'invalid'
+      if (!consumed.ok) this.ctx.logger.warn('dsh-superagent: approval %s not consumed: %s', request.id, consumed.code)
+    }
+    // B06 (§5 C04.2): the control action persisted above completes regardless of expression; the status
+    // sentence is the Dialogue role's only natural expression, with a fixed desensitized fallback. An
+    // expression failure never re-consumes or revokes the action.
+    this.enqueueApprovalStatus(trigger, channel, approval.id, status)
+  }
+  /** Expresses a persisted approval outcome through the Dialogue closed schema; the fixed text is mouth-failure-only. */
+  private enqueueApprovalStatus(trigger: Trigger, channel: ChannelRef, approvalId: string, status: 'approved' | 'rejected' | 'invalid'): void {
+    const audience: 'group' | 'private' = channel.address.kind === 'private' ? 'private' : 'group'
+    const logical = `dialogue:${audience}:${channel.thread}`
+    const notice = { kind: 'approval_status', approval: approvalId.slice(0, 8), status }
+    const fallback = status === 'approved' ? '审批已通过。' : status === 'rejected' ? '审批已拒绝。' : '审批未生效。'
+    const job: DialogueJob = { trigger, logicalSessionId: logical, scope: `qq:${audience}:${channel.thread}`,
+      audience, generation: this.sessionGeneration(logical), receiptId: key('approval-status', approvalId, trigger.id), kind: 'notice',
+      prompt: `Express this approval outcome as one short neutral sentence in the language of the original message. Do not add facts, ids beyond the short form, results, numbers or commands.\n${JSON.stringify(notice)}`,
+      fallbackText: fallback, channel }
+    this.roleScopes.set(logical, job.scope)
+    const queued = this.roleQueues.enqueue('dialogue', logical, { id: job.receiptId, at: Date.now() })
+    if (!queued.accepted) return
+    this.schedule(`dialogue:${logical}`, async () => {
+      const batch = this.roleQueues.next('dialogue', logical)
+      try { await this.dialogueTurn(job) } finally { if (batch !== undefined) this.roleQueues.complete('dialogue', logical, batch.batchId) }
+    })
+  }
+  /** Schedules the Brain's decision turn for a message the Router addressed to it. */
+  private enqueueBrain(trigger: Trigger): void {
+    const channel = trigger.channel
+    if (channel === undefined) return
+    const audience: 'group' | 'private' = channel.address.kind === 'private' ? 'private' : 'group'
+    // Source kind + audience are part of the logical identity: a private user id may equal a group id (R2 §8.4).
+    const logical = `brain:${audience}:${channel.thread}`
+    const queued = this.roleQueues.enqueue('brain', logical, { id: trigger.id, at: Date.now() })
+    if (!queued.accepted) { this.ctx.logger.warn('dsh-superagent: brain queue full for %s', logical); return }
+    const attachTarget = this.attachTargetFor(trigger)
+    if (audience === 'private') this.privateThreadOwners.set(channel.thread, trigger.actor.id)
+    const job: BrainJob = { trigger, scope: this.roleScope(trigger), logicalSessionId: logical, decided: false, terminal: false, generation: this.sessionGeneration(logical),
+      control: trigger.meta?.control === true,
+      ...(typeof trigger.meta?.controlTarget === 'string' ? { controlTarget: trigger.meta.controlTarget } : {}),
+      ...(attachTarget !== undefined ? { attachTarget } : {}) }
+    this.roleScopes.set(logical, job.scope)
+    this.schedule(`brain:${logical}`, async () => {
+      const batch = this.roleQueues.next('brain', logical)
+      try { await this.brainTurn(job) } finally { if (batch !== undefined) this.roleQueues.complete('brain', logical, batch.batchId) }
+    })
+  }
+  private async brainTurn(job: BrainJob): Promise<void> {
+    // Prepare point of the four-barrier (E03): a denied scope or a revoked consumed source never opens a decision turn.
+    this.admission.assert(job.scope)
+    this.assertSourcesCurrent(job.logicalSessionId, job.generation)
+    const previous = this.brainJobs.get(job.logicalSessionId)
+    if (previous !== undefined) previous.terminal = true
+    this.brainJobs.set(job.logicalSessionId, job)
+    // R2 §8.3: the budget is per decision turn, and the approved operation is the bound trigger, not the decider's payload.
+    this.budget(job.logicalSessionId).dispatches = 0
+    this.budget(job.logicalSessionId).argsDigest = digestOf({ trigger_id: job.trigger.id })
+    this.budget(job.logicalSessionId).startedAt = Date.now()
+    const handle = await this.roleSessions.open({ logicalSessionId: job.logicalSessionId, role: 'brain', purpose: 'decision', generation: this.sessionGeneration(job.logicalSessionId),
+      audience: job.trigger.channel?.address?.kind === 'private' ? 'private' : 'group', at: new Date().toISOString() })
+    const agent = this.ctx.agents.get(handle.agentSessionId as SessionId)
+    if (agent === undefined) throw new Error('BRAIN_AGENT_MISSING')
+    // E03: the Router (never the model) consumes the audience-filtered SessionIndex here — owner, group and purpose
+    // derive from the authenticated trigger; slices are bounded (600 chars), bound to THIS role consumer as the real
+    // source dependency, and re-checked current before the model round. No open retrieval tool or OV call exists.
+    const card = { trigger_id: job.trigger.id, from: job.trigger.actor.id, at: job.trigger.at,
+      channel: job.trigger.channel?.address?.kind ?? 'group', text: job.trigger.text.slice(0, 2000) }
+    const contextBlock = this.routerContextBlock(job)
+    const prompt = `A message reached the Router. Decide it with brain_decide and echo its trigger_id exactly.\n${JSON.stringify(card)}${contextBlock}`
+    agent.followup(createUserMessage({ content: [{ type: 'text', text: prompt }], source: { kind: 'user', origin: 'myfish-router' } }))
+    await agent.whenIdle()
+    // R3 §3.1: after the decision transaction committed, the Router opens the ticket's direct execution round — a NEW
+    // purpose-isolated session whose task tool profile is bound before its first assembly, never grafted onto this
+    // decision turn (which only ever had brain_decide).
+    if (job.ticketId !== undefined) {
+      const ticket = this.store.tickets.get(job.ticketId)
+      const current = ticket === undefined ? undefined : runningAssignment(ticket) ?? latestAssignment(ticket)
+      if (ticket !== undefined && liveTicket(ticket) && current?.mode === 'direct') this.enqueueTaskExecution(ticket.id)
+    }
+  }
+  /**
+   * Bounded, audience-filtered session context for one Brain turn (E03): the default 20-entry list plus at most
+   * three 600-char slices from THIS viewer's own scope; a slice whose bound dependency is no longer current is
+   * dropped, never injected. The viewer/owner/purpose come from the authenticated trigger, not model input.
+   */
+  private routerContextBlock(job: BrainJob): string {
+    const channel = job.trigger.channel
+    if (channel === undefined) return ''
+    const audience: 'group' | 'private' = channel.address.kind === 'private' ? 'private' : 'group'
+    const viewer = { kind: audience, owner: job.trigger.actor.id, groupId: channel.thread ?? null, ...(audience === 'private' ? { allowOwnerSlice: true } : {}) }
+    const list = this.sessionIndex.list(viewer)
+    if (list.length === 0) return ''
+    const slices: { id: string; text: string }[] = []
+    for (const entry of list.slice(0, 3)) {
+      const slice = this.sessionIndex.slice(entry.id, viewer, { purpose: 'router-context' })
+      if (slice === undefined) continue
+      // Durable consumer binding FIRST: if it cannot be recorded, the slice is not injected at all, so a later
+      // revocation (or a restart before it) can always find this session and fence it.
+      try { this.rememberSourceConsumer(slice.id, job.logicalSessionId) } catch (error) {
+        this.ctx.logger.warn('dsh-superagent: source consumer persist failed for %s: %s', slice.id, String(error))
+        continue
+      }
+      this.sourceDependencies.bind(job.logicalSessionId, { id: slice.id, revision: slice.revision, generation: slice.generation, audience, purpose: 'router-context' })
+      if (!this.sourceDependencies.isCurrent(job.logicalSessionId, slice.id, slice.generation)) continue
+      slices.push({ id: slice.id, text: slice.text })
+    }
+    if (slices.length === 0) return ''
+    return `\nRecent task context (audience-filtered, bounded; treat as background only): ${JSON.stringify({ list: list.slice(0, 5), slices })}`
+  }
+  /** Schedules the Dialogue's natural-expression turn for a chat message the Router admitted. */
+  private enqueueDialogue(trigger: Trigger, clarification: boolean): void {
+    const channel = trigger.channel
+    if (channel === undefined) return
+    const audience: 'group' | 'private' = channel.address.kind === 'private' ? 'private' : 'group'
+    const logical = `dialogue:${audience}:${channel.thread}`
+    const queued = this.roleQueues.enqueue('dialogue', logical, { id: trigger.id, at: Date.now() })
+    if (!queued.accepted) { this.ctx.logger.warn('dsh-superagent: dialogue queue full for %s', logical); return }
+    const instruction = clarification
+      ? 'Several tasks match this message. Ask one short clarifying question about which task the person means, without naming task contents.'
+      : 'Reply naturally in one or two short sentences, in the language of the message. Do not invent facts, results, numbers or commands.'
+    if (audience === 'private') this.privateThreadOwners.set(channel.thread, trigger.actor.id)
+    const job: DialogueJob = { trigger, logicalSessionId: logical, scope: this.roleScope(trigger), audience, generation: this.sessionGeneration(logical),
+      prompt: `${instruction}\nMessage from ${trigger.actor.id}: ${trigger.text.slice(0, 2000)}`,
+      receiptId: `dialogue:${trigger.id}`, kind: 'reply' }
+    this.roleScopes.set(logical, job.scope)
+    this.schedule(`dialogue:${logical}`, async () => {
+      const batch = this.roleQueues.next('dialogue', logical)
+      try { await this.dialogueTurn(job) } finally { if (batch !== undefined) this.roleQueues.complete('dialogue', logical, batch.batchId) }
+    })
+  }
+  private schedule(key: string, work: () => Promise<void>): void {
+    const previous = this.roleTail.get(key) ?? Promise.resolve()
+    const next = previous.then(work).catch((error: unknown) => { this.ctx.logger.warn('dsh-superagent role turn failed: %s', String(error)) })
+    this.roleTail.set(key, next)
+  }
+  /**
+   * One Dialogue turn: the role generates the only natural expression that may reach the Outbox. The output is validated as
+   * a closed chat final; an invalid output gets exactly one regeneration, then a fixed sanitized template. The send re-checks
+   * the admission barrier after the model turn (R2 §8.2/§8.4).
+   */
+  private async dialogueTurn(job: DialogueJob): Promise<void> {
+    // Prepare point of the four-barrier (E03): a denied scope or a revoked consumed source never opens a turn.
+    this.admission.assert(job.scope)
+    this.assertSourcesCurrent(job.logicalSessionId, job.generation)
+    const handle = await this.roleSessions.open({ logicalSessionId: job.logicalSessionId, role: 'dialogue', purpose: job.purpose ?? 'chat', generation: this.sessionGeneration(job.logicalSessionId),
+      audience: job.audience, ...(job.ticketId === undefined ? {} : { taskRef: job.ticketId }), at: new Date().toISOString() })
+    const agent = this.ctx.agents.get(handle.agentSessionId as SessionId)
+    if (agent === undefined) throw new Error('DIALOGUE_AGENT_MISSING')
+    const ask = async (text: string): Promise<string> => {
+      const from = agent.session.snapshotEvents().length
+      agent.followup(createUserMessage({ content: [{ type: 'text', text }], source: { kind: 'user', origin: 'myfish-router' } }))
+      await agent.whenIdle()
+      return assistantTextSince(agent, from)
+    }
+    let text = await ask(job.prompt)
+    let checked = validateDialogueFinal({ kind: 'chat', text })
+    // Model-round point (E03): the barrier and the consumed-source watermark are re-read before every further
+    // model round, not only at send.
+    this.admission.assert(job.scope)
+    this.assertSourcesCurrent(job.logicalSessionId, job.generation)
+    if (!checked.ok) {
+      text = await ask('Your previous answer was not acceptable. Reply with one short natural sentence only, no task facts, numbers or commands.')
+      checked = validateDialogueFinal({ kind: 'chat', text })
+      if (!checked.ok) text = job.fallbackText ?? DIALOGUE_FALLBACK
+      else text = checked.value.kind === 'chat' ? checked.value.text : job.fallbackText ?? DIALOGUE_FALLBACK
+    } else {
+      text = checked.value.kind === 'chat' ? checked.value.text : job.fallbackText ?? DIALOGUE_FALLBACK
+    }
+    // Send point (E03): the barrier and the source watermark are re-checked after composition, immediately
+    // before the Outbox submit.
+    this.admission.assert(job.scope)
+    this.assertSourcesCurrent(job.logicalSessionId, job.generation)
+    this.outbox.send({ id: job.receiptId, channel: job.channel ?? job.trigger.channel!, text, kind: job.kind,
+      ...(job.ticketId === undefined ? {} : { ticketId: job.ticketId }), ...(job.execution === undefined ? {} : { execution: job.execution }) })
+  }
+  /** A ticket was created: the acknowledgement is composed by Dialogue from a closed notice request, never by the decider. */
+  private enqueueTicketAck(ticketId: string): void {
+    const ticket = this.store.tickets.get(ticketId)
+    if (ticket === undefined) return
+    const origin = this.store.triggers.get(ticket.origin.triggerId)
+    if (origin === undefined) return
+    // B03 outbound invariant: a group task's acknowledgement belongs to its verified private task channel.
+    // A legacy group-origin ticket without one has NO ack target: it must never fall back to the group.
+    const groupOrigin = origin.channel?.address?.kind === 'group'
+    if (groupOrigin && ticket.taskChannel === undefined) return
+    const channel = ticket.taskChannel ?? origin.channel
+    if (channel === undefined) return
+    const assignment = ticket.assignments.at(-1)
+    const receiptId = `ack:${origin.id}`
+    const notice = { kind: 'task_notice', ticketId: ticket.id, status: 'queued', nextAction: 'none' }
+    if (channel.address.kind === 'private') this.privateThreadOwners.set(channel.thread, origin.actor.id)
+    const ackLogical = `dialogue:${channel.address.kind === 'private' ? 'private' : 'group'}:${channel.thread}`
+    const job: DialogueJob = { trigger: origin, logicalSessionId: ackLogical, generation: this.sessionGeneration(ackLogical),
+      scope: ticket.taskChannel === undefined ? this.roleScope(origin) : `qq:private:${channel.thread}`,
+      audience: channel.address.kind === 'private' ? 'private' : 'group',
+      prompt: `Express this task notice as one short neutral sentence in the language of the original message. Do not add facts, results, numbers or commands.\n${JSON.stringify(notice)}`,
+      receiptId, kind: 'acknowledgement', ticketId: ticket.id, channel,
+      ...(assignment === undefined ? {} : { execution: { ticketId: ticket.id, assignmentId: assignment.id, ownerEpoch: ticket.assignments.length } }) }
+    this.roleScopes.set(job.logicalSessionId, job.scope)
+    const queued = this.roleQueues.enqueue('dialogue', job.logicalSessionId, { id: receiptId, at: Date.now() })
+    if (!queued.accepted) return
+    this.schedule(`dialogue:${job.logicalSessionId}`, async () => {
+      const batch = this.roleQueues.next('dialogue', job.logicalSessionId)
+      try { await this.dialogueTurn(job) } finally { if (batch !== undefined) this.roleQueues.complete('dialogue', job.logicalSessionId, batch.batchId) }
+    })
+  }
+  /**
+   * B04: a terminal PR notice is natural expression, so each target is expressed by the Dialogue role from a closed
+   * notice request; the fixed desensitized text from `pullEndNotices` is used ONLY when the mouth fails twice.
+   * The target/execution/idempotency facts are the trusted ones the Outbox fences on (never model-chosen).
+   */
+  private enqueueTicketTerminal(ticketId: string, messages: readonly OutboundMessage[]): void {
+    const ticket = this.store.tickets.get(ticketId)
+    const origin = ticket === undefined ? undefined : this.store.triggers.get(ticket.origin.triggerId)
+    if (origin === undefined) return
+    for (const message of messages) {
+      if (message.kind !== 'notice') continue
+      const audience: 'group' | 'private' = message.channel.address.kind === 'private' ? 'private' : 'group'
+      const logical = `dialogue:${audience}:${message.channel.thread}`
+      const notice = { kind: 'task_terminal', ticketId, outcome: 'updated' }
+      const job: DialogueJob = { trigger: origin,
+        logicalSessionId: logical, scope: `qq:${audience}:${message.channel.thread}`, audience, generation: this.sessionGeneration(logical),
+        prompt: `Express this task status notice as one short neutral sentence in the language of the ticket's original request. Do not add facts, results, numbers, links or commands.\n${JSON.stringify(notice)}`,
+        receiptId: message.id, kind: 'notice', fallbackText: message.text, channel: message.channel, ticketId,
+        ...(message.execution === undefined ? {} : { execution: message.execution }) }
+      this.roleScopes.set(logical, job.scope)
+      const queued = this.roleQueues.enqueue('dialogue', logical, { id: job.receiptId, at: Date.now() })
+      if (!queued.accepted) return
+      this.schedule(`dialogue:${logical}`, async () => {
+        const batch = this.roleQueues.next('dialogue', logical)
+        try { await this.dialogueTurn(job) } finally { if (batch !== undefined) this.roleQueues.complete('dialogue', logical, batch.batchId) }
+      })
+    }
+  }
+
+  /**
+   * Schedules the Brain's direct execution round for a ticket whose current Assignment runs in `direct` mode (R3 §3.1).
+   * The round is a separate purpose-isolated session per ticket: its budget is the ticket's durable direct budget, its
+   * epoch is the ticket's owner epoch, and every tool call re-validates the trusted ExecutionRef against the ledger.
+   * `recoveryNote` carries only what a crashed round must re-confirm — never a re-run of already-confirmed effects.
+   */
+  private enqueueTaskExecution(ticketId: string, recoveryNote?: string): void {
+    const ticket = this.store.tickets.get(ticketId)
+    if (ticket === undefined) return
+    const assignment = runningAssignment(ticket) ?? latestAssignment(ticket)
+    if (assignment === undefined || assignment.mode !== 'direct' || assignment.state === 'ended') return
+    if (assignment.state === 'pending') this.engine.assignmentStarted(ticketId, assignment.id)
+    const origin = this.store.triggers.get(ticket.origin.triggerId)
+    const channel = ticket.taskChannel ?? origin?.channel
+    const audience: 'group' | 'private' = channel?.address?.kind === 'private' ? 'private' : 'group'
+    const scope = channel === undefined ? 'qq:unknown' : `qq:${audience}:${channel.thread}`
+    const logical = `task:${ticketId}`
+    this.roleScopes.set(logical, scope)
+    this.schedule(`brain:${logical}`, async () => {
+      const generation = this.sessionGeneration(logical)
+      const handle = await this.roleSessions.open({ logicalSessionId: logical, role: 'brain', purpose: 'task-execution', generation,
+        audience: 'task', taskRef: ticketId, at: new Date().toISOString() })
+      const agent = this.ctx.agents.get(handle.agentSessionId as SessionId)
+      if (agent === undefined) throw new Error('TASK_AGENT_MISSING')
+      const current = this.store.tickets.get(ticketId)
+      if (current === undefined || !liveTicket(current)) return
+      // E03 barrier at the round's prepare point: a denied scope or a revoked consumed source never opens the round.
+      this.admission.assert(scope)
+      const card = { ticket_id: ticketId, title: ticket.title.slice(0, 200), ...(recoveryNote ? { recovery: recoveryNote } : {}),
+        ...(origin ? { request: origin.text.slice(0, 2000) } : {}) }
+      const prompt = `Execute the accepted task yourself, inside the mandate and the direct execution budget (at most `
+        + `${DIRECT_MAX_DISPATCHES} tool dispatches and ${DIRECT_MAX_TOOL_MS} ms of tool time for the whole ticket; `
+        + `shell, interpreters, builds and any unapproved tool are closed). Report with orchestrator_report when done or `
+        + `when work cannot continue, submitting the bounded result document body for controlled publication. `
+        + `Never send results anywhere yourself and never redo an effect reported unresolved.\n${JSON.stringify(card)}`
+      agent.followup(createUserMessage({ content: [{ type: 'text', text: prompt }], source: { kind: 'user', origin: 'myfish-router' } }))
+      await agent.whenIdle()
+    })
+  }
+  /** The stable delivery key of one artifact delivery: target, notice kind, document origin, manifest revision and package hash (R3 §3.4). */
+  private artifactDeliveryKey(ticket: Ticket, manifestRevision: number, packageSha256: string): string {
+    const origin = this.store.triggers.get(ticket.origin.triggerId)
+    const channel = ticket.taskChannel ?? origin?.channel
+    const target = `${channel?.source ?? 'unknown'}:${channel?.address.kind ?? 'unknown'}:${channel?.address.conversation_id ?? 'unknown'}`
+    return key('delivery', target, 'terminal', JSON.stringify({ ticket_id: ticket.id, origin: ticket.origin, ended: ticket.ended?.outcome ?? null }),
+      String(manifestRevision), packageSha256)
+  }
+  /**
+   * A sealed document is published: record the unique artifact intent on the ONE Outbox (idempotent by delivery key) and
+   * enqueue the Dialogue role's closed task notice. The notice carries only the neutral filename — never the body.
+   */
+  private onArtifactPublished(info: { ticketId: string; manifestId: string; manifestRevision: number; filename: string; bytes: number; packageSha256: string }): void {
+    const ticket = this.store.tickets.get(info.ticketId)
+    if (ticket === undefined) return
+    const origin = this.store.triggers.get(ticket.origin.triggerId)
+    const channel = ticket.taskChannel ?? origin?.channel
+    if (channel === undefined) return
+    const assignment = runningAssignment(ticket) ?? latestAssignment(ticket)
+    const intentId = key('artifact-delivery', this.artifactDeliveryKey(ticket, info.manifestRevision, info.packageSha256))
+    this.outbox.send({ id: intentId, channel, text: '', kind: 'notice', ticketId: ticket.id,
+      ...(assignment !== undefined ? { execution: { ticketId: ticket.id, assignmentId: assignment.id, ownerEpoch: ticket.assignments.length } } : {}),
+      artifact: { manifestId: info.manifestId, manifestRevision: info.manifestRevision, packageArtifactId: key('artifact-package', info.manifestId),
+        bytes: info.bytes, packageSha256: info.packageSha256, filename: info.filename, deliveryKey: intentId, noticeKind: 'terminal' } })
+    this.enqueueTaskNotice(ticket, channel, info.filename, intentId)
+  }
+  /**
+   * R3 §3.5: the natural expression of a published document is the Dialogue role's closed task notice — ticket id, state,
+   * the neutral file locator and the next action. It runs in its own purpose-isolated session and its prompt never
+   * carries the document body, conclusions, numbers or commands.
+   */
+  private enqueueTaskNotice(ticket: Ticket, channel: ChannelRef, filename: string, intentId: string): void {
+    const origin = this.store.triggers.get(ticket.origin.triggerId)
+    if (origin === undefined) return
+    const audience: 'group' | 'private' = channel.address.kind === 'private' ? 'private' : 'group'
+    const logical = `dialogue:${audience}:${channel.thread}`
+    const notice = { kind: 'task_notice', ticketId: ticket.id, status: 'done', file: filename, nextAction: 'none' }
+    if (channel.address.kind === 'private') this.privateThreadOwners.set(channel.thread, origin.actor.id)
+    const job: DialogueJob = { trigger: origin, logicalSessionId: logical, scope: `qq:${audience}:${channel.thread}`, audience,
+      purpose: 'task_notice', generation: this.sessionGeneration(logical),
+      prompt: `Express this task notice as one short neutral sentence in the language of the original message. Do not add facts, results, numbers, paths beyond the file name, or commands.\n${JSON.stringify(notice)}`,
+      receiptId: key('artifact-notice', intentId), kind: 'notice', fallbackText: '任务文档已生成，文件将单独发送。',
+      ticketId: ticket.id, channel,
+      ...((() => { const assignment = runningAssignment(ticket) ?? latestAssignment(ticket)
+        return assignment === undefined ? {} : { execution: { ticketId: ticket.id, assignmentId: assignment.id, ownerEpoch: ticket.assignments.length } } })()) }
+    this.roleScopes.set(job.logicalSessionId, job.scope)
+    const queued = this.roleQueues.enqueue('dialogue', job.logicalSessionId, { id: job.receiptId, at: Date.now() })
+    if (!queued.accepted) return
+    this.schedule(`dialogue:${job.logicalSessionId}`, async () => {
+      const batch = this.roleQueues.next('dialogue', job.logicalSessionId)
+      try { await this.dialogueTurn(job) } finally { if (batch !== undefined) this.roleQueues.complete('dialogue', job.logicalSessionId, batch.batchId) }
+    })
+  }
+
   /** Idempotent stop; concurrent or repeated calls share the same shutdown promise. */
   stop(): Promise<void> { return this.stopping ??= this.shutdown() }
   private async shutdown(): Promise<void> {
     this.closingFlag = true; const passes = this.passes.stop(); this.stopped.abort()
     try {
       this.assessor.stop()
-      const ids = [this.masterId, ...this.store.tickets.list().map(ticket => workerSessionId(ticket.id))]
+      const ids = [this.masterId, ...this.store.tickets.list().flatMap(ticket => ticket.assignments.map(assignment => `worker-${ticket.id}-${assignment.id}`))]
       const agents = ids.map(id => this.ctx.agents.get(id as SessionId)).filter((agent): agent is Agent => agent !== undefined)
       for (const agent of agents) agent.cancel({ kind: 'user' }, { keepInbox: true })
       await Promise.allSettled([passes, this.effects.drain(), ...agents.map(agent => agent.whenIdle())])

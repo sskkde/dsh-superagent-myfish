@@ -19,16 +19,17 @@ const RoutingNoteSchema = z.string().trim()
   .describe(`Optional routing background or explicit human constraint, at most ${NOTE_WORDS} words. Never add implementation instructions or replace the original source.`)
 export interface MainToolsHost {
   readonly context: Context
-  readonly engine: Pick<EngineForMainSession, 'decide' | 'attach' | 'reply' | 'requestStatus' | 'note'> & EngineForPeople
-  readonly store: Pick<Store, 'tickets' | 'triggers' | 'threads' | 'atomic' | 'replyStatus' | 'settings'>
+  readonly engine: Pick<EngineForMainSession, 'decide' | 'attach' | 'requestStatus' | 'note'> & EngineForPeople
+  readonly store: Pick<Store, 'tickets' | 'triggers' | 'threads' | 'atomic' | 'settings'>
   readonly prompts: Pick<Prompts, 'preview' | 'save'>
   readonly sessions: Pick<Sessions, 'status' | 'notify' | 'delivery' | 'modelRetry'>
+  /** Runtime Outbox drain retained for host compatibility; no model-facing tool calls it. */
+  sendReplies(): Promise<void>
   readonly settings: Pick<Settings, 'view' | 'block' | 'save' | 'pause' | 'sync'>
   readonly assessor: Pick<MasterAssessor, 'context' | 'read' | 'decide'>
   readonly resources: ResourceHost
   /** Schedules a pass to carry out work queued by an Engine command (such as an Eval or ticket resume). */
   requestPass(): void
-  sendReplies(): Promise<void>
   /** Runs an Engine command initiated by the main Session without emitting self-notifications. */
   quietly<T>(run: () => T): T
 }
@@ -50,7 +51,6 @@ const RouteItemSchema = z.object({
   ticket_id: z.string().nullish().describe('attach and stop: the ticket.'),
   title: z.string().nullish().describe('accept: a short label of at most 200 characters describing the original request; no added requirements or implementation advice.'),
   worktree_name: z.string().nullish().describe(`accept: ${WorktreeNameSchema.description ?? ''}`),
-  acknowledgement: z.string().nullish().describe(`accept: one brief sentence of at most ${IM_WORDS} words naming the concrete change and intended result in the source language. It is posted as a reply to the original source on acceptance, so do not quote the source; quote an earlier proposal briefly only when the trigger merely confirms it and the sentence does not already state it. No generic I will handle it.`),
   note: z.string().nullish().describe(`accept and attach: ${RoutingNoteSchema.description ?? ''}`),
   reason: z.string().nullish().describe('ignore and stop: why, at most 500 characters; an ignore needs it.'),
 }).strict()
@@ -62,7 +62,6 @@ const FIELDS: Record<Field, { check: z.ZodType; reads: readonly Kind[]; needs: r
   ticket_id: { check: z.string(), reads: ['attach', 'stop'], needs: ['attach', 'stop'] },
   title: { check: z.string().max(200), reads: ['accept'], needs: ['accept'] },
   worktree_name: { check: WorktreeNameSchema, reads: ['accept'], needs: ['accept'] },
-  acknowledgement: { check: AcknowledgementSchema, reads: ['accept'], needs: ['accept'] },
   note: { check: RoutingNoteSchema, reads: ['accept', 'attach'], needs: [] },
   reason: { check: z.string().max(500), reads: ['ignore', 'stop'], needs: ['ignore'] },
 }
@@ -82,6 +81,38 @@ function invalid(item: RouteItem): string | undefined {
 }
 type Routed = { decision?: DecisionKind; reason: string; ticketId?: string | undefined; triggerIds?: readonly string[] }
 /**
+ * The Router-resolved attach authority for a trigger (B01): the conversation-level channel resolution
+ * (the same live tickets the QQ Router's attach turn resolves), with two disposition-aware releases:
+ * a trigger a worker handed back is a free candidate (the Engine's attachable rules govern it), and a
+ * lone resumable (non-human-ended) ticket is the exact resume target. Everything else — two live
+ * tickets on one conversation, no ticket, a foreign id — refuses before the Engine runs, so a
+ * model-chosen ticket_id can never pick among same-group tickets.
+ */
+function routerAttachAuthority(host: Pick<MainToolsHost, 'store'>, triggerId: string): { target?: string; released: boolean } {
+  const trigger = host.store.triggers.get(triggerId)
+  const channel = trigger?.channel
+  if (trigger === undefined || channel === undefined) return { released: false }
+  const matches = host.store.tickets.active().filter(ticket => ticket.channels.some(item =>
+    item.source === channel.source && item.thread === channel.thread
+    && item.address.kind === channel.address.kind && item.address.conversation_id === channel.address.conversation_id))
+  if (matches.length === 1) return { target: matches[0]!.id, released: false }
+  if (matches.length > 1) {
+    // Released by a handback: the worker gave this trigger up, so it is a free candidate and the
+    // Engine's attachable rules (not this fence) decide which ticket may take it.
+    const disposition = host.store.triggers.disposition(triggerId)
+    return { released: (disposition?.handbacks?.length ?? 0) > 0 }
+  }
+  // No live ticket on this conversation: exactly one resumable ticket (a person's message and a
+  // non-human end) is the exact resume target; none or several refuse.
+  const resumable = host.store.tickets.list().filter(ticket => ticket !== undefined && ticket.ended !== undefined
+    && trigger.human === true && ticket.ended.by !== 'human'
+    && ticket.channels.some(item =>
+      item.source === channel.source && item.thread === channel.thread
+      && item.address.kind === channel.address.kind && item.address.conversation_id === channel.address.conversation_id))
+  if (resumable.length === 1) return { target: resumable[0]!.id, released: false }
+  return { released: false }
+}
+/**
  * Carry out one routing decision as its Engine command, in a transaction of its own. `decided` holds the Triggers that this
  * call's earlier items decided, with their batches.
  */
@@ -94,8 +125,10 @@ function route(host: MainToolsHost, item: RouteItem, decided: ReadonlyMap<string
   switch (item.kind) {
     case 'accept': {
       const before = host.store.triggers.disposition(item.trigger_id)?.decisionId
+      // R2 §8.2: the decider supplies no natural language. The acknowledgement is generated by the Dialogue role from a
+      // closed notice request after the ticket exists; there is no free-text field here to smuggle it through.
       const decision = host.engine.decide(item.trigger_id, { kind: 'accept', title: item.title!, scope: item.title!, reason: { code: 'explicitRouted' },
-        acknowledgement: item.acknowledgement!, name: item.worktree_name!, ...note })
+        name: item.worktree_name!, ...note })
       // A Decision that created no ticket is the item's refusal; one that existed before keeps what it was accepted with.
       if (decision.kind !== 'accept' || !decision.ticketId) return { refused: `Ticket was not created: ${reasonText(decision.reason)}` }
       if (decision.id === before) {
@@ -104,10 +137,20 @@ function route(host: MainToolsHost, item: RouteItem, decided: ReadonlyMap<string
       return { ...fromDecision(decision), triggerIds: decision.triggerIds }
     }
     case 'attach': {
+      // B01: attach accepts only the Router-resolved exact target of this trigger — the one live ticket
+      // on its conversation, or the lone resumable one. A model-chosen ticket_id (two same-group
+      // tickets, a colliding group/private id, a renamed one) is refused here, before the Engine runs.
+      // A handed-back trigger is a released free candidate: the Engine's attachable rules govern it.
+      const authority = routerAttachAuthority(host, item.trigger_id)
+      if (!authority.released && (authority.target === undefined || item.ticket_id !== authority.target)) {
+        return { refused: 'Attach needs the Router-resolved exact ticket of this trigger; reply to its message or hand it back first' }
+      }
       const ticket = host.quietly(() => host.engine.attach(item.ticket_id!, item.trigger_id, item.note ?? undefined))
       return { reason: 'Attached: the ticket follows the trigger\'s thread and receives the trigger', ticketId: ticket.id }
     }
     // Through `engine.decide`, so only a person's message the gate admits with explicit strength stops a ticket.
+    // B01's exact-target fence is attach-only: a stop's strength is the person's own stop message, which the
+    // gate judges; the QQ Router additionally resolves controlTarget for its Brain stop turns (R2 §8.1).
     case 'stop': {
       const decision = host.engine.decide(item.trigger_id, { kind: 'stop', ticketId: item.ticket_id!, reason: item.reason || { code: 'humanStop' } })
       return { ...fromDecision(decision), triggerIds: decision.triggerIds }
@@ -218,23 +261,6 @@ export function mainTools(host: MainToolsHost, agent: Agent): Tool[] {
       execute: async ({ trigger_id, ...result }, signal) => {
         const decided = await host.assessor.decide(trigger_id, AssessmentSchema.parse(result), signal)
         return routed(host, { decision: decided.state as DecisionKind, reason: decided.reason, ticketId: decided.ticket_id })
-      },
-    }),
-    tool({
-      name: 'orchestrator_reply',
-      description: `Send an answer to a human question, a ready result, or attention requiring human action, as the replies section says; the gate refuses anything else, such as progress. purpose=result needs a ticket in person/review after a ready report, a completed or merged one, or a dropped one whose matched rule asks for a closing message. IM limit: ${IM_WORDS} words.`,
-      schema: z.object({
-        trigger_id: z.string().optional().describe('The original human question, for an answer only.'),
-        ticket_id: z.string().optional(),
-        purpose: z.enum(['answer', 'result', 'attention']),
-        human_action: z.string().trim().min(1).optional().describe('Required for attention: the ticket\'s current attention question.'),
-        text: z.string().min(1).max(20000),
-      }).strict(),
-      execute: async args => {
-        const reply = host.engine.reply({ purpose: args.purpose, text: args.text, ...(args.trigger_id ? { triggerId: args.trigger_id } : {}),
-          ...(args.ticket_id ? { ticketId: args.ticket_id } : {}), ...(args.human_action ? { question: args.human_action } : {}) })
-        await host.sendReplies()
-        return { status: host.store.replyStatus(reply.id) ?? reply.status }
       },
     }),
     tool({

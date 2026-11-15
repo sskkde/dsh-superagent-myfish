@@ -10,6 +10,8 @@ export interface PassesHost {
   readonly lifetime: AbortSignal
   configured(): boolean
   closing(): boolean
+  /** Trusted security observation before each pass (channel-policy diff/revocation); must not throw. */
+  securityTick?: () => void
 }
 
 const now = (): string => new Date().toISOString()
@@ -61,6 +63,9 @@ export class Passes {
     return this.pumpAgain ??= this.pumping.then(next, next)
   }
   private async pumpOnce(): Promise<void> {
+    // Security observation runs before any due effect/engine work in this pass: a grant removed in the host
+    // config is revoked before the next role turn/tool call/send can be admitted.
+    this.host.securityTick?.()
     this.host.effects.kick()
     if (this.host.closing()) return
     // While processing is paused, the Engine only records the pause on active Evals so they do not expire.

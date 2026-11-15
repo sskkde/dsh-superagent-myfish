@@ -32,7 +32,38 @@ export const KV = {
   /** Runtime: the main Session's ID. */
   runtime: { masterId: record<string>('master-id') },
   /** Sessions: prompt revisions each Session has worked under, ordered oldest first; the last entry (`.at(-1)`) is its active revision. */
-  sessions: { prompts: family<number[], [session: string]>('session-prompts:') },
+  sessions: { prompts: family<number[], [session: string]>('session-prompts:'),
+    /** R2 generation fence: the verified role-session record `Sessions.ensure` writes when it created the session through the setup path. */
+    verified: family<{ generation: number; at: string }, [session: string]>('session-verified:') },
+  /** Router: one-time approvals, durably held in the same KV authority as the ticket ledger (R2 §8.3). */
+  approvals: { request: family<import('./router/approval.ts').StoredApproval, [id: string]>('approval-request:') },
+  /** R3 artifacts: the immutable manifest view, its independent publication control, staging refs, and the archive quota. */
+  artifacts: {
+    manifest: family<import('./app/artifacts.ts').ArtifactManifestV1, [id: string]>('artifact-manifest:'),
+    publication: family<import('./app/artifacts.ts').ArtifactPublicationV1, [id: string]>('artifact-publication:'),
+    staging: family<import('./app/artifacts.ts').StagedRefV1, [id: string]>('artifact-staging:'),
+    /** The deterministic sealed package of one manifest (fixed sort; its hash is bound into the delivery intent). */
+    package: family<{ package_artifact_id: string; sha256: string; bytes: number; filename: string; mime: string }, [manifestId: string]>('artifact-package:'),
+    blob: family<{ bytes: number; mime: string; at: string }, [sha256: string]>('artifact-blob:'),
+    quota: record<{ archiveBytes: number; blobBytes: number; at: string }>('artifact-quota'),
+    /** Per-ticket task document counter for the per-task artifact budget (R3 §3.3). */
+    taskUsage: family<{ files: number; bytes: number; manifestIds: string[] }, [ticketId: string]>('artifact-task-usage:') },
+  /** R3 channel capability evidence: the verified file capability of one source kind (contract §8.4). */
+  channel: { capability: family<import('./app/artifacts.ts').ChannelCapabilitiesV1, [source: string]>('channel-capability:') },
+  /** Router: durable admission barrier records, one per scope, in the same authority (R2 §8.4). */
+  router: { admission: family<import('./router/admission.ts').AdmissionRecord, [scope: string]>('router-admission:'),
+    /** E03 revocation chain: the persisted Session generation per logical role session; a swap is written BEFORE the next open so a restart never reuses a polluted transcript. */
+    sessionGeneration: family<number, [logicalSession: string]>('router-session-generation:'),
+    /** E03: the last trusted channel-policy snapshot (owner/group grants) observed from the host accessor; a removal revokes by diff. */
+    channelPolicy: record<{ owner_ids: string[]; allowed_groups: string[] }>('router-channel-policy'),
+    /** E03: durable source tombstone/watermark. A slice at or below this generation is never served, indexed or re-added, including after restart. */
+    sourceTombstone: family<{ generation: number; revision: string | null; reason: string; at: string }, [source: string]>('router-source-tombstone:'),
+    /** E03: durable real consumers of a source (other Sessions included), so a revocation after restart still fences them all. */
+    sourceConsumers: family<{ consumers: string[]; at: string }, [source: string]>('router-source-consumers:'),
+    /** E03: minimal durable source metadata (no slice text), so an end after restart still tombstones the exact revision. */
+    sourceMeta: family<{ id: string; owner: string; audience: 'group' | 'private' | 'self'; groupId: string | null; revision: string; generation: number; at: string }, [source: string]>('router-source-meta:'),
+    /** E03: retry marker written when a policy-outage generation bump could not be persisted; startup retries it before roles. */
+    policyFence: family<{ at: string }, [logical: string]>('router-policy-fence:') },
   /** Schema 11 migration: legacy main-Session queues imported into the effect table. */
   queues: { relays: record<{ id: string; text: string }[]>('relay-queue'), unsubscribed: record<string[]>('subscription-results'),
     prompts: record<number | null>('prompt-notification'), settings: record<number | null>('settings-notification') },

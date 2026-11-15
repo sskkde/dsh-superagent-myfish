@@ -2,15 +2,28 @@
 import type { Context } from '@deepseek-ai/cordis'
 import type {} from '@deepseek-ai/dsh-settings'
 import { Runtime } from './app/runtime.ts'
-import { createQqChannelPort } from './channel/qq-channel.ts'
+import { KV } from './kv.ts'
 import type { ChannelPolicy } from './channel/acl.ts'
+import type { RoleSnapshotSource } from './app/runtime.ts'
 import { Config, machineOf, type DeploymentConfig } from './deployment.ts'
+
+import { createQqChannelHost, qqSourceKind, type QqBridgeSendResult, type QqBridgeFileResult } from './channel/qq-channel.ts'
 
 export const name = 'dsh-superagent'
 export const inject = ['agents', 'sessionController', 'sessionPersistence', 'workspaceRegistry', 'permissionPresets', 'tools', 'systemPrompt', 'skills', 'webServer', 'llm', 'subprocess']
 export { Config }
 export async function apply(ctx: Context, config: DeploymentConfig): Promise<void> {
   const machine = machineOf(config)
+  // Volatile trusted policy accessor: read on every inbound AND on every security pass, so a grant removed in
+  // the host config is revoked through the production chain before the next role/tool/send is admitted.
+  const currentPolicy = (): ChannelPolicy | undefined => {
+    const configured = config.channelPolicy === undefined
+      ? undefined
+      : (config.channelPolicy as unknown as { get(): { ownerIds?: string[]; allowedGroups?: string[]; transportToken?: string } }).get()
+    return configured === undefined
+      ? undefined
+      : { owner_ids: [...(configured.ownerIds ?? [])], allowed_groups: [...(configured.allowedGroups ?? [])] }
+  }
   // The management panel provides its own settings UI, so disable DSH's auto-generated settings page.
   ctx.inject(['settings'], child => { child.effect(() => child.settings.configure({ auto: false }, ctx.fiber)) })
   // Volatile limits update in place without a restart; account changes restart dsh-superagent. DSH's settings service stops
@@ -21,33 +34,82 @@ export async function apply(ctx: Context, config: DeploymentConfig): Promise<voi
     ctx.fiber.restart().then(() => { ctx.get('settings')?.describe() }).catch((error: unknown) => { ctx.logger.error('dsh-superagent restart failed: %s', String(error)) })
   }
   const runtime = new Runtime(ctx, machine, restart)
+  // E03 production wiring: the Router observes the SAME trusted policy accessor the channel admits with.
+  runtime.setChannelPolicySource(currentPolicy)
+  // R2 §8.1: the core plugin provides the read-only identity snapshot; without it role sessions fail closed.
+  runtime.setCoreSource(() => ctx.get('myFishCore' as never) as RoleSnapshotSource | undefined)
   ctx.effect(() => async () => { await runtime.stop() })
   await runtime.ready
-  // R1-W1-4：宿主侧 ChannelPort。只在 QQ 桥真正出现时打开账本与注册 handler，
-  // 无桥的宿主（含单测）不触碰 stateDir。
+  // R1 收口：宿主侧可信通道。只在 QQ 桥真正出现时认证 transport、注册 handler、
+  // 注册 qq SourceKind；无桥的宿主（含单测）不触碰 stateDir。
   ctx.inject(['qqBridge'], (child) => {
     try {
       const bridge = (child as unknown as { qqBridge?: unknown }).qqBridge as
-        | { setRouterHandler?: (handler: (inbound: unknown) => Promise<unknown>) => (() => void) | void }
+        | {
+          setRouterHandler?: (handler: unknown, options?: { capability?: string }) => (() => void) | { ok: boolean; code?: string } | void
+          sendRouterText?: (payload: { channel: 'private' | 'group'; conversation_id: string; text: string; client_msg_id: string }, options?: { capability?: string })
+            => Promise<{ status?: 'sent' | 'unknown' | 'failed'; ok?: boolean; code?: string; provably_not_submitted?: boolean; message_id?: string; reason?: string }>
+          sendRouterFile?: (payload: { channel: 'private' | 'group'; conversation_id: string; path: string; name: string; client_msg_id: string }, options?: { capability?: string })
+            => Promise<{ status?: 'sent' | 'unknown' | 'failed'; ok?: boolean; code?: string; provably_not_submitted?: boolean; file_id?: string | null; message_id?: string; action?: string; reason?: string }>
+        }
         | undefined
       const register = bridge?.setRouterHandler
       if (typeof register !== 'function') {
         ctx.logger.info('dsh-superagent: qqBridge present without a router seam; channel idle')
         return
       }
-      // volatile：每次入站读取当前值，撤权/收紧在下一事件即生效。
-      const currentPolicy = (): ChannelPolicy | undefined => {
+      // volatile：每次入站/认证读取当前值，撤权/换令牌在下一事件即生效。
+      const currentToken = (): string | undefined => {
         const configured = config.channelPolicy === undefined
           ? undefined
-          : (config.channelPolicy as unknown as { get(): { ownerIds?: string[]; allowedGroups?: string[] } }).get()
-        return configured === undefined
-          ? undefined
-          : { owner_ids: [...(configured.ownerIds ?? [])], allowed_groups: [...(configured.allowedGroups ?? [])] }
+          : (config.channelPolicy as unknown as { get(): { transportToken?: string } }).get()
+        return configured?.transportToken
       }
-      const channel = createQqChannelPort(machine.stateDir, { policy: currentPolicy })
+      // 宿主能力凭据（与 transport 令牌分开）：桥只接受持有 `hostCapability` 的宿主注册 handler 与发送。
+      const currentCapability = (): string => {
+        const configured = config.channelPolicy === undefined
+          ? undefined
+          : (config.channelPolicy as unknown as { get(): { hostCapability?: string } }).get()
+        return configured?.hostCapability ?? ''
+      }
+      const sendViaBridge = async (payload: { channel: 'private' | 'group'; conversation_id: string; text: string; client_msg_id: string })
+        : Promise<QqBridgeSendResult> => {
+        if (typeof bridge?.sendRouterText !== 'function') return { status: 'unknown', reason: 'bridge has no router send seam' }
+        const result = await bridge.sendRouterText(payload, { capability: currentCapability() })
+        if (result.status === undefined) {
+          // 桥凭据缺失/不匹配或目标未授权：宿主不知道是否已提交，保守记 unknown（绝不自动重发）。
+          return { status: 'unknown', reason: result.code ?? 'bridge refused the host send' }
+        }
+        return result as QqBridgeSendResult
+      }
+      // R3 §3.4: the controlled file seam of the same host capability. A bridge without the seam is a fail-closed
+      // refusal at the SourceKind layer (provably not submitted), never a downgrade to text.
+      const sendViaBridgeFile = async (payload: { channel: 'private' | 'group'; conversation_id: string; path: string; name: string; client_msg_id: string })
+        : Promise<QqBridgeFileResult> => {
+        if (typeof bridge?.sendRouterFile !== 'function') return { status: 'failed', provably_not_submitted: true, reason: 'bridge has no router file seam' }
+        const result = await bridge.sendRouterFile(payload, { capability: currentCapability() })
+        if (result.status === undefined) return { status: 'unknown', reason: result.code ?? 'bridge refused the host file send' }
+        return result as QqBridgeFileResult
+      }
+      // R3 §3.4: the verified file capability is durable KV evidence (registered by the deployment or an approved
+      // verification batch), read fresh on every gate — never a peer's self-declared supports=true.
+      const fileCapabilities = () => runtime.store.get(KV.channel.capability('qq'))
+      const channel = createQqChannelHost({ store: runtime.store, receive: trigger => runtime.receive(trigger), policy: currentPolicy,
+        transportToken: currentToken, sendViaBridge, sendViaBridgeFile, fileCapabilities, paused: () => runtime.processingPaused,
+        afterReceive: (trigger, decision) => runtime.afterReceive(trigger, decision) })
       child.effect(() => () => channel.close())
-      const off = register((inbound: unknown) => channel.handler(inbound))
-      child.effect(() => () => { if (typeof off === 'function') off() })
+      // router-only 出站走原 Outbox → SourceRegistry → 桥发送 seam（唯一发送事实源）
+      runtime.sources.register(qqSourceKind({ sendViaBridge, sendViaBridgeFile, fileCapabilities, policy: currentPolicy }) as never)
+      const registration = register({
+        // 桥的 transport 认证合同：`authenticate(token, botId)` → `{ ok, session_id }`（与 QQ 桥单测同一契约）
+        authenticate: (token: string, botId: number) => channel.authenticateTransport(token, botId),
+        handle: (inbound: unknown, session: { session_id?: string }) => channel.handler(inbound, session),
+      }, { capability: currentCapability() })
+      if (registration !== undefined && registration !== null && typeof registration === 'object' && 'ok' in registration && registration.ok === false) {
+        // 能力凭据未配置/不匹配：桥侧 fail-closed，宿主保持 idle 并把原因记进日志（不抛错崩插件）。
+        ctx.logger.warn('dsh-superagent: qq bridge refused the router handler registration: %s', String(registration.code ?? 'unknown'))
+      }
+      child.effect(() => () => { if (typeof registration === 'function') registration() })
     } catch (error) {
       ctx.logger.warn('dsh-superagent: qq channel registration failed: %s', String(error))
     }
@@ -56,3 +118,33 @@ export async function apply(ctx: Context, config: DeploymentConfig): Promise<voi
 }
 export type { Deployment, DeploymentConfig } from './deployment.ts'
 export * from './core/index.ts'
+// R1 isolated-host fixture surface: the composition roots the batch harness drives
+export { Store } from './app/store.ts'
+export { createQqChannelHost, qqSourceKind, NotSubmittedError, QQ_SOURCE } from './channel/qq-channel.ts'
+export type { QqChannelReceipt, QqBridgeSendResult, QqChannelHost } from './channel/qq-channel.ts'
+export { Effects } from './app/effects.ts'
+export { Outbox } from './app/outbox.ts'
+export { Engine, MemoryRepositories } from './core/index.ts'
+// R2 role/safety surface: pure ports the Router owns (no second task runtime, no second Outbox).
+export { AdmissionBarrier, AdmissionDenied } from './router/admission.ts'
+export type { AdmissionRecord, AdmissionScope, AdmissionStore } from './router/admission.ts'
+export { SourceDependencies } from './router/source-dependencies.ts'
+export type { SourceAudience, SourceRef } from './router/source-dependencies.ts'
+export { SessionIndex } from './router/session-index.ts'
+export type { IndexAudience, IndexEntry, IndexViewer, SliceResult } from './router/session-index.ts'
+export { RoleQueues } from './router/role-queues.ts'
+export type { QueueItem, Role } from './router/role-queues.ts'
+export { computeProfile, installProfile, profileGuard, digestOf, GUARD_CODES } from './router/tool-profile.ts'
+export type { CallGuard, GuardContext, ProfileInputs, ToolHost, ToolProfile } from './router/tool-profile.ts'
+export { Approvals } from './router/approval.ts'
+export type { ApprovalFailure, ApprovalRequest } from './router/approval.ts'
+export { RoleSessions } from './router/role-sessions.ts'
+export type { RoleHandle, RoleName, RoleOpenInput, RoleSessionHost, RoleSnapshot } from './router/role-sessions.ts'
+export { decide, acceptDialogue, acceptApproval } from './router/decide.ts'
+export type { ApprovalPort, DecideInput, Decision, DialoguePort, RouteAction } from './router/decide.ts'
+// R3 artifact/file-delivery surface: the ArtifactPort and its contract views, plus the executor tool surface the
+// task-execution rounds register (exported so the isolated verification host drives the REAL tools, not a copy).
+export { Artifacts, canonicalJson, manifestHash, zipCreate, zipVerify, MAX_DOCUMENT_BYTES, FILE_ACTION_ACK } from './app/artifacts.ts'
+export type { ArtifactManifestV1, ArtifactEntryV1, ArtifactPublicationV1, DocumentOriginV1, StagedRefV1, SealedDeliveryRefV1, ChannelCapabilitiesV1 } from './app/artifacts.ts'
+export { executorTools } from './app/tools/executor.ts'
+export { KV } from './kv.ts'

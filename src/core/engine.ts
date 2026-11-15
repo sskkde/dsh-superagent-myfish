@@ -1,7 +1,7 @@
 /** The domain Engine: the single entry point of the core, and the role interfaces its callers receive. */
 import { UserError } from './errors.ts'
 import { isoTime, liveTicket } from './model.ts'
-import type { ChannelRef, Decision, PolicyEffect, ThreadRef, Ticket, Trigger } from './model.ts'
+import type { ChannelRef, Decision, ExecutionRef, PolicyEffect, ThreadRef, Ticket, Trigger } from './model.ts'
 import type { Candidate, Repositories } from './ports.ts'
 import type { EngineOptions } from './part.ts'
 import { Assignments, type WorkerReport } from './assignments.ts'
@@ -15,6 +15,14 @@ export type { WorkerReport } from './assignments.ts'
 export type { Outcome } from './evals.ts'
 export type { ReceiveResult } from './intake.ts'
 export type { Reply, ReplyRequest } from './replies.ts'
+
+/**
+ * The direct execution budget of one ticket (R3 §3.1): at most two real dispatches and 10s of cumulative tool
+ * execution time, including nested, batched and aliased calls; refused and aborted dispatches are audited too.
+ * The budget is durable on the Ticket and never reset by a handoff, restart or re-evaluation.
+ */
+export const DIRECT_MAX_DISPATCHES = 2
+export const DIRECT_MAX_TOOL_MS = 10_000
 
 /**
  * Single transactional entry point for mutating Triggers, Threads, Decisions, Tickets, and Assignments.
@@ -189,6 +197,10 @@ export class Engine {
   inputsRead(ticketId: string, inputIds: string[]): void {
     this.repo.atomic(() => { this.assignments.read(ticketId, inputIds) })
   }
+  /** `inputsRead` under the worker's ExecutionRef: a read reported by a superseded Assignment is refused. */
+  inputsReadAs(ref: ExecutionRef, inputIds: string[]): void {
+    this.repo.atomic(() => { const { ticket } = this.assignments.requireCurrent(ref); this.assignments.read(ticket.id, inputIds) })
+  }
   /** The Executor's fact that a turn of the worker of the Assignment that runs the ticket ended, after a report too. */
   turnEnded(ticketId: string, assignmentId: string): void {
     this.repo.atomic(() => { this.assignments.turnEnded(ticketId, assignmentId) })
@@ -205,7 +217,26 @@ export class Engine {
    */
   markUnrelated(ticketId: string, thread: string, reason: string): void {
     this.repo.atomic(() => { this.tickets.markUnrelated(ticketId, thread, reason) })
+  }  /**
+   * A worker's thread hand-back under the ExecutionRef its Session was opened with: the ref is validated against the
+   * current Assignment before any state changes, so a superseded worker cannot mutate the new owner's ticket (R1 §7.2).
+   */
+  markUnrelatedAs(ref: ExecutionRef, thread: string, reason: string): void {
+    this.repo.atomic(() => { const { ticket } = this.assignments.requireCurrent(ref); this.tickets.markUnrelated(ticket.id, thread, reason) })
   }
+  /** A worker's thread follow under its ExecutionRef; see `followForContext` and `markUnrelatedAs`. */
+  followForContextAs(ref: ExecutionRef, thread: ThreadRef): boolean {
+    return this.repo.atomic(() => { const { ticket } = this.assignments.requireCurrent(ref); return this.tickets.followForContext(ticket.id, thread) })
+  }
+  /** A worker's trigger hand-back under its ExecutionRef; see `handback` and `markUnrelatedAs`. */
+  handbackAs(ref: ExecutionRef, triggerId: string, reason: string): boolean {
+    return this.repo.atomic(() => { const { ticket } = this.assignments.requireCurrent(ref); return this.evals.handback(ticket.id, triggerId, reason) })
+  }
+  /** Validate a trusted ExecutionRef against the live ledger at a commit entry (no state change). */
+  assertCurrent(ref: ExecutionRef): void {
+    this.repo.atomic(() => { this.assignments.requireCurrent(ref) })
+  }
+
   /**
    * An Executor's Subscription to a Thread it found related, for context: see `Tickets.followForContext` and `Thread.context`.
    * @returns false when the ticket already follows the Thread.
@@ -236,7 +267,40 @@ export class Engine {
    * @throws UserError for an unknown or ended ticket, an ended assignment, a question that comes with a ready result or an
    * answer, or a question or answer that names a message that is not a person's or did not reach the ticket.
    */
-  report(ticketId: string, report: WorkerReport): Ticket { return this.repo.atomic(() => this.assignments.report(ticketId, report)) }
+  report(ref: ExecutionRef, report: WorkerReport): Ticket { return this.repo.atomic(() => this.assignments.report(ref, report)) }
+  /**
+   * Atomically reserve one real dispatch of the ticket's durable task budget (R3 §3.1). The reservation runs in the same
+   * repository transaction as the caller's other facts, so two concurrent dispatches competing for the last slot let
+   * exactly one through. Refused and aborted dispatches reserve too (they are audited as real dispatches).
+   * @throws Error `DISPATCH_BUDGET_EXCEEDED` or `TIME_BUDGET_EXCEEDED` when the budget is spent.
+   */
+  reserveTaskDispatch(ref: ExecutionRef, maxDispatches: number, maxToolMs: number): void {
+    this.repo.atomic(() => { this.assignments.reserveDispatch(ref, maxDispatches, maxToolMs) })
+  }
+  /** Record the measured execution time of one real dispatch against the ticket's durable budget (R3 §3.1). */
+  recordTaskDispatch(ref: ExecutionRef, toolMs: number): void {
+    this.repo.atomic(() => { this.assignments.recordDispatch(ref, toolMs) })
+  }
+  /**
+   * Record model tokens the provider actually reported for this ticket's task (R3 §3.1). Unknown usage is never written:
+   * a call that cannot prove its usage leaves the field absent rather than recording 0.
+   */
+  recordTaskTokens(ref: ExecutionRef, tokens: number): void {
+    this.repo.atomic(() => { this.assignments.recordTokens(ref, tokens) })
+  }
+  /**
+   * Hand the ticket's remaining work to a Worker under the calling owner's trusted ref (R3 §3.1): the old owner is fenced
+   * by the ref check, its Assignment ends, a new delegated Assignment starts, and only the delta — the inputs the old
+   * owner never took, plus the report's unresolved effects and input watermark — reaches the new owner. Unknown external
+   * side effects are never redone: they travel as unresolved-effect facts, not as a re-run of the original request.
+   * @throws UserError when the ref is stale, the ticket has ended, or the current Assignment already is delegated.
+   */
+  handoffToWorker(ref: ExecutionRef, note?: string): Ticket {
+    return this.repo.atomic(() => {
+      const { ticket } = this.assignments.requireCurrent(ref)
+      return this.tickets.handoffToWorker(ticket, note)
+    })
+  }
   /**
    * Handles an assignment that was running when the host stopped: restarts it with a recovery note unless its latest report is
    * `waiting`, `ready`, `blocked`, or `failed` and no Input reached its worker after that report, in which case it keeps its
@@ -267,4 +331,5 @@ export type EngineForPeople = Pick<Engine, 'stopTicket' | 'retryTicket' | 'reeva
 export type EngineForSettings = Pick<Engine, 'policyChanged'>
 /** What the Executor tells the Engine, and what its workers ask of it. */
 export type EngineForExecutor = Pick<Engine, 'assignmentStarted' | 'inputsDelivered' | 'inputsRead' | 'turnEnded' | 'deliveryFailed'
-  | 'assignmentInterrupted' | 'report' | 'markUnrelated' | 'handback' | 'followForContext' | 'reply'>
+  | 'assignmentInterrupted' | 'report' | 'inputsReadAs' | 'markUnrelated' | 'markUnrelatedAs' | 'handback' | 'handbackAs' | 'followForContext' | 'followForContextAs' | 'assertCurrent' | 'reply'
+  | 'reserveTaskDispatch' | 'recordTaskDispatch' | 'recordTaskTokens' | 'handoffToWorker'>

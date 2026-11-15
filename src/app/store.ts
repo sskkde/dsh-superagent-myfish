@@ -1,5 +1,6 @@
 /** SQLite persistence for domain aggregates, key-value state, settings history, and the channel outbox. */
 import { DatabaseSync, type SQLInputValue } from 'node:sqlite'
+import { randomUUID } from 'node:crypto'
 import { chmodSync, mkdirSync } from 'node:fs'
 import { dirname } from 'node:path'
 import { key, threadKey, type ChannelRef, type Decision, type OutboundMessage, type ReplyStatus, type Repositories, type Thread, type ThreadFact,
@@ -15,7 +16,24 @@ export interface TimelinePlace { at: string; id: string }
 /** Why a message was dropped: its conversation can never receive it (`channelGone`), or its Source no longer listens to it (`channelIgnored`). */
 export type DropReason = 'channelGone' | 'channelIgnored'
 /** Outbound message receipt tracked in the outbox from the moment it is queued (`pending`, `sent`, or `dropped`); delivery attempt counts live on its `reply` effect. */
-export interface Receipt extends OutboundMessage { status: ReplyStatus; dropped?: { at: string; reason: DropReason } }
+export interface Receipt extends OutboundMessage { status: ReplyStatus; dropped?: { at: string; reason: DropReason };
+  /** Durable delivery attempt ledger for sources with `durableDelivery` (six states, §7.3); absent for the legacy fire-and-forget path. */
+  delivery?: { state: 'queued' | 'sending' | 'sent' | 'unknown' | 'failed' | 'superseded'; attempts: number; may_have_submitted: boolean; updated_at: string;
+    /** Per-attempt detail (R3 §3.4, contract §8.1): one row per submit attempt with its three phases and evidence. */
+    attempts_detail?: SendAttemptDetail[] } }
+/** One submit attempt of an artifact or text intent (contract §8.1 `SendAttempt`), with its durable phase. */
+export interface SendAttemptDetail {
+  attempt_id: string
+  phase: 'prepared' | 'may_have_submitted' | 'resolved'
+  started_at: string
+  payload_sha256?: string
+  target_digest?: string
+  adapter_instance_id?: string
+  backend_version?: string
+  outcome?: 'confirmed' | 'not_submitted' | 'unknown'
+  confirmation?: { level: string; file_id?: string; message_id?: string }
+  reason_code?: string
+}
 /** A dropped outbound message receipt, with the timestamp and reason it was dropped. */
 export type Dropped = Receipt & { dropped: { at: string; reason: DropReason } }
 /** Saved settings snapshot with the policy version and ticket notifications it produced (`internal` saves have no origin). */
@@ -77,6 +95,9 @@ export class Store implements Repositories {
             CREATE TABLE IF NOT EXISTS outbox (id TEXT PRIMARY KEY, value TEXT NOT NULL);
             CREATE TABLE IF NOT EXISTS trigger_thread (thread TEXT NOT NULL, id TEXT NOT NULL, at TEXT NOT NULL, human INTEGER NOT NULL,
               PRIMARY KEY (thread, id));
+            CREATE TABLE IF NOT EXISTS channel_receive (
+              event_key TEXT PRIMARY KEY, payload_sha256 TEXT NOT NULL, args_digest TEXT NOT NULL,
+              trigger_id TEXT NOT NULL, audience TEXT NOT NULL, received_at_ms INTEGER NOT NULL);
             CREATE TABLE IF NOT EXISTS effect (kind TEXT NOT NULL, key TEXT NOT NULL, value TEXT NOT NULL, seq INTEGER NOT NULL,
               generation INTEGER NOT NULL DEFAULT 0, attempts INTEGER NOT NULL DEFAULT 0, error TEXT NOT NULL DEFAULT '', due INTEGER NOT NULL,
               since TEXT NOT NULL, PRIMARY KEY (kind, key));
@@ -245,6 +266,103 @@ export class Store implements Repositories {
     save: (decision: Decision): void => { this.db.prepare('INSERT INTO decision VALUES (?,?,?) ON CONFLICT(id) DO UPDATE SET value=excluded.value, thread=excluded.thread').run(decision.id, decision.threadKey, JSON.stringify(decision)) },
     byThread: (threadKeyValue: string): Decision[] => this.db.prepare('SELECT value FROM decision WHERE thread=? ORDER BY rowid').all(threadKeyValue).map(row => JSON.parse(String(row.value)) as Decision),
   }
+  /**
+   * R1 channel receive ledger (auxiliary idempotency records; the trigger/ticket rows stay the
+   * single task authority). Committed in the same `atomic` as the Trigger it names.
+   */
+  readonly channelReceive = {
+    get: (eventKey: string): { event_key: string; payload_sha256: string; args_digest: string; trigger_id: string; audience: unknown; received_at_ms: number } | undefined => {
+      const row = this.db.prepare('SELECT payload_sha256, args_digest, trigger_id, audience, received_at_ms FROM channel_receive WHERE event_key = ?').get(eventKey)
+      return row === undefined ? undefined : { event_key: eventKey, payload_sha256: String(row.payload_sha256), args_digest: String(row.args_digest), trigger_id: String(row.trigger_id), audience: JSON.parse(String(row.audience)), received_at_ms: Number(row.received_at_ms) }
+    },
+    put: (record: { event_key: string; payload_sha256: string; args_digest: string; trigger_id: string; audience: unknown; received_at_ms: number }): void => {
+      this.db.prepare('INSERT INTO channel_receive (event_key, payload_sha256, args_digest, trigger_id, audience, received_at_ms) VALUES (?, ?, ?, ?, ?, ?)')
+        .run(record.event_key, record.payload_sha256, record.args_digest, record.trigger_id, JSON.stringify(record.audience), record.received_at_ms)
+    },
+  }
+  /** Delivery attempt records for channels whose Source declares `durableDelivery` (R1 §7.3). */
+  readonly deliveries = {
+    get: (id: string): { state: 'queued' | 'sending' | 'sent' | 'unknown' | 'failed' | 'superseded'; attempts: number; may_have_submitted: boolean; updated_at: string; channel_confirmation?: { level: string; channel_message_id?: string }; attempts_detail?: SendAttemptDetail[] } | undefined => {
+      const receipt = this.receipts.get(id)
+      return receipt?.delivery
+    },
+    /**
+     * Commits an attempt BEFORE any dispatch: state=sending, attempts+1, and a `prepared` attempt row (R3 §3.4). The
+     * `may_have_submitted` fact is written separately, immediately before the external submit (`maySubmit`); a crash
+     * between the two conservatively converges to unknown on startup, never to a blind re-send.
+     */
+    begin: (id: string, detail?: { payloadSha256?: string; targetDigest?: string; adapterInstanceId?: string; backendVersion?: string }): string | undefined => {
+      const receipt = this.receipts.get(id)
+      if (receipt === undefined) return undefined
+      const previous = receipt.delivery
+      const attemptId = `attempt-${randomUUID()}`
+      const attempt: SendAttemptDetail = { attempt_id: attemptId, phase: 'prepared', started_at: new Date().toISOString(),
+        ...(detail?.payloadSha256 ? { payload_sha256: detail.payloadSha256 } : {}),
+        ...(detail?.targetDigest ? { target_digest: detail.targetDigest } : {}),
+        ...(detail?.adapterInstanceId ? { adapter_instance_id: detail.adapterInstanceId } : {}),
+        ...(detail?.backendVersion ? { backend_version: detail.backendVersion } : {}) }
+      const next = { state: 'sending' as const, attempts: (previous?.attempts ?? 0) + 1, may_have_submitted: previous?.may_have_submitted === true,
+        updated_at: new Date().toISOString(), attempts_detail: [...previous?.attempts_detail ?? [], attempt] }
+      this.writeDelivery(id, receipt, next)
+      return attemptId
+    },
+    /** Durable `may_have_submitted` (R3 §3.4): written immediately before the external submit; after this write, a crash is unknown. */
+    maySubmit: (id: string, attemptId: string): void => {
+      const receipt = this.receipts.get(id)
+      if (receipt?.delivery === undefined) return
+      const detail = receipt.delivery.attempts_detail ?? []
+      const attempt = detail.find(item => item.attempt_id === attemptId)
+      if (attempt === undefined || attempt.phase !== 'prepared') return
+      this.writeDelivery(id, receipt, {
+        ...receipt.delivery, may_have_submitted: true, updated_at: new Date().toISOString(),
+        attempts_detail: detail.map(item => item.attempt_id === attemptId ? { ...item, phase: 'may_have_submitted' as const } : item),
+      })
+    },
+    /** Resolves one attempt with its SubmitResult evidence (R3 §3.4); the aggregate state settles through `settle`. */
+    resolveAttempt: (id: string, attemptId: string, outcome: 'confirmed' | 'not_submitted' | 'unknown',
+      confirmation?: { level: string; file_id?: string; message_id?: string }, reasonCode?: string): void => {
+      const receipt = this.receipts.get(id)
+      if (receipt?.delivery === undefined) return
+      const detail = receipt.delivery.attempts_detail ?? []
+      const attempt = detail.find(item => item.attempt_id === attemptId)
+      if (attempt === undefined || attempt.phase === 'resolved') return
+      this.writeDelivery(id, receipt, {
+        ...receipt.delivery, updated_at: new Date().toISOString(),
+        attempts_detail: detail.map(item => item.attempt_id === attemptId
+          ? { ...item, phase: 'resolved' as const, ...(outcome ? { outcome } : {}), ...(confirmation ? { confirmation } : {}), ...(reasonCode ? { reason_code: reasonCode } : {}) }
+          : item),
+      })
+    },
+    settle: (id: string, state: 'sent' | 'unknown' | 'failed' | 'superseded', mayHaveSubmitted: boolean,
+      confirmation?: { level: string; channel_message_id?: string }): void => {
+      const receipt = this.receipts.get(id)
+      if (receipt?.delivery === undefined) return
+      this.writeDelivery(id, receipt, {
+        ...receipt.delivery, state, may_have_submitted: mayHaveSubmitted,
+        ...(confirmation === undefined ? {} : { channel_confirmation: confirmation }),
+        updated_at: new Date().toISOString(),
+      })
+    },
+    /** Startup recovery: every sending attempt converges to unknown (conservative; never re-sent). */
+    reconcileSending: (): number => {
+      let converged = 0
+      for (const receipt of this.receipts.waiting()) {
+        if (receipt.delivery?.state === 'sending') {
+          this.writeDelivery(receipt.id, receipt, { ...receipt.delivery, state: 'unknown', may_have_submitted: true, updated_at: new Date().toISOString() })
+          converged++
+        }
+      }
+      return converged
+    },
+  }
+  private writeDelivery(id: string, receipt: Receipt, delivery: NonNullable<Receipt['delivery']>): void {
+    // the attempt ledger is independent of the receipt status; a withdrawn-then-recreated
+    // receipt simply loses its (never dispatched) ledger row
+    this.db.prepare('UPDATE outbox SET value = json_patch(value, ?) WHERE id = ?')
+      .run(JSON.stringify({ delivery }), id)
+    void receipt
+  }
+
   /** Read-only queries for management views, orchestrator tools, and source polling (see `storeReads`). */
   readonly read: ReturnType<typeof storeReads>
 

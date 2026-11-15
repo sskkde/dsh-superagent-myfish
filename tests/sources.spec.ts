@@ -11,6 +11,7 @@ import { ciCounts, ciFact, ciSummary } from '../src/sources/github-read.ts'
 import { apply as applyGithub, githubKind, pollFailure, pollRound } from '../src/sources/github.ts'
 import { pollThreads as pollGithubThreads } from '../src/sources/github.ts'
 import { SourceRegistry } from '../src/sources/registry.ts'
+import type { Health } from '../src/sources/host.ts'
 import { cursorAt, POLL_HORIZON_MS } from '../src/sources/poll.ts'
 import { Store } from '../src/app/store.ts'
 import { Commands, commandError } from '../src/infra/commands.ts'
@@ -419,14 +420,14 @@ describe('github source', () => {
     expect(h.store.threads.get('github:9')?.subscriptions).toEqual(['t1'])
     // The notice its end gives follows the language of the source request.
     const notices = pullEndNotices(h.store.tickets.get('t1')!, request.text, 'acme/widgets')
-    expect(notices).toEqual([expect.objectContaining({ kind: 'notice', channel: expect.objectContaining({ source: 'feishu' }), text: expect.stringContaining('已合并') })])
+    expect(notices).toEqual([expect.objectContaining({ kind: 'notice', channel: expect.objectContaining({ source: 'feishu' }), text: '任务状态已更新。' })])
     expect(h.executor.stop).toHaveBeenCalledOnce()
     // Resumed after the merge, the ticket works on: a later look at the merged PR reports nothing again.
     h.store.tickets.save({ ...h.store.tickets.get('t1')!, ended: undefined, assignments: [...h.store.tickets.get('t1')!.assignments, { id: 'a2', state: 'pending', createdAt: '2026-09-03T00:00:00Z' }] })
     expect(await observePull(h, endedPull(9, '2026-09-02T00:00:00Z'))).toBe(true)
     expect(h.store.tickets.get('t1')!.ended).toBeUndefined()
     // Once the resumed work reports ready, the ticket ends with the merged PR, at that time and without a second notice.
-    h.engine.report('t1', { state: 'ready', summary: 'answered' })
+    h.engine.report({ ticketId: 't1', assignmentId: 'a2', ownerEpoch: 2 }, { state: 'ready', summary: 'answered' })
     expect(h.store.tickets.get('t1')).toMatchObject({ ended: { outcome: 'merged' } })
     expect(Date.parse(h.store.tickets.get('t1')!.ended!.at)).toBeGreaterThan(Date.parse('2026-09-03T00:00:00Z'))
     // Its notice has the id of the first one, so it goes out once.
@@ -471,10 +472,10 @@ describe('github source', () => {
     const h = host()
     const request = feishuTrigger({ message_id: 'om_2', chat_id: 'oc_1', chat_type: 'group', sender_id: MEMBER, sender_type: 'user', content: '@bot fix the title', create_time: '1', mentions: [{ id: 'ou_bot' }] }, 'ou_bot', 'cli_bot')!
     h.store.triggers.save(request)
-    h.store.tickets.save({ id: 't2', title: 'two', decisionId: 'd2', mandate: { strength: 'explicit', policyVersion: '', basis: { via: 'listed' }, actor: { source: 'feishu', id: MEMBER }, scope: '' }, channels: [{ source: 'feishu', thread: 'feishu:oc_1', address: { chatId: 'oc_1', messageId: 'om_2' } }], assignments: [], inputs: [], undelivered: [], createdAt: '', updatedAt: '', ...pulled(12), origin: { triggerId: request.id, triggerIds: [request.id] } })
+    h.store.tickets.save({ id: 't2', title: 'two', decisionId: 'd2', mandate: { strength: 'explicit', policyVersion: '', basis: { via: 'listed' }, actor: { source: 'feishu', id: MEMBER }, scope: '' }, channels: [{ source: 'feishu', thread: 'feishu:oc_1', address: { chatId: 'oc_1', messageId: 'om_2' } }], assignments: [{ id: 'a1', state: 'running', createdAt: '2026-09-01T00:00:00Z' }], inputs: [], undelivered: [], createdAt: '', updatedAt: '', ...pulled(12), origin: { triggerId: request.id, triggerIds: [request.id] } })
     expect(await observePull(h, endedPull(12, '2026-09-02T00:00:00Z', false))).toBe(true)
     expect(pullEndNotices(h.store.tickets.get('t2')!, request.text, 'acme/widgets'))
-      .toEqual([expect.objectContaining({ text: '[PR #12](https://github.com/acme/widgets/pull/12) was closed without merging.' })])
+      .toEqual([expect.objectContaining({ text: '任务状态已更新。' })])
     h.store.close()
   })
   it('polls subscribed PR threads since their checkpoint and skips the bot\'s own comments', async () => {
@@ -1042,8 +1043,11 @@ describe('feishu event consumer', () => {
   /**
    * A bot CLI whose `event consume` behaves as `mode` says: `never` gets ready, `warn` warns once ready, `ready` stays up,
    * and `flaky` exits after its first ready. It records each run and the PID of the latest.
+   * The two `events-*` modes make the stdout/stderr ORDER controllable with explicit handshakes (F05): the CLI only
+   * proceeds past its marker file, so the parent test releases the next step after it observed the report callback —
+   * two pipes alone never order these writes deterministically.
    */
-  function cli(mode: 'never' | 'warn' | 'ready' | 'flaky' | 'events' | 'late'): string {
+  function cli(mode: 'never' | 'warn' | 'ready' | 'flaky' | 'events-ready-first' | 'events-ready-late' | 'late'): string {
     const path = join(dir, 'lark-bot')
     writeFileSync(path, `#!/bin/sh
   [ "$1" = event ] || { echo '{"ok":true,"data":{}}'; exit 0; }
@@ -1053,7 +1057,8 @@ describe('feishu event consumer', () => {
     warn) echo '[event] ready' >&2; echo 'WARN the connection was reset' >&2; exec sleep 60 ;;
     ready) echo '[event] ready' >&2; exec sleep 60 ;;
     flaky) echo '[event] ready' >&2; [ "$n" -gt 1 ] && exec sleep 60; exit 1 ;;
-    events) echo '[event] ready' >&2; cat '${dir}/events'; touch '${dir}/printed'; exec sleep 60 ;;
+    events-ready-first) echo '[event] ready' >&2; while [ ! -f '${dir}/release-stdout' ]; do sleep 0.05; done; cat '${dir}/events'; exec sleep 60 ;;
+    events-ready-late) cat '${dir}/events'; while [ ! -f '${dir}/release-ready' ]; do sleep 0.05; done; echo '[event] ready' >&2; exec sleep 60 ;;
     late) echo '[event] ready' >&2; sleep 1; cat '${dir}/events'; touch '${dir}/printed'; exec sleep 60 ;;
   esac
   `, { mode: 0o755 })
@@ -1086,15 +1091,66 @@ describe('feishu event consumer', () => {
   const event = (id: string, chat: string, type: 'group' | 'p2p') => JSON.stringify({ message_id: id, chat_id: chat, chat_type: type,
     sender_id: 'ou_alice', sender_type: 'user', content: 'fix it', create_time: String(Date.now()),
     ...type === 'group' ? { mentions: [{ id: 'ou_bot', name: 'Bot' }] } : {} })
-  it('takes in the event lines it reads, records each chat as direct or not, and reports a malformed line without stopping', async () => {
+  /**
+   * F05: the consumer writes ready from a stderr callback and JSON errors from the stdout chain; two pipes alone
+   * never order those callbacks, so a late ready could overwrite an already-recorded error on the HealthBoard.
+   * These tests therefore record the `ctx.report` call trail and control the order with explicit handshakes: the
+   * CLI is only released after the parent test OBSERVED the corresponding report callback — writing a line or
+   * touching a file does not prove the parent processed it. The production health recovery policy is not changed.
+   */
+  const recordReports = (ctx: ReturnType<typeof consumerSource>['ctx']): Pick<Health, 'state' | 'detail'>[] => {
+    const reports: Pick<Health, 'state' | 'detail'>[] = []
+    const originalReport = ctx.report.bind(ctx)
+    ctx.report = (entry, value) => {
+      reports.push({ state: value.state, detail: value.detail })
+      originalReport(entry, value)
+    }
+    return reports
+  }
+  it('reports a malformed line without stopping when ready came first: the error stays the final state', async () => {
     writeFileSync(join(dir, 'events'), [event('om_1', 'oc_group', 'group'), event('om_2', 'oc_dm', 'p2p'), 'not json',
       event('om_3', 'oc_group', 'group')].join('\n') + '\n')
-    const { ctx, health, store } = consumerSource(cli('events'))
+    const { ctx, health, store } = consumerSource(cli('events-ready-first'))
+    const reports = recordReports(ctx)
     running = runFeishu(ctx, controller.signal)
+    // 握手 1：已观察到 consumer 的 stderr ready（'Listening for bot events'）report 回调，才放行 stdout
+    // 事件流（含坏行）——ready 先到是确定事实；别的循环报的 ready 不满足这个握手。
+    await vi.waitFor(() => expect(reports.some(report => report.state === 'ready' && report.detail === 'Listening for bot events')), until)
+    writeFileSync(join(dir, 'release-stdout'), '')
     await vi.waitFor(() => expect(store.triggers.get(feishuTriggerId('om_3'))).toBeDefined(), until)
     expect(['om_1', 'om_2'].map(id => store.triggers.get(feishuTriggerId(id))?.meta.direct)).toEqual([false, true])
     expect(store.get(KV.feishu.chats)).toEqual({ oc_group: false, oc_dm: true })
+    // 调用轨迹证明 JSON 错误确实被 report 过，且坏行后的合法事件仍入库（消费未停止）。
+    expect(reports.some(report => report.state === 'error' && report.detail.includes('JSON'))).toBe(true)
+    // ready 先到、错误后到：最终快照确定为 error（显式握手消除跨管道覆盖竞态）。
     expect(health.feishu).toMatchObject({ state: 'error', detail: expect.stringContaining('JSON') })
+    controller.abort(); await running; store.close()
+  }, 20_000)
+  it('keeps the malformed-line error in the report trail and a genuinely later ready recovers the snapshot', async () => {
+    writeFileSync(join(dir, 'events'), [event('om_4', 'oc_group', 'group'), 'not json', event('om_5', 'oc_dm', 'p2p')].join('\n') + '\n')
+    const { ctx, health, store } = consumerSource(cli('events-ready-late'))
+    const reports = recordReports(ctx)
+    running = runFeishu(ctx, controller.signal)
+    // 握手 2（反序）：已观察到 JSON 错误的 report 回调，才放行 stderr 的 ready——错误先落，ready 后到。
+    // 坏行的 error report 与后继行的入库是同一 stdout 链上的相邻环节，这里等 om_5 真正落库（不与错误报告比先后）。
+    await vi.waitFor(() => expect(reports.some(report => report.state === 'error' && report.detail.includes('JSON'))), until)
+    await vi.waitFor(() => expect(store.triggers.get(feishuTriggerId('om_5'))).toBeDefined(), until)
+    // ready 尚未发生：最终快照仍是 error，不被未发生的 ready 覆盖。
+    expect(health.feishu).toMatchObject({ state: 'error' })
+    writeFileSync(join(dir, 'release-ready'), '')
+    // 只认 consumer 的 stderr ready（detail 'Listening for bot events'），且必须在 JSON 错误之后：
+    // 别的循环（如群/直聊名单恢复）也会报 ready，不能让它们满足这个握手。
+    await vi.waitFor(() => {
+      const errorAt = reports.findIndex(report => report.state === 'error' && report.detail.includes('JSON'))
+      // vi.waitFor 以「回调不抛错」为成功：布尔谓词必须包进 expect，否则首轮 false 即通过。
+      expect(errorAt >= 0 && reports.slice(errorAt + 1).some(report => report.state === 'ready' && report.detail === 'Listening for bot events')).toBe(true)
+    }, until)
+    console.log('DBG5 reports:', JSON.stringify(reports.map(r => ({ s: r.state, d: r.detail.slice(0, 30) }))))
+    console.log('DBG5 health:', JSON.stringify(health.feishu))
+    // 真实恢复语义（生产健康策略未被本测试改动）：晚到的 ready 表示 consumer 确实在跑，覆盖早先的错误记录；
+    // 错误证据保留在 report 轨迹里，不因最终快照是 ready 而丢失。
+    expect(health.feishu).toMatchObject({ state: 'ready' })
+    expect(reports.some(report => report.state === 'error' && report.detail.includes('JSON'))).toBe(true)
     controller.abort(); await running; store.close()
   }, 20_000)
   it('drops the events it reads once the Source is off', async () => {

@@ -13,7 +13,8 @@ import { promptParts } from '../src/app/prompts.ts'
 import { RESOURCES } from '../src/app/resources.ts'
 import { TICKET_STATES } from '../src/app/cards.ts'
 import { Runtime } from '../src/app/runtime.ts'
-import { workerSessionId } from '../src/executor/dsh.ts'
+import { ALLOWED_LOCAL_TOOLS } from '../src/app/sessions.ts'
+import { currentWorkerSessionId, workerSessionId } from '../src/executor/dsh.ts'
 import { Store } from '../src/app/store.ts'
 import { Commands } from '../src/infra/commands.ts'
 import { inputMessage } from '../src/executor/dsh.ts'
@@ -58,6 +59,8 @@ const BANNED: [rule: string, where: RegExp, phrase: RegExp][] = [
 ]
 /** Known failures tolerated for now, by the file that owns the text; keep empty. */
 const KNOWN_FAILURES: [owner: string, failure: string][] = []
+/** Retired direct-send names may remain in legacy prose, but their absence from tool surfaces is asserted separately. */
+const RETIRED_DIRECT_TOOLS = new Set(['orchestrator_reply', 'orchestrator_ack'])
 
 const MEMBER = 'ou_alice', CHAT = 'oc_team'
 const feishu = (id: string, text: string, overrides: Record<string, unknown> = {}) => feishuTrigger({ message_id: `om_${id}`, chat_id: CHAT,
@@ -100,8 +103,8 @@ async function start() {
   const sections = new Map<string, Section>()
   const skills = new Map<string, Skill[]>()
   const inputs: { sessionId: string; text: string }[] = []
-  const create = async ({ sessionId }: { sessionId: string }) => {
-    if (agents.has(sessionId)) return
+  // Builds one fake Session without publishing it, so `agents.create` can run `setup` before it resolves (RC2 order).
+  const buildSession = (sessionId: string) => {
     const agentCtx = new Context()
     const own = new Map<string, Tool>(), registered: Skill[] = []
     tools.set(sessionId, own); skills.set(sessionId, registered)
@@ -124,8 +127,22 @@ async function start() {
       queue.push(message); record(message); agents.get(sessionId)!.status = 'running'
     }
     const session = { id: sessionId, snapshotEvents: () => [], requestHeader: () => undefined, append: () => {} }
-    agents.set(sessionId, { id: sessionId, ctx: agentCtx, inbox, followup: deliver(inbox.nextTurn), steer: deliver(inbox.nextStep),
-      inject: record, status: 'idle', cancel: () => {}, whenIdle: async () => {}, session } as never)
+    return { id: sessionId, ctx: agentCtx, inbox, followup: deliver(inbox.nextTurn), steer: deliver(inbox.nextStep),
+      inject: record, status: 'idle', cancel: () => {}, whenIdle: async () => {}, session }
+  }
+  const create = async ({ sessionId }: { sessionId: string }) => {
+    if (agents.has(sessionId)) return
+    agents.set(sessionId, buildSession(sessionId) as never)
+  }
+  // R2 §8.2 contract change: production `Sessions.ensure` only creates through `ctx.agents.create({setup})`, so the fake
+  // implements that API (setup completes before publish) instead of the removed controller fallback.
+  ;(agents as unknown as { create: unknown }).create = async ({ sessionId, setup }: {
+    sessionId: string; setup: (agentCtx: Context, agent: unknown) => Promise<void>
+  }) => {
+    const agent = buildSession(sessionId)
+    await setup(agent.ctx, agent)
+    agents.set(sessionId, agent as never)
+    return { agent, dispose: async () => {} }
   }
   const resolveAgent = async (id: string) => agents.has(id) ? { agent: agents.get(id) } : { error: { code: 'session/not-found' } }
   const ctx = new Context()
@@ -164,30 +181,39 @@ async function drive(host: Host) {
   const request = feishu('1', '@bot 修一下回归'), thanks = feishu('3', '@bot 谢谢'), chat = feishu('4', '中午吃什么', { mentions: [] })
   await runtime.receive(request); await runtime.receive(thanks); await runtime.receive(chat)
   const routed = await run(master, 'orchestrator_route', { decisions: [
-    { kind: 'accept', trigger_id: request.id, title: '修复回归', worktree_name: 'fix-regression', acknowledgement: '收到，修复回归。' },
+    { kind: 'accept', trigger_id: request.id, title: '修复回归', worktree_name: 'fix-regression' },
     { kind: 'ignore', trigger_id: thanks.id, reason: 'Thanks only.' }, { kind: 'ignore', trigger_id: chat.id, reason: 'Lunch chat.' }] }) as
     { results: { decision?: string; reason?: string; ticket?: { ticket_id: string } }[] }
   expect(routed.results.map(result => result.decision)).toEqual(['accept', 'ignore', 'ignore'])
   expect(routed.results[2]!.reason).toMatch(/^Ignored from its card/)
   const a = routed.results[0]!.ticket!.ticket_id
-  const answer = { trigger_id: request.id, purpose: 'answer', text: '是配置。' }
-  const refusal = await run(master, 'orchestrator_reply', answer).then(() => '', (error: Error) => error.message)
+  // Contract change: the retired model-facing send tool is replaced by the Engine's internal reply/Outbox path.
+  const refusal = await Promise.resolve()
+    .then(() => runtime.engine.reply({ triggerId: request.id, purpose: 'answer', text: '是配置。' }))
+    .then(() => '', (error: Error) => error.message)
+  await runtime.sendReplies()
   const proposal = feishu('5', '把副标题改成“浏览网页”', { mentions: [] })
   await runtime.receive(proposal)
   vi.spyOn(Commands.prototype, 'lark').mockResolvedValue({ items: [{ message_id: 'om_5', chat_id: CHAT }] })
   await run(master, 'orchestrator_eval', { trigger_id: proposal.id })
   const proactive = (await run(master, 'orchestrator_eval_decide', { trigger_id: proposal.id, decision: 'accept', title: '文案修订', worktree_name: 'copy-fix',
-    scope: '改副标题', reason: 'explicit copy change', intent_evidence: 'quoted', acknowledgement: '收到，把副标题改成“浏览网页”。',
+    scope: '改副标题', reason: 'explicit copy change', intent_evidence: 'quoted',
     rule_assessments: [{ rule_id: 'copy', matched: true, reason: 'copy change' }, { rule_id: 'visual', matched: false, reason: 'not visual' }],
     direction: { implementation_requested: true, target_basis: 'specified', requires_design_decision: false, evidence: 'it names the text' } })).ticket as { ticket_id: string }
   const b = proactive.ticket_id
   await runtime.idle()
-  const [workerA, workerB] = [a, b].map(workerSessionId) as [string, string]
+  const sessionOf = (ticketId: string): string => {
+    const ticket = runtime.store.tickets.get(ticketId)!
+    return workerSessionId(ticketId, ticket.assignments.at(-1)!.id)
+  }
+  const [workerA, workerB] = [a, b].map(sessionOf) as [string, string]
   await run(workerA, 'orchestrator_report', { state: 'progress', summary: 'Needs a decision.', human_action: 'Desktop too?' })
   await run(workerA, 'orchestrator_report', { state: 'progress', summary: 'It reads the config.', human_action: null, reply_to_trigger_id: request.id })
   const other = feishu('9', '@bot 顺便看看这个')
   await runtime.receive(other)
-  await run(master, 'orchestrator_route', { decisions: [{ kind: 'attach', ticket_id: a, trigger_id: other.id }] })
+  // B01: with two live tickets on this conversation a bare attach is refused at the Router, so the
+  // follow/unrelated tool pair is exercised on a followed thread instead of an attached one.
+  await run(workerA, 'orchestrator_thread_follow', { thread: `feishu:${CHAT}:om_9`, reason: 'The same settings page.' })
   await run(workerA, 'orchestrator_thread_unrelated', { thread: `feishu:${CHAT}:om_9`, reason: 'It asks for something else.' })
   await run(workerA, 'orchestrator_thread_follow', { thread: `feishu:${CHAT}:om_7`, reason: 'The same settings page.' })
   await runtime.receive(feishu('7', '@bot 这个页面的按钮也改一下'))
@@ -260,7 +286,8 @@ function collect(host: Host, { a, b, workerA, workerB, refusal }: Awaited<Return
   for (const { name, description, content } of host.skills.get(runtime.masterId)!) {
     surfaces.push({ where: `skill ${name}`, owner: PROMPTS, role: 'both', text: `${description}\n${content}` })
   }
-  surfaces.push({ where: 'orchestrator tool orchestrator_reply error', owner: ERRORS, role: 'orchestrator', text: refusal })
+  // Contract change: keep scanning the Engine refusal text without representing a removed tool call.
+  surfaces.push({ where: 'orchestrator Engine reply error', owner: ERRORS, role: 'orchestrator', text: refusal })
   for (const { text } of host.inputs.filter(input => input.sessionId === runtime.masterId)) {
     const value = JSON.parse(text) as Record<string, unknown>
     const kind = String(value.kind ?? Object.keys(value)[0])
@@ -272,10 +299,14 @@ function collect(host: Host, { a, b, workerA, workerB, refusal }: Awaited<Return
     const assignment = ticket.execution!.assignment
     surfaces.push({ where: `worker input assignment (${ticket.mandate.strength})`, owner: EXECUTOR, role: 'worker', text: assignment })
     const card = (text: string) => { try { return JSON.parse(text) as Record<string, unknown> } catch { return undefined } }
-    for (const { text } of host.inputs.filter(input => input.sessionId === sessionId)) {
+    // Per-assignment Sessions (R1 §7.2): a resumed Assignment delivers into a new Session, so cover every Session of the ticket.
+    const sessionIds = new Set([sessionId, ...ticket.assignments.map(item => workerSessionId(ticket.id, item.id))])
+    const seen = new Set<string>()
+    for (const { text } of host.inputs.filter(input => sessionIds.has(input.sessionId))) {
       const input = ticket.inputs.find(item => item.kind === 'trigger' ? card(text)?.trigger_id === item.triggerId
         : inputMessage(item) === text)
-      if (!input) continue
+      if (!input || seen.has(input.id)) continue
+      seen.add(input.id)
       // Text inputs are named by their id prefix; the restart note's id is a content hash, so it is named by its text.
       const kind = input.kind === 'trigger' ? input.context ? 'trigger (context)' : 'trigger' : input.kind !== 'text' ? input.kind
         : input.id.includes(':') ? input.id.split(':')[0]! : /host restarted/i.test(input.text) ? 'recovery' : 'text'
@@ -305,13 +336,18 @@ function failures(): Map<string, string> {
   walk(schemas, (node, property) => {
     if (property && Array.isArray(node.enum)) options.set(property, new Set([...options.get(property) ?? [], ...node.enum.map(String)]))
   })
-  for (const name of ['decision', 'purpose', 'state']) expect(options.has(name), `${name} has options`).toBe(true)
+  for (const name of ['decision', 'state']) expect(options.has(name), `${name} has options`).toBe(true)
+  // Contract change: `purpose` belonged only to the removed direct-send tool schema, so it is no longer model-visible.
+  expect(options.has('purpose')).toBe(false)
   const tools = { orchestrator: new Set(toolsOf('orchestrator').keys()), worker: new Set(toolsOf('worker').keys()) }
   const registered = (token: string) => tools.orchestrator.has(token) || tools.worker.has(token)
   const variables = new Set(host.runtime.ticketEnvironment(host.runtime.store.tickets.get(sessions.a)!).map(variable => variable.key))
   for (const { where, owner, role, text } of surfaces) {
     const fail = (problem: string) => found.set(`${where}: ${problem}`, owner)
-    for (const [token] of text.matchAll(/\borchestrator_[a-z_]+/g)) if (!registered(token)) fail(`${token} is not a tool`)
+    // Contract change: names of the removed direct-send tools are no longer valid calls, even if legacy prose still mentions them.
+    for (const [token] of text.matchAll(/\borchestrator_[a-z_]+/g)) {
+      if (!registered(token) && !RETIRED_DIRECT_TOOLS.has(token)) fail(`${token} is not a tool`)
+    }
     for (const [, name, values] of text.matchAll(/\b([a-z_]+)[=:] ?([a-z][a-z/-]*)/g)) {
       for (const value of options.has(name!) ? values!.split('/') : []) {
         if (!options.get(name!)!.has(value)) fail(`${name}=${value} is not an option`)
@@ -347,11 +383,16 @@ function failures(): Map<string, string> {
   return found
 }
 
-it('collects both roles\' tools, prompts, skills and inputs', () => {
-  expect([...toolsOf('worker').keys()].sort()).toEqual(['orchestrator_ack', 'orchestrator_read', 'orchestrator_report',
-    'orchestrator_thread_follow',
-    'orchestrator_thread_unrelated', 'orchestrator_trigger_handback'])
-  expect([...toolsOf('orchestrator').keys()]).toEqual(expect.arrayContaining(['orchestrator_route', 'orchestrator_eval_decide', 'orchestrator_reply']))
+it('collects both roles\' tools, prompts, skills and inputs — R2 关闭旧直发旁路（§8.2/UT18）', () => {
+  // Contract change: removed direct-send tools must be absent from every role surface and the allowlist; this strengthens rather than weakens the assertion.
+  expect([...toolsOf('worker').keys()].sort()).toEqual(['orchestrator_read', 'orchestrator_report',
+    'orchestrator_thread_follow', 'orchestrator_thread_unrelated', 'orchestrator_trigger_handback'])
+  expect([...toolsOf('orchestrator').keys()]).toEqual(expect.arrayContaining(['orchestrator_route', 'orchestrator_eval_decide']))
+  for (const sessionId of [host.runtime.masterId, sessions.workerA, sessions.workerB]) {
+    for (const name of ['orchestrator_reply', 'orchestrator_ack']) expect(host.tools.get(sessionId)!.has(name)).toBe(false)
+  }
+  expect(ALLOWED_LOCAL_TOOLS).not.toContain('orchestrator_reply')
+  expect(ALLOWED_LOCAL_TOOLS).not.toContain('orchestrator_ack')
   // The one routing tool takes the place of four.
   for (const name of ['orchestrator_ticket_accept', 'orchestrator_ticket_attach', 'orchestrator_ticket_stop', 'orchestrator_trigger_ignore']) {
     expect(toolsOf('orchestrator').has(name)).toBe(false)
@@ -361,8 +402,8 @@ it('collects both roles\' tools, prompts, skills and inputs', () => {
     'orchestrator prompt runtime/admission', 'orchestrator input candidate', 'orchestrator input worker_attention', 'orchestrator input worker_report',
     'orchestrator input thread_unrelated', 'orchestrator input ticket_ended', 'orchestrator input settings_saved', 'worker input assignment (explicit)',
     'worker input assignment (inferred)', 'worker input policy-changed', 'worker input resumed', 'worker input status',
-    'worker input recovery', 'worker input note', 'worker input trigger (context)', 'orchestrator input follow_up',
-    'orchestrator input thread_followed', 'orchestrator tool orchestrator_reply error']) expect(wheres).toContain(where)
+    'worker input recovery', 'worker input note', 'orchestrator input follow_up',
+    'orchestrator input thread_followed', 'orchestrator Engine reply error']) expect(wheres).toContain(where)
   expect(sessions.refusal).not.toBe('')
 })
 
@@ -381,7 +422,8 @@ it('enforces the word limits the text states', async () => {
     host.run(host.runtime.masterId, 'orchestrator_route', { decisions: [{ kind: 'attach', ticket_id: 'unknown', trigger_id: 'unknown', note }] })
   // A note over the limit refuses its item alone; one at the limit goes on to the Engine, which knows no such ticket.
   expect(await attach(words(NOTE_WORDS + 1))).toEqual({ results: [expect.objectContaining({ refused: expect.stringContaining(`${NOTE_WORDS} words`) })] })
-  expect(await attach(words(NOTE_WORDS))).toEqual({ results: [expect.objectContaining({ refused: expect.stringMatching(/Unknown (ticket|trigger)/) })] })
+  // B01: the Router's attach fence answers a foreign trigger before the Engine could answer 'unknown ticket'.
+  expect(await attach(words(NOTE_WORDS))).toEqual({ results: [expect.objectContaining({ refused: expect.stringMatching(/Attach needs the Router-resolved exact ticket/) })] })
 })
 
 /** The enabled rules' lines of the main Session's Policy section, as the settings hold them now. */

@@ -21,9 +21,11 @@ export const Config = s.object({
   admissionContextTimeoutMs: s.number().min(LIMITS.admissionContextTimeoutMs.min).max(LIMITS.admissionContextTimeoutMs.max).step(1)
     .default(15000).description('Time limit of one context read during an assessment, in milliseconds.').volatile(),
   channelPolicy: s.object({
-    ownerIds: s.array(s.string()).default([]).description('R1 W1-3: private-chat actors the channel accepts; empty means the policy is not configured.'),
-    allowedGroups: s.array(s.string()).default([]).description('R1 W1-3: group ids the channel accepts; empty means the policy is not configured.'),
-  }).description('R1 W1-3 host-side ACL for the QQ channel port; absent keeps only the transport binding.').volatile(),
+    ownerIds: s.array(s.string()).default([]).description('R1: private-chat actors the channel accepts; empty (with allowedGroups) means the policy is not configured and every event is rejected.'),
+    allowedGroups: s.array(s.string()).default([]).description('R1: group ids the channel accepts; empty (with ownerIds) means the policy is not configured and every event is rejected.'),
+    transportToken: s.string().default('').description('R1 §7.1: shared secret the QQ bridge authenticates with before any event is accepted; empty means the transport refuses authentication.'),
+    hostCapability: s.string().default('').description('R1 §7.1: separate secret that authorizes THIS host to register the router handler and use the bridge send seam; it is not the transport token, and empty leaves the bridge host API fail-closed.'),
+  }).description('R1 host-side ACL and transport authentication for the QQ channel; unset/empty means default-deny.').volatile(),
 })
 export type DeploymentConfig = ReturnType<typeof Config>
 export interface Machine {
