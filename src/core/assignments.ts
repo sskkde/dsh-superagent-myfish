@@ -36,6 +36,11 @@ export interface WorkerReport {
   artifacts?: { relative_name: string; mime: string }[]
   /** Effects the executor could not verify (R3 §3.1): a handoff carries them as facts; no owner may redo them blindly. */
   unresolvedEffectIds?: string[]
+  /**
+   * A7: the same effects in binding form — exact `{tool, argsDigest}` pairs. A later owner's matching tool call is
+   * refused by the guard BEFORE any dispatch; the binding's own owner may still verify its own call.
+   */
+  unresolvedEffectBindings?: { tool: string; argsDigest: string }[]
 }
 const RECOVERY_NOTE = 'The host restarted during this ticket. Inspect the current worktree, git history and GitHub state before continuing. Do not repeat an already completed external operation. Finish the original assignment and report its status.'
 
@@ -200,6 +205,10 @@ export class Assignments extends EnginePart {
     if (report.inputWatermark !== undefined && !ticket.inputs.some(input => input.id === report.inputWatermark)) {
       throw new Error('UNKNOWN_INPUT_WATERMARK')
     }
+    // Unresolved effects are durable at the report level, so a progress report without a document still carries them
+    // across a handoff or restart (R3 §3.1): they are facts to verify, never a re-run authorization. A7: their binding
+    // form is validated here — a well-formed `{tool, argsDigest}` pair only, deduplicated.
+    const unresolvedEffects = report.unresolvedEffectIds === undefined ? undefined : [...new Set(report.unresolvedEffectIds.filter(id => typeof id === 'string' && id !== ''))]
     let document: NonNullable<Assignment['report']>['document'] | undefined
     if (report.documentBody !== undefined) {
       if (Buffer.byteLength(report.documentBody, 'utf8') > 262144) throw new Error('DOCUMENT_TOO_LARGE')
@@ -213,14 +222,27 @@ export class Assignments extends EnginePart {
         names.add(artifact.relative_name)
         return { relative_name: artifact.relative_name, mime: artifact.mime }
       })
-      document = { kind, body: report.documentBody, artifacts }
+      document = { kind, body: report.documentBody, artifacts,
+        // A8: the TaskDocument DTO fields knowable at report time — a stable id, the finite outcome word, the origin
+        // lineage, and the report's own unresolved-effect facts (artifact_ids are assigned at sealing time).
+        document_id: key('document', ticket.id, assignment.id, String(revision)),
+        execution_outcome: report.state, source_refs: [{ id: ticket.origin.triggerId, generation: 1 }],
+        ...(unresolvedEffects?.length ? { unresolved_effect_ids: unresolvedEffects } : {}) }
     }
-    // Unresolved effects are durable at the report level, so a progress report without a document still carries them
-    // across a handoff or restart (R3 §3.1): they are facts to verify, never a re-run authorization.
-    const unresolvedEffects = report.unresolvedEffectIds === undefined ? undefined : [...new Set(report.unresolvedEffectIds.filter(id => typeof id === 'string' && id !== ''))]
+    // A7: the unresolved effects' binding form is validated here — a well-formed `{tool, argsDigest}` pair only, deduplicated.
+    const seenBindings = new Set<string>()
+    const unresolvedBindings = report.unresolvedEffectBindings?.filter(binding => {
+      if (typeof binding?.tool !== 'string' || binding.tool.trim() === '' || binding.tool.length > 100
+        || typeof binding?.argsDigest !== 'string' || !/^[0-9a-f]{8,128}$/.test(binding.argsDigest)) return false
+      const identity = `${binding.tool}:${binding.argsDigest}`
+      if (seenBindings.has(identity)) return false
+      seenBindings.add(identity)
+      return true
+    })
     assignment.report = { state: report.state, summary: report.summary, at, revision,
       ...(report.inputWatermark !== undefined ? { watermark: report.inputWatermark } : {}),
-      ...(unresolvedEffects?.length ? { unresolvedEffects } : {}), ...(document ? { document } : {}) }
+      ...(unresolvedEffects?.length ? { unresolvedEffects } : {}),
+      ...(unresolvedBindings?.length ? { unresolvedBindings } : {}), ...(document ? { document } : {}) }
     ticket.updatedAt = at
     this.bumpLedger(ticket)
     if (report.answers && !ticket.answers?.includes(report.answers)) ticket.answers = [...ticket.answers ?? [], report.answers]

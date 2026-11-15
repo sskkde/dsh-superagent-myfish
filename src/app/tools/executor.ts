@@ -90,6 +90,11 @@ export function executorTools(host: ExecutorToolsHost, ticket: Ticket, execution
           .describe('Controlled artifacts of this ticket\'s workspace to seal with the document; names are validated and denied lists enforced at sealing.'),
         unresolved_effect_ids: z.array(z.string().min(1).max(400)).max(64).optional()
           .describe('Effects you could not verify (R3): a handoff carries them as facts; no owner may redo them blindly.'),
+        unresolved_effect_bindings: z.array(z.object({
+          tool: z.string().min(1).max(100).describe('The tool name whose effect you could not verify.'),
+          args_digest: z.string().regex(/^[0-9a-f]{8,128}$/).describe('The sha256 digest of the exact arguments you sent.'),
+        }).strict()).max(64).optional()
+          .describe('Machine-enforced form of the same effects: a later owner matching this call is refused; verify, never redo.'),
       }).strict(),
       execute: async (args, signal) => {
         if (execution === undefined) throw new Error('This worker session has no trusted ExecutionRef; reporting is unavailable')
@@ -108,7 +113,9 @@ export function executorTools(host: ExecutorToolsHost, ticket: Ticket, execution
             ...(args.document_body !== undefined ? { documentBody: args.document_body } : {}),
             ...(args.document_kind !== undefined ? { documentKind: args.document_kind } : {}),
             ...(args.artifacts !== undefined ? { artifacts: args.artifacts } : {}),
-            ...(args.unresolved_effect_ids !== undefined ? { unresolvedEffectIds: args.unresolved_effect_ids } : {}) }
+            ...(args.unresolved_effect_ids !== undefined ? { unresolvedEffectIds: args.unresolved_effect_ids } : {}),
+            ...(args.unresolved_effect_bindings !== undefined
+              ? { unresolvedEffectBindings: args.unresolved_effect_bindings.map(binding => ({ tool: binding.tool, argsDigest: binding.args_digest })) } : {}) }
           const updated = host.engine.report(execution, report)
           const relay = reportRelay(updated, report)
           if (relay) host.sessions.relay(relay.id, relay.text)

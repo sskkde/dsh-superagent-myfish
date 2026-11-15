@@ -22,12 +22,31 @@ export type ReplyRequest =
  */
 export type DialogueStatus = 'queued' | 'running' | 'waiting' | 'blocked' | 'ready' | 'done' | 'failed' | 'cancelled'
 export type DialogueNextAction = 'wait' | 'reply' | 'approve' | 'none'
+/**
+ * R3 交接 A3 — the contract's full closed task-notice vocabulary (接口契约 §DialogueRequest kind=task_notice):
+ * `noticeKind` follows the D15 mapping (ack=开始；needs_input/approval=需要用户决定；important_exception=失败/取消/
+ * unknown/交付受阻；terminal=任务终态/文档就绪), `executionState` is the eight-state READ-ONLY projection of the one
+ * ticket ledger (never a second state machine), and `publicationState`/`deliveryState` carry the Artifact publication
+ * and Outbox six-state facts. None of them can hold a task fact.
+ */
+export type DialogueNoticeKind = 'ack' | 'needs_input' | 'approval' | 'important_exception' | 'terminal'
+export type DialogueExecutionState = 'queued' | 'running' | 'waiting_input' | 'waiting_approval' | 'completed' | 'failed' | 'cancelled' | 'unknown'
+export type DialoguePublicationState = 'pending' | 'ready' | 'failed' | 'revoked'
+export type DialogueDeliveryState = 'queued' | 'sending' | 'sent' | 'unknown' | 'failed' | 'superseded' | 'none'
 export type DialogueFinal =
   | { readonly kind: 'chat'; readonly text: string }
   | {
     readonly kind: 'task_notice'
     readonly ticketId: string
     readonly status: DialogueStatus
+    /** The D15 notice kind (contract `notice_kind`). */
+    readonly noticeKind: DialogueNoticeKind
+    /** The read-only ledger projection (contract `execution_state`). */
+    readonly executionState: DialogueExecutionState
+    /** The Artifact publication state of the referenced document, when the notice names one (contract `publication_state`). */
+    readonly publicationState?: DialoguePublicationState
+    /** The one Outbox's six-state delivery fact for the referenced intent, or `none` (contract `delivery_state`). */
+    readonly deliveryState?: DialogueDeliveryState
     /** Approved neutral file locator: a safe relative path, never prose. */
     readonly file?: string
     readonly nextAction?: DialogueNextAction
@@ -36,13 +55,45 @@ export type DialogueFinal =
 /** The closed status vocabulary a task notice may report; anything else is a task fact in disguise. */
 export const DIALOGUE_STATUSES: readonly DialogueStatus[] = ['queued', 'running', 'waiting', 'blocked', 'ready', 'done', 'failed', 'cancelled']
 export const DIALOGUE_NEXT_ACTIONS: readonly DialogueNextAction[] = ['wait', 'reply', 'approve', 'none']
+export const DIALOGUE_NOTICE_KINDS: readonly DialogueNoticeKind[] = ['ack', 'needs_input', 'approval', 'important_exception', 'terminal']
+export const DIALOGUE_EXECUTION_STATES: readonly DialogueExecutionState[] = ['queued', 'running', 'waiting_input', 'waiting_approval', 'completed', 'failed', 'cancelled', 'unknown']
+export const DIALOGUE_PUBLICATION_STATES: readonly DialoguePublicationState[] = ['pending', 'ready', 'failed', 'revoked']
+export const DIALOGUE_DELIVERY_STATES: readonly DialogueDeliveryState[] = ['queued', 'sending', 'sent', 'unknown', 'failed', 'superseded', 'none']
 /** Safe relative locator: no spaces/colons/quotes, so a conclusion cannot be smuggled through the file field. */
 export const DIALOGUE_FILE_PATTERN = /^[A-Za-z0-9][A-Za-z0-9._/-]{0,119}$/
 /** Size bound of a Dialogue chat turn: the closed schema's own teeth, beyond which the Router refuses instead of sending. */
 export const DIALOGUE_TEXT_MAX = 2000
 
+/**
+ * A3 — the deterministic READ-ONLY projection of the one ticket ledger onto the contract's eight `execution_state`
+ * values. This is a display mapping, not a second state machine: it reads the ticket's ended outcome and its latest
+ * report, and never invents a state the ledger cannot prove (`unknown` stays in the vocabulary for upstream callers;
+ * this projection never emits it). `attention` or a `blocked` report is a person's decision to make (`waiting_approval`),
+ * a `waiting` report asks for input, a live ticket that runs runs, and everything else that has not started waits.
+ */
+export function executionStateProjection(ticket: Pick<Ticket, 'ended' | 'assignments' | 'attention'>): DialogueExecutionState {
+  const outcome = ticket.ended?.outcome
+  if (outcome !== undefined) return outcome === 'stopped' || outcome === 'dropped' ? 'cancelled' : 'completed'
+  const report = ticket.assignments.at(-1)?.report
+  if (ticket.attention !== undefined || report?.state === 'blocked') return 'waiting_approval'
+  if (report?.state === 'failed') return 'failed'
+  if (report?.state === 'waiting') return 'waiting_input'
+  return ticket.assignments.some(assignment => assignment.state === 'running') ? 'running' : 'queued'
+}
+
+/**
+ * A3 — the D15 notice kind of a projected state: a start is an `ack`, a person-decision state is `needs_input`, and
+ * every terminal or obstructed state is `terminal` or `important_exception` (失败/取消/unknown/交付受阻).
+ */
+export function noticeKindOfState(state: DialogueExecutionState, documentReady = false): DialogueNoticeKind {
+  if (documentReady || state === 'completed' || state === 'cancelled') return 'terminal'
+  if (state === 'failed') return 'important_exception'
+  if (state === 'waiting_input' || state === 'waiting_approval') return 'needs_input'
+  return 'ack'
+}
+
 /** Field names a task notice may carry, and the only keys a chat turn may carry. */
-export const DIALOGUE_NOTICE_KEYS = ['kind', 'ticketId', 'status', 'file', 'nextAction'] as const
+export const DIALOGUE_NOTICE_KEYS = ['kind', 'ticketId', 'status', 'noticeKind', 'executionState', 'publicationState', 'deliveryState', 'file', 'nextAction'] as const
 export const DIALOGUE_CHAT_KEYS = ['kind', 'text'] as const
 
 /**
@@ -67,6 +118,22 @@ export function validateDialogueFinal(value: unknown): { ok: true; value: Dialog
     if (typeof record.status !== 'string' || !(DIALOGUE_STATUSES as readonly string[]).includes(record.status)) {
       return { ok: false, code: 'DIALOGUE_NOTICE_WITHOUT_STATUS' }
     }
+    // A3: the contract's own fields. notice_kind and execution_state are required — a notice that cannot name the D15
+    // kind or the ledger projection is not a notice the Router can safely render.
+    if (typeof record.noticeKind !== 'string' || !(DIALOGUE_NOTICE_KINDS as readonly string[]).includes(record.noticeKind)) {
+      return { ok: false, code: 'DIALOGUE_NOTICE_WITHOUT_KIND' }
+    }
+    if (typeof record.executionState !== 'string' || !(DIALOGUE_EXECUTION_STATES as readonly string[]).includes(record.executionState)) {
+      return { ok: false, code: 'DIALOGUE_NOTICE_WITHOUT_EXECUTION_STATE' }
+    }
+    if (record.publicationState !== undefined
+      && (typeof record.publicationState !== 'string' || !(DIALOGUE_PUBLICATION_STATES as readonly string[]).includes(record.publicationState))) {
+      return { ok: false, code: 'DIALOGUE_NOTICE_BAD_PUBLICATION_STATE' }
+    }
+    if (record.deliveryState !== undefined
+      && (typeof record.deliveryState !== 'string' || !(DIALOGUE_DELIVERY_STATES as readonly string[]).includes(record.deliveryState))) {
+      return { ok: false, code: 'DIALOGUE_NOTICE_BAD_DELIVERY_STATE' }
+    }
     if (record.file !== undefined) {
       if (typeof record.file !== 'string' || !DIALOGUE_FILE_PATTERN.test(record.file) || record.file.includes('..')) {
         return { ok: false, code: 'DIALOGUE_NOTICE_BAD_FILE' }
@@ -81,6 +148,9 @@ export function validateDialogueFinal(value: unknown): { ok: true; value: Dialog
       ok: true,
       value: Object.freeze({
         kind: 'task_notice', ticketId: record.ticketId, status: record.status as DialogueStatus,
+        noticeKind: record.noticeKind as DialogueNoticeKind, executionState: record.executionState as DialogueExecutionState,
+        ...(record.publicationState === undefined ? {} : { publicationState: record.publicationState as DialoguePublicationState }),
+        ...(record.deliveryState === undefined ? {} : { deliveryState: record.deliveryState as DialogueDeliveryState }),
         ...(record.file === undefined ? {} : { file: record.file as string }),
         ...(record.nextAction === undefined ? {} : { nextAction: record.nextAction as DialogueNextAction }),
       }),

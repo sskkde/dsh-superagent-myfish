@@ -74,7 +74,7 @@ function rig(overrides: Partial<Pick<Rig, 'limits' | 'authorized'>> = {}): Rig {
   const host: ArtifactsHost = {
     store, effects, stateDir, now: () => new Date().toISOString(),
     workspaceOf: () => workspace,
-    limits: () => rigR.limits,
+    limitsOf: () => rigR.limits,
     authorizationHolds: () => rigR.authorized,
     onPublished: info => { rigR.published.push(info) },
   }

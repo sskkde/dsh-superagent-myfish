@@ -192,7 +192,7 @@ if (fault === 'artifact_ready_pending' || fault === 'artifact_attempt_prepared' 
   const artifactEffects = { enqueue: () => {}, cancel: () => {}, idle: async () => {},
     handle: (_kind: string, run: (payload: never) => Promise<void>) => { publishHandler = run as never } }
   const artifacts = new Artifacts({ store, effects: artifactEffects as never, stateDir, now: () => new Date().toISOString(),
-    workspaceOf: () => ticketNow.execution?.directory ?? '', limits: () => ({ maxFilesPerTask: 32, maxTaskBytes: 52_428_800, archiveQuotaBytes: 1_073_741_824 }),
+    workspaceOf: () => ticketNow.execution?.directory ?? '', limitsOf: () => ({ maxFilesPerTask: 32, maxTaskBytes: 52_428_800, archiveQuotaBytes: 1_073_741_824 }),
     authorizationHolds: () => true, onPublished: () => {} })
   if (publishHandler === undefined) { console.error('NO_PUBLISH_HANDLER'); process.exit(7) }
   await publishHandler({ ticketId, assignmentId: assignmentNow.id, mode: 'report' })

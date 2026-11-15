@@ -14,6 +14,18 @@ const toTaskChannel = (channel: OutboundMessage['channel'], task: OutboundMessag
 /** The initial bounded retry total for one artifact intent (R3 §3.4): only provably-not-submitted attempts consume it. */
 export const MAX_ARTIFACT_ATTEMPTS = 2
 
+/**
+ * R3 交接 A2 — the trusted evidence a verification exit may act on. `file_action_ack` is a MATCHING trusted
+ * confirmation (a verified file action with a real non-empty file_id, obtained by a text `get_msg` or a file_id
+ * recheck); `stop_verification` is a human's decision to stop verifying, which never washes the unknown state.
+ */
+export type DeliveryEvidence =
+  | { kind: 'file_action_ack'; fileId: string; messageId?: string; verifiedVia: 'get_msg' | 'file_id_recheck'; attemptId?: string }
+  | { kind: 'stop_verification'; reason: string }
+
+/** A reconcile outcome: the unknown became a confirmed send, the verification stopped, or the evidence refused. */
+export type ReconcileResult = { ok: true; outcome: 'sent' | 'verification_stopped' } | { ok: false; code: string }
+
 export interface OutboxHost {
   readonly store: Pick<Store, 'atomic' | 'receipts' | 'deliveries' | 'tickets' | 'triggers'>
   readonly effects: Pick<Effects, 'enqueue' | 'cancel' | 'handle' | 'idle'>
@@ -63,6 +75,82 @@ export class Outbox implements OutboxPort {
     store.atomic(() => { if (store.receipts.add(message)) effects.enqueue('reply', message.id, {}) })
   }
   status(id: string): ReplyStatus | undefined { return this.host.store.receipts.get(id)?.status }
+  /**
+   * A8 — the contract's six-state delivery view of ONE intent (`OutboxState`), with its attempt facts: the query face
+   * over the same durable ledger the submit path writes. Read-only; an unknown intent is `undefined`.
+   */
+  deliveryStatus(intentId: string): { state: 'queued' | 'sending' | 'sent' | 'unknown' | 'failed' | 'superseded' | 'none'; attempts: number; may_have_submitted: boolean;
+    updated_at?: string; channel_confirmation?: { level: string; channel_message_id?: string }; verification_stopped?: { at: string; reason: string };
+    attempts_detail?: import('./store.ts').SendAttemptDetail[] } | undefined {
+    const receipt = this.host.store.receipts.get(intentId)
+    if (receipt === undefined) return undefined
+    const delivery = receipt.delivery
+    return {
+      state: delivery?.state ?? 'none', attempts: delivery?.attempts ?? 0, may_have_submitted: delivery?.may_have_submitted === true,
+      ...(delivery?.updated_at !== undefined ? { updated_at: delivery.updated_at } : {}),
+      ...(delivery?.channel_confirmation !== undefined ? { channel_confirmation: delivery.channel_confirmation } : {}),
+      ...(delivery?.verification_stopped !== undefined ? { verification_stopped: delivery.verification_stopped } : {}),
+      ...(delivery?.attempts_detail !== undefined ? { attempts_detail: delivery.attempts_detail } : {}),
+    }
+  }
+  /** A8 — the six-state delivery views of one ticket's intents (or every intent), newest first. */
+  deliveryStatuses(ticketId?: string): { intent_id: string; kind: OutboundMessage['kind']; artifact?: { filename: string; bytes: number; packageSha256: string; manifestId: string }; delivery: NonNullable<ReturnType<Outbox['deliveryStatus']>> }[] {
+    return this.host.store.receipts.list(ticketId).map(receipt => ({
+      intent_id: receipt.id, kind: receipt.kind,
+      ...(receipt.artifact !== undefined ? { artifact: { filename: receipt.artifact.filename, bytes: receipt.artifact.bytes,
+        packageSha256: receipt.artifact.packageSha256, manifestId: receipt.artifact.manifestId } } : {}),
+      delivery: this.deliveryStatus(receipt.id)!,
+    }))
+  }
+  /**
+   * R3 交接 A2 — the read-only verification view of one intent's durable attempt ledger: the six-state aggregate, the
+   * bounded submit attempts with their three phases, and the evidence each carries. Mutates nothing; a missing intent is
+   * `undefined`, so an operator cannot invent facts about an id that never queued.
+   */
+  inspectAttempt(intentId: string, attemptId?: string): { state: 'queued' | 'sending' | 'sent' | 'unknown' | 'failed' | 'superseded'; attempts: number; may_have_submitted: boolean; updated_at: string; verification_stopped?: { at: string; reason: string };
+    attempts_detail?: import('./store.ts').SendAttemptDetail[]; attempt?: import('./store.ts').SendAttemptDetail } | undefined {
+    const delivery = this.host.store.deliveries.get(intentId)
+    if (delivery === undefined) return undefined
+    const detail = delivery.attempts_detail ?? []
+    // The named attempt, else the LATEST one — the one an operator reconciling an unknown delivery cares about.
+    const attempt = attemptId !== undefined ? detail.find(item => item.attempt_id === attemptId) : detail.at(-1)
+    return { ...delivery, ...(attempt === undefined ? {} : { attempt }) }
+  }
+  /**
+   * R3 交接 A2 — the verification exit for an intent whose last submit is `unknown` (persistently pending, never
+   * auto-retried). Only a MATCHING trusted `file_action_ack` moves unknown→sent: the evidence names the attempt (or the
+   * latest admissible one), carries a real non-empty file_id, and the attempt must not already be provably
+   * not-submitted or confirmed. `stop_verification` records the human decision as a disposition marker and keeps the
+   * state unknown. Anything else refuses, so an outbox can never be washed to sent by an unmatching proof.
+   */
+  reconcile(intentId: string, evidence: DeliveryEvidence): ReconcileResult {
+    const delivery = this.host.store.deliveries.get(intentId)
+    if (delivery === undefined) return { ok: false, code: 'DELIVERY_INTENT_UNKNOWN' }
+    if (evidence.kind === 'stop_verification') {
+      if (delivery.state !== 'unknown') return { ok: false, code: 'DELIVERY_NOT_UNKNOWN' }
+      return this.host.store.atomic(() => this.host.store.deliveries.stopVerification(intentId, evidence.reason)
+        ? { ok: true, outcome: 'verification_stopped' as const } : { ok: false, code: 'DELIVERY_NOT_UNKNOWN' as const })
+    }
+    if (typeof evidence.fileId !== 'string' || evidence.fileId.trim() === '') return { ok: false, code: 'EVIDENCE_FILE_ID_REQUIRED' }
+    // The state gate comes first: evidence for an unknown delivery is meaningless on any other state.
+    if (delivery.state !== 'unknown') return { ok: false, code: 'DELIVERY_NOT_UNKNOWN' }
+    const detail = delivery.attempts_detail ?? []
+    const admissible = detail.filter(item => item.outcome !== 'not_submitted' && item.outcome !== 'confirmed')
+    const attempt = evidence.attemptId !== undefined
+      ? detail.find(item => item.attempt_id === evidence.attemptId && item.outcome !== 'not_submitted' && item.outcome !== 'confirmed')
+      : admissible.at(-1)
+    if (attempt === undefined) return { ok: false, code: 'EVIDENCE_ATTEMPT_NOT_ADMISSIBLE' }
+    return this.host.store.atomic(() => {
+      const receipt = this.host.store.receipts.get(intentId)
+      if (receipt === undefined) return { ok: false, code: 'DELIVERY_INTENT_UNKNOWN' } as const
+      const confirmed = this.host.store.deliveries.confirmByEvidence(intentId, attempt.attempt_id,
+        { level: FILE_ACTION_ACK, file_id: evidence.fileId, ...(evidence.messageId !== undefined ? { message_id: evidence.messageId } : {}) },
+        evidence.verifiedVia)
+      if (!confirmed) return { ok: false, code: 'DELIVERY_NOT_UNKNOWN' } as const
+      this.host.store.receipts.settle(receipt, 'sent')
+      return { ok: true, outcome: 'sent' } as const
+    })
+  }
   withdraw(id: string): void {
     const { store, effects } = this.host
     store.atomic(() => { if (store.receipts.withdraw(id)) effects.cancel('reply', id) })

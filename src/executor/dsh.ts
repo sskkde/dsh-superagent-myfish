@@ -98,6 +98,12 @@ export interface ExecutorHost {
    * direct execution round re-opens there, never through a Worker launch.
    */
   onDirectPending?(ticketId: string, assignmentId: string): void
+  /**
+   * A5: delivers one Input into the live task-execution session the Router opened for a direct owner (steer mode, so a
+   * turn in flight merges it). `false` when no reachable round exists — the inputs keep waiting and the round-open
+   * flush delivers them; the worker launch path is never a fallback.
+   */
+  deliverToDirectTask?(ticketId: string, inputId: string, text: string): Promise<boolean>
 }
 /** Looks up a ticket's origin trigger in Store. */
 export const sourceTrigger = (host: { store: Pick<Store, 'triggers'> }, ticket: Ticket): Trigger | undefined =>
@@ -318,8 +324,8 @@ export class DshExecutor implements Executor {
     const first = this.host.store.tickets.get(ticketId)
     const target = first && liveTicket(first) ? runningAssignment(first) : undefined
     if (!first || !target || !first.undelivered.length) return
-    // R3 §3.1: a direct owner takes its inputs in the task-execution round; the worker delivery path never drives it.
-    if (target.mode === 'direct') return
+    // A5: a direct owner takes its new Inputs in its own task round — the same delivery semantics, a different session.
+    if (target.mode === 'direct') return this.deliverDirectInputs(ticketId, target)
     let woken = false
     try {
       for (;;) {
@@ -327,7 +333,6 @@ export class DshExecutor implements Executor {
         const assignment = ticket && liveTicket(ticket) ? runningAssignment(ticket) : undefined
         const inputId = ticket?.undelivered[0]
         if (!ticket || !assignment || inputId === undefined) return
-        if (assignment.mode === 'direct') return
         // Waking an idle worker reserves a slot (including the extra slot reserved for human follow-ups).
         const sessionId = workerSessionId(ticketId, assignment.id)
         if (!woken && !this.running(ticket)) {
@@ -353,6 +358,40 @@ export class DshExecutor implements Executor {
         this.host.engine.inputsDelivered(ticketId, assignment.id, [inputId])
       }
     } finally { if (woken) this.slots.free(ticketId) }
+  }
+  /**
+   * A5: delivers a direct owner's queued Inputs into its live task-execution session, with the worker path's delivery
+   * semantics — one input at a time, the ledger re-read before each, each delivered one marked (its model reads it from
+   * the task session), a delivery failure recorded on the ticket. The message goes to the session the Router opened
+   * (steer mode merges it into a turn in flight); without a reachable round the inputs keep waiting and the round-open
+   * flush delivers them. A Worker launch is never a fallback.
+   */
+  private async deliverDirectInputs(ticketId: string, assignment: Assignment): Promise<void> {
+    for (;;) {
+      const ticket = this.host.store.tickets.get(ticketId)
+      const current = ticket && liveTicket(ticket) ? runningAssignment(ticket) : undefined
+      const inputId = ticket?.undelivered[0]
+      if (!ticket || !current || current.id !== assignment.id || inputId === undefined) return
+      const input = ticket.inputs.find(item => item.id === inputId)
+      if (input === undefined) return
+      const trigger = input.kind === 'trigger' ? await this.triggerCard(ticket, input.triggerId, input.note) : undefined
+      const message = inputMessage(input, trigger)
+      if (message !== undefined) {
+        const text = message.length > ASSIGNMENT_CHARS ? JSON.stringify(capped(message, ASSIGNMENT_CHARS, inputResource(ticket.id, input.id))) : message
+        let delivered: boolean
+        try {
+          delivered = await this.host.deliverToDirectTask?.(ticketId, input.id, text) ?? false
+        } catch (error) {
+          if (this.host.closing()) throw error
+          const current = this.host.store.tickets.get(ticketId)
+          if (!current || !liveTicket(current) || runningAssignment(current)?.id !== assignment.id) return
+          this.host.engine.deliveryFailed(ticketId, assignment.id, String(error))
+          return
+        }
+        if (delivered !== true) return
+      }
+      this.host.engine.inputsDelivered(ticketId, assignment.id, [inputId])
+    }
   }
   private async deliverInput(ticket: Ticket, assignment: Assignment, input: TicketInput): Promise<void> {
     // Re-check right before session delivery because the ticket may have ended while awaiting `sourceLink`.

@@ -258,6 +258,11 @@ export interface ReportDocument {
   body: string
   /** The controlled artifacts the report registers, sealed by the publisher from the ticket workspace. */
   artifacts: { relative_name: string; mime: string }[]
+  /** A8: the TaskDocument DTO fields knowable at report time (contract §7.1): id, outcome word, lineage, unresolved facts. */
+  document_id?: string
+  execution_outcome?: string
+  source_refs?: { id: string; revision?: string; generation?: number }[]
+  unresolved_effect_ids?: string[]
 }
 /** Binding between a ticket and one executor instance. */
 export interface Assignment {
@@ -274,6 +279,11 @@ export interface Assignment {
     watermark?: string
     /** Effects the executor could not verify (R3 §3.1): a handoff carries them as facts; no owner may redo them blindly. */
     unresolvedEffects?: string[]
+    /**
+     * A7: the same unresolved effects in binding form — `{tool, argsDigest}` pairs the guard machine-enforces. A
+     * LATER owner's matching call is refused before any dispatch; the binding's own owner may still verify its own.
+     */
+    unresolvedBindings?: { tool: string; argsDigest: string }[]
     /** The document the executor submitted with this report; durable for the ArtifactPort's finalization recovery. */
     document?: ReportDocument }
   /** The trusted execution mode (R3 §3.1); absent on legacy assignments, which are Worker-launched. */
@@ -370,13 +380,23 @@ export interface Ticket {
    * and delegated execution of this ticket, never reset by a handoff, restart or re-evaluation.
    */
   taskBudget?: TaskBudget
-  /**
-   * The ticket's ledger revision (R3 §3.2): bumped by every ledger-level mutation (create, report, handoff, retry,
-   * restart, resume, end) and bound as the task execution round's policy epoch, so a session opened on an older
-   * ledger state cannot keep mutating after the ledger moved.
-   */
+/**
+ * The ticket's ledger revision (R3 §3.2): bumped by every ledger-level mutation (create, report, handoff, retry,
+ * restart, resume, end) and bound as the task execution round's policy epoch, so a session opened on an older
+ * ledger state cannot keep mutating after the ledger moved.
+ */
   ledgerRevision?: number
+  /**
+   * A4 — the per-task delivery constraints bound to THIS ticket's authorization: the delivery limits snapshot taken at
+   * acceptance. A later settings change can only ever NARROW an accepted ticket's effective view (the ArtifactPort
+   * takes the minimum against the current settings), never widen it — what this ticket was authorized to deliver does
+   * not grow with the deployment's defaults.
+   */
+  deliveryConstraints?: DeliveryConstraints
 }
+
+/** The artifact delivery constraints one ticket was authorized under (R3 §3.3); see `Ticket.deliveryConstraints`. */
+export interface DeliveryConstraints { maxFilesPerTask: number; maxTaskBytes: number; archiveQuotaBytes: number }
 /**
  * A Thread a ticket follows, by its key: `own` when the ticket opened it, such as its own pull request, and when and how it
  * closed. `followsDone` holds once no Thread of its own is open, or, when the ticket has no `own` Thread, once every followed

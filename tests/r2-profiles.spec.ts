@@ -272,9 +272,17 @@ describe('R2 path and target validation', () => {
 
   it('[UT18-POS-01] only a closed chat/task_notice Dialogue output passes; task facts have no field to live in', () => {
     expect(validateDialogueFinal({ kind: 'chat', text: '在的。' })).toMatchObject({ ok: true })
-    expect(validateDialogueFinal({ kind: 'task_notice', ticketId: 't1', status: 'running', file: 'out/report.md' })).toMatchObject({ ok: true })
+    // A3: the notice carries the full contract projection — notice_kind (D15) and the execution_state projection are required.
+    expect(validateDialogueFinal({ kind: 'task_notice', ticketId: 't1', status: 'running', noticeKind: 'ack', executionState: 'running', file: 'out/report.md' })).toMatchObject({ ok: true })
+    expect(validateDialogueFinal({ kind: 'task_notice', ticketId: 't1', status: 'done', noticeKind: 'terminal', executionState: 'completed',
+      publicationState: 'ready', deliveryState: 'sent' })).toMatchObject({ ok: true })
+    expect(validateDialogueFinal({ kind: 'task_notice', ticketId: 't1', status: 'done', executionState: 'completed' })).toMatchObject({ ok: false, code: 'DIALOGUE_NOTICE_WITHOUT_KIND' })
+    expect(validateDialogueFinal({ kind: 'task_notice', ticketId: 't1', status: 'done', noticeKind: 'terminal' })).toMatchObject({ ok: false, code: 'DIALOGUE_NOTICE_WITHOUT_EXECUTION_STATE' })
+    expect(validateDialogueFinal({ kind: 'task_notice', ticketId: 't1', status: 'running', noticeKind: 'ack', executionState: 'still-working' })).toMatchObject({ ok: false, code: 'DIALOGUE_NOTICE_WITHOUT_EXECUTION_STATE' })
+    expect(validateDialogueFinal({ kind: 'task_notice', ticketId: 't1', status: 'done', noticeKind: 'terminal', executionState: 'completed', publicationState: 'leaked' })).toMatchObject({ ok: false, code: 'DIALOGUE_NOTICE_BAD_PUBLICATION_STATE' })
+    expect(validateDialogueFinal({ kind: 'task_notice', ticketId: 't1', status: 'done', noticeKind: 'terminal', executionState: 'completed', deliveryState: 'read' })).toMatchObject({ ok: false, code: 'DIALOGUE_NOTICE_BAD_DELIVERY_STATE' })
     // 任务正文/结论/数字摘要没有合法字段：带上就是未知字段
-    expect(validateDialogueFinal({ kind: 'task_notice', ticketId: 't1', status: 'done', facts: '结论是……' })).toMatchObject({ ok: false, code: 'DIALOGUE_UNKNOWN_FIELD:facts' })
+    expect(validateDialogueFinal({ kind: 'task_notice', ticketId: 't1', status: 'done', noticeKind: 'terminal', executionState: 'completed', facts: '结论是……' })).toMatchObject({ ok: false, code: 'DIALOGUE_UNKNOWN_FIELD:facts' })
     expect(validateDialogueFinal({ kind: 'chat', text: '任务结论：一切正常' , result: 'x' })).toMatchObject({ ok: false, code: 'DIALOGUE_UNKNOWN_FIELD:result' })
     expect(validateDialogueFinal({ kind: 'task_notice', status: 'done' })).toMatchObject({ ok: false, code: 'DIALOGUE_NOTICE_WITHOUT_TICKET' })
     expect(validateDialogueFinal({ kind: 'shout', text: 'x' })).toMatchObject({ ok: false, code: 'DIALOGUE_UNKNOWN_KIND' })

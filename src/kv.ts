@@ -46,6 +46,10 @@ export const KV = {
     package: family<{ package_artifact_id: string; sha256: string; bytes: number; filename: string; mime: string }, [manifestId: string]>('artifact-package:'),
     blob: family<{ bytes: number; mime: string; at: string }, [sha256: string]>('artifact-blob:'),
     quota: record<{ archiveBytes: number; blobBytes: number; at: string }>('artifact-quota'),
+    /** A8: the one-shot archive-quota threshold alert (raised once per crossing; cleared when usage drops back below). */
+    quotaAlert: record<{ exceeded: boolean; at: string }>('artifact-quota-alert'),
+    /** A8: staging copies whose cleanup FAILED — the durable ops todo list; a later successful release removes its entry. */
+    stagingCleanupFailed: family<{ staging_id: string; bytes: number; failed_at: string }, [stagingId: string]>('artifact-staging-cleanup-failed:'),
     /** Per-ticket task document counter for the per-task artifact budget (R3 §3.3). */
     taskUsage: family<{ files: number; bytes: number; manifestIds: string[] }, [ticketId: string]>('artifact-task-usage:') },
   /** R3 channel capability evidence: the verified file capability of one source kind (contract §8.4). */

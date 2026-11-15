@@ -192,6 +192,23 @@ export class Approvals {
     this.#write({ ...request, revokedAt: this.#now() })
   }
 
+  /**
+   * A4 — revoke every still-pending approval of one ticket, because the artifact manifest it may have been granted
+   * against has EXPANDED (new entries the approved set did not have). A pending approval issued against a smaller
+   * manifest must never ride the expansion: the manifest digest binding alone does not stop a consumer from
+   * re-presenting the old digest's approval for a delivery the approval never saw, so the Router revokes them here,
+   * machine-side, at the expansion decision point.
+   * @returns the ids that were revoked (already-consumed or already-revoked records are not touched).
+   */
+  revokePendingForTicket(ticketId: string): string[] {
+    const revoked: string[] = []
+    for (const request of this.pending(ticketId)) {
+      this.#write({ ...request, revokedAt: this.#now() })
+      revoked.push(request.id)
+    }
+    return revoked
+  }
+
   pending(ticketId?: string): readonly ApprovalRequest[] {
     const nowMs = Date.parse(this.#now())
     if (!Number.isFinite(nowMs)) throw new RangeError('now must return a valid ISO date-time')

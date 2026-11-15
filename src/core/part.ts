@@ -13,6 +13,12 @@ export interface EngineOptions {
   executor: Executor
   outbox: Outbox
   prepareTicket?: (ticket: Ticket, outcome: Extract<AssessmentOutcome, { kind: 'accept' }>) => Ticket
+  /**
+   * A4: the artifact delivery constraints in force at a ticket's acceptance, snapshotted onto the ticket. Absent (or
+   * returning `undefined`) leaves the ticket without a per-task snapshot, which the ArtifactPort then serves from the
+   * current settings alone (legacy tickets keep working).
+   */
+  deliveryLimits?: () => import('./model.ts').DeliveryConstraints | undefined
   now?: () => string
   emit?: (event: DomainEvent) => void
 }

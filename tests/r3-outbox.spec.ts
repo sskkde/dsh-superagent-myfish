@@ -80,7 +80,7 @@ async function rig(options: { capability?: Partial<ChannelCapabilitiesV1> | fals
     handle: (_kind: string, run: (payload: never) => Promise<void>) => { publishHandler = run as never } } as unknown as Effects
   const host: ArtifactsHost = {
     store, effects: artifactEffects, stateDir, now: () => new Date(clock.nowMs).toISOString(),
-    workspaceOf: () => workspace, limits: () => ({ maxFilesPerTask: 32, maxTaskBytes: 52_428_800, archiveQuotaBytes: 1_073_741_824 }),
+    workspaceOf: () => workspace, limitsOf: () => ({ maxFilesPerTask: 32, maxTaskBytes: 52_428_800, archiveQuotaBytes: 1_073_741_824 }),
     authorizationHolds: () => true,
     onPublished: info => { rigR.published.push(info) },
   }
@@ -414,7 +414,7 @@ describe('R3 RT08/RT16 real-process crash windows (SIGKILL child)', () => {
     // 原 ArtifactPort 对账：ready 收敛，绝不重跑执行（assignment/Report 数量与 revision 不变）
     const artifactEffects = { enqueue: () => {}, handle: () => {}, cancel: () => {}, idle: async () => {} }
     const artifacts = new Artifacts({ store, effects: artifactEffects as never, stateDir: result.facts.stateDir, now: () => new Date().toISOString(),
-      workspaceOf: () => ticket.execution?.directory ?? '', limits: () => ({ maxFilesPerTask: 32, maxTaskBytes: 52_428_800, archiveQuotaBytes: 1_073_741_824 }),
+      workspaceOf: () => ticket.execution?.directory ?? '', limitsOf: () => ({ maxFilesPerTask: 32, maxTaskBytes: 52_428_800, archiveQuotaBytes: 1_073_741_824 }),
       authorizationHolds: () => true, onPublished: () => {} })
     const recovered = artifacts.reconcile()
     expect(recovered.ready).toBe(1)

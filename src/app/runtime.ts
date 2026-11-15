@@ -21,7 +21,7 @@ import { Commands } from '../infra/commands.ts'
 import type { Deployment, Machine } from '../deployment.ts'
 import { environmentOf, ticketEnvironment, type Variable } from './execution-environment.ts'
 import type { SetupProblem } from '../setup.ts'
-import { DshExecutor, sourceTrigger, triggerMessage } from '../executor/dsh.ts'
+import { DshExecutor, sourceTrigger, ticketOfSession, triggerMessage } from '../executor/dsh.ts'
 import { ticketCard } from './cards.ts'
 import { MasterAssessor } from './assessment.ts'
 import { KV } from '../kv.ts'
@@ -50,7 +50,7 @@ import { mainTools, type MainToolsHost } from './tools/main.ts'
 import { executorTools, type ExecutorToolsHost } from './tools/executor.ts'
 import { createUserMessage } from '@deepseek-ai/dsh-llm'
 import { z } from 'zod'
-import { validateDialogueFinal } from '../core/replies.ts'
+import { validateDialogueFinal, executionStateProjection } from '../core/replies.ts'
 import { AdmissionBarrier, type AdmissionRecord, type AdmissionStore } from '../router/admission.ts'
 import { Approvals } from '../router/approval.ts'
 import { decide, acceptApproval, type Decision } from '../router/decide.ts'
@@ -200,6 +200,10 @@ export class Runtime extends Service implements SourceHost {
   private readonly roleGenerations = new Map<string, number>()
   /** Non-zero while a main-Session tool is executing an Engine command, suppressing self-triggered domain event notices. */
   private quiet = 0
+  /** A5: the live agent session of each task-execution round, by ticket — the delivery target of its new Inputs. */
+  private readonly taskSessions = new Map<string, string>()
+  /** A6: the reverse of `taskSessions` — the ticket whose task round runs in one agent session, for usage settlement. */
+  private readonly taskTicketsByAgent = new Map<string, string>()
   constructor(ctx: Context, readonly machine: Machine, restart: () => void) {
     super(ctx, 'orchestrator')
     const runtime = this
@@ -238,7 +242,13 @@ export class Runtime extends Service implements SourceHost {
         lifetime: this.lifetime,
         closing: () => this.closing(), environment,
         tools: (agent, ticket, execution) => ticket ? executorTools(this.toolHost, ticket, execution) : mainTools(this.toolHost, agent),
-        budgetRefusal: (ticketId, tool) => this.workerBudgetGuard()(ticketId, tool) })
+        budgetRefusal: (ticketId, tool, argsDigest) => this.workerBudgetGuard()(ticketId, tool, argsDigest),
+        onTaskUsage: (agentSessionId, tokens) => this.settleTaskUsage(agentSessionId, tokens),
+        bindingRefusal: (ticketId, tool, argsDigest) => {
+          const bound = this.inheritedUnresolvedBindings(ticketId).find(item => item.tool === tool && item.argsDigest === argsDigest)
+          return bound === undefined ? undefined
+            : `UNRESOLVED_EFFECT_BOUND: owner #${bound.ownerEpoch} reported this exact ${tool} call unresolved; verify it instead of redoing it`
+        } })
       const policyChanged: EngineForSettings['policyChanged'] = (from, to, effects) => { this.engine.policyChanged(from, to, effects) }
       this.settings = new Settings({ store, sources, engine: { policyChanged }, health: board, context: ctx, lifetime: this.lifetime, sessions,
         sourceHost: this, setup, requestPass: () => { this.passes.request() } })
@@ -246,7 +256,17 @@ export class Runtime extends Service implements SourceHost {
         lifetime: this.lifetime, sessions, closing: () => this.closing(), paused: () => this.paused(), environment, sourceLink: link,
         repliedTo: trigger => repliedTo({ store, sources }, trigger),
         onDirectPending: ticketId => this.enqueueTaskExecution(ticketId,
-          'The host restarted during this direct execution round. Confirm which effects actually completed before continuing; never redo an effect that is already confirmed or reported unresolved.') })
+          'The host restarted during this direct execution round. Confirm which effects actually completed before continuing; never redo an effect that is already confirmed or reported unresolved.'),
+        deliverToDirectTask: async (ticketId, inputId, text) => {
+          // A5: the message goes into the round's own session, behind the same admission barrier the round runs under —
+          // a revoked scope or a fenced session refuses before the model ever sees the input.
+          const logical = `task:${ticketId}`
+          if (this.admissionDeniedForRole(logical)) return false
+          const sessionId = this.taskSessions.get(ticketId)
+          if (sessionId === undefined) return false
+          await sessions.prompt(sessionId, inputId, text, 'steer')
+          return true
+        } })
       this.assessor = new MasterAssessor({ get engine() { return runtime.engine }, commands, get deployment() { return setup.deployment }, effects,
         settings: () => store.settings(), paused: () => this.paused(), threadContext: trigger => sources.threadContext(trigger),
         deliver: (id, text) => sessions.prompt(masterId, id, text, 'steer'), candidateCard: candidate => candidateCard(links, candidate) })
@@ -264,8 +284,17 @@ export class Runtime extends Service implements SourceHost {
         } })
       const artifacts = this.artifacts = new Artifacts({ store, effects, stateDir: machine.stateDir, now: () => new Date().toISOString(),
         workspaceOf: ticketId => store.tickets.get(ticketId)?.execution?.directory,
-        limits: () => { const settings = store.settings(); return { maxFilesPerTask: settings.delivery.maxFilesPerTask,
-          maxTaskBytes: settings.delivery.maxTaskBytes, archiveQuotaBytes: settings.delivery.archiveQuotaBytes } },
+        limitsOf: ticket => {
+          // A4: the per-task narrowed view — the acceptance-time snapshot min'd with the current settings, so a
+          // settings widening never widens an accepted ticket and a narrowing applies to open tickets too.
+          const settings = store.settings().delivery
+          const recorded = ticket.deliveryConstraints
+          return recorded === undefined ? { ...settings } : {
+            maxFilesPerTask: Math.min(recorded.maxFilesPerTask, settings.maxFilesPerTask),
+            maxTaskBytes: Math.min(recorded.maxTaskBytes, settings.maxTaskBytes),
+            archiveQuotaBytes: Math.min(recorded.archiveQuotaBytes, settings.archiveQuotaBytes),
+          }
+        },
         authorizationHolds: ticket => {
           // R3 §3.3: publication requires the CURRENT trusted policy to still list the task's owner; without a readable
           // policy nothing publishes (fail closed), independent of who asked for the document.
@@ -274,11 +303,21 @@ export class Runtime extends Service implements SourceHost {
           const origin = store.triggers.get(ticket.origin.triggerId)
           return origin !== undefined && policy.owner_ids.includes(origin.actor.id)
         },
-        onPublished: info => this.onArtifactPublished(info) })
+        onPublished: info => this.onArtifactPublished(info),
+        onManifestExpanded: info => {
+          // A4: an expanded manifest invalidates the smaller manifest's pending approvals machine-side; the expansion
+          // itself already re-checked the current authorization (ARTIFACT_EXPANSION_UNAUTHORIZED otherwise).
+          const revoked = this.approvals.revokePendingForTicket(info.ticketId)
+          if (revoked.length) this.ctx.logger.warn('dsh-superagent: manifest %s r%d expanded (%s); revoked %d pending approval(s)',
+            info.manifestId, info.manifestRevision, info.expanded.join(', '), revoked.length)
+        } })
       const { assessor, executor } = this
       const policy = () => settingsPolicy(store.settings(), sources)
       const engine = this.engine = new Engine({ repo: store, scope: sources, policy, assessor, executor,
-        outbox, prepareTicket: (ticket, outcome) => executor.prepare(ticket, outcome), emit: event => {
+        outbox, prepareTicket: (ticket, outcome) => executor.prepare(ticket, outcome),
+        // A4: each ticket snapshots the delivery limits in force at its acceptance.
+        deliveryLimits: () => { const delivery = store.settings().delivery; return { maxFilesPerTask: delivery.maxFilesPerTask,
+          maxTaskBytes: delivery.maxTaskBytes, archiveQuotaBytes: delivery.archiveQuotaBytes } }, emit: event => {
           // Notify the main Session only about domain events it did not initiate itself.
           const notice = this.quiet ? undefined : eventNotice(event, id => store.tickets.get(id))
           if (notice) sessions.notify(...notice)
@@ -325,6 +364,9 @@ export class Runtime extends Service implements SourceHost {
           // real consumer (other Sessions included) — not only the ticket's own conversation.
           if (event.type === 'ticket.ended') {
             const id = `ticket:${event.data.ticketId}`
+            const roundAgent = runtime.taskSessions.get(event.data.ticketId)
+            runtime.taskSessions.delete(event.data.ticketId)
+            if (roundAgent !== undefined) runtime.taskTicketsByAgent.delete(roundAgent)
             const entry = runtime.sessionIndex.get(id) ?? runtime.sourceMeta.get(id)
             runtime.revokeSources([{ id, ...(entry === undefined ? {} : { revision: entry.revision, generation: entry.generation }) }], 'ticket ended')
             // R3 §3.2: an end that carries no executor document gets the ledger's mechanical status-only fallback —
@@ -824,8 +866,16 @@ export class Runtime extends Service implements SourceHost {
   /**
    * R3 §3.1: the delegated task budget guard of one worker tool dispatch — durable on the ticket, so a handoff, restart
    * or re-evaluation never resets it, and model usage the provider never reported is never recorded as 0.
+   * A7: a binding-style unresolved effect a PREVIOUS owner recorded blocks the matching `{tool, argsDigest}` call
+   * BEFORE anything else — a refused call must not consume the budget either.
    */
-  private workerBudgetRefusal(ticketId: string, _tool: string): string | undefined {
+  private workerBudgetRefusal(ticketId: string, tool: string, argsDigest?: string): string | undefined {
+    if (argsDigest !== undefined) {
+      const bound = this.inheritedUnresolvedBindings(ticketId).find(item => item.tool === tool && item.argsDigest === argsDigest)
+      if (bound !== undefined) {
+        return `UNRESOLVED_EFFECT_BOUND: owner #${bound.ownerEpoch} reported this exact ${tool} call unresolved; verify it instead of redoing it`
+      }
+    }
     const ticket = this.store.tickets.get(ticketId)
     if (ticket === undefined || !liveTicket(ticket)) return 'Ticket ended; new work needs a new authorized ticket'
     const limits = this.store.settings().executor.taskBudget
@@ -847,8 +897,30 @@ export class Runtime extends Service implements SourceHost {
     return undefined
   }
   /** The composition root's worker tool budget guard, wired into every Executor Session's per-call guard. */
-  private workerBudgetGuard(): (ticketId: string, tool: string) => string | undefined {
-    return (ticketId, tool) => this.workerBudgetRefusal(ticketId, tool)
+  private workerBudgetGuard(): (ticketId: string, tool: string, argsDigest?: string) => string | undefined {
+    return (ticketId, tool, argsDigest) => this.workerBudgetRefusal(ticketId, tool, argsDigest)
+  }
+  /** A6: settles provider-reported usage of one model step onto the ticket's durable budget; a superseded or unknown owner's usage is dropped. */
+  private settleTaskUsage(agentSessionId: string, tokens: number): void {
+    const ticketId = this.taskTicketsByAgent.get(agentSessionId) ?? ticketOfSession(agentSessionId)
+    if (ticketId === undefined) return
+    const ticket = this.store.tickets.get(ticketId)
+    if (ticket === undefined || !liveTicket(ticket)) return
+    const ref = executionRefOf(ticket)
+    if (ref === undefined) return
+    try { this.engine.recordTaskTokens(ref, tokens) } catch { /* superseded owner: not charged */ }
+  }
+  /**
+   * A7: the `{tool, argsDigest}` bindings previous owners of the ticket reported unresolved — machine-enforced facts
+   * the CURRENT owner must verify, never redo. The binding's own owner may still re-call its own binding.
+   */
+  private inheritedUnresolvedBindings(ticketId: string): { tool: string; argsDigest: string; ownerEpoch: number }[] {
+    const ticket = this.store.tickets.get(ticketId)
+    if (ticket === undefined) return []
+    const current = runningAssignment(ticket) ?? latestAssignment(ticket)
+    const currentEpoch = current === undefined ? 0 : ticket.assignments.findIndex(item => item.id === current.id) + 1
+    return ticket.assignments.slice(0, Math.max(0, currentEpoch - 1)).flatMap((assignment, index) =>
+      (assignment.report?.unresolvedBindings ?? []).map(binding => ({ ...binding, ownerEpoch: index + 1 })))
   }
   private async initialize(): Promise<void> {
     // Register management HTTP routes before setup completes so operators can fix setup problems in the UI.
@@ -1004,8 +1076,16 @@ export class Runtime extends Service implements SourceHost {
           // recorded against the ticket's durable direct budget; a stale owner's measurement is dropped, not charged
           // to the new owner.
           const started = Date.now()
-          try { return await tool.execute(tool.schema.parse(args) as never, this.lifetime) }
-          finally { try { this.engine.recordTaskDispatch(ref, Date.now() - started) } catch { /* superseded owner: not charged */ } }
+          try {
+            const parsed = tool.schema.parse(args) as never
+            // A7: this round is the CURRENT owner — a previous owner's unresolved binding refuses the matching call
+            // (tool name AND argument digest) before any dispatch; the binding's own owner may still verify its own.
+            const bound = this.inheritedUnresolvedBindings(ticket.id).find(item => item.tool === tool.name && item.argsDigest === digestOf(parsed))
+            if (bound !== undefined) {
+              throw new Error(`UNRESOLVED_EFFECT_BOUND: owner #${bound.ownerEpoch} reported this exact ${tool.name} call unresolved; verify it instead of redoing it`)
+            }
+            return await tool.execute(parsed, this.lifetime)
+          } finally { try { this.engine.recordTaskDispatch(ref, Date.now() - started) } catch { /* superseded owner: not charged */ } }
         } }) as never
     }
   }
@@ -1297,7 +1377,8 @@ export class Runtime extends Service implements SourceHost {
     if (channel === undefined) return
     const assignment = ticket.assignments.at(-1)
     const receiptId = `ack:${origin.id}`
-    const notice = { kind: 'task_notice', ticketId: ticket.id, status: 'queued', nextAction: 'none' }
+    // A3: the full contract projection — D15 `ack` at the start, the read-only ledger state, no publication facts yet.
+    const notice = { kind: 'task_notice', ticketId: ticket.id, status: 'queued', noticeKind: 'ack', executionState: executionStateProjection(ticket), nextAction: 'none' }
     if (channel.address.kind === 'private') this.privateThreadOwners.set(channel.thread, origin.actor.id)
     const ackLogical = `dialogue:${channel.address.kind === 'private' ? 'private' : 'group'}:${channel.thread}`
     const job: DialogueJob = { trigger: origin, logicalSessionId: ackLogical, generation: this.sessionGeneration(ackLogical),
@@ -1322,12 +1403,14 @@ export class Runtime extends Service implements SourceHost {
   private enqueueTicketTerminal(ticketId: string, messages: readonly OutboundMessage[]): void {
     const ticket = this.store.tickets.get(ticketId)
     const origin = ticket === undefined ? undefined : this.store.triggers.get(ticket.origin.triggerId)
-    if (origin === undefined) return
+    if (ticket === undefined || origin === undefined) return
     for (const message of messages) {
       if (message.kind !== 'notice') continue
       const audience: 'group' | 'private' = message.channel.address.kind === 'private' ? 'private' : 'group'
       const logical = `dialogue:${audience}:${message.channel.thread}`
-      const notice = { kind: 'task_terminal', ticketId, outcome: 'updated' }
+      // A3: a terminal PR notice carries the same closed contract projection (D15 `terminal` + the ledger state);
+      // the outcome word `updated` is the fallback text's own business, never a field of the notice.
+      const notice = { kind: 'task_notice', ticketId, status: 'done', noticeKind: 'terminal', executionState: executionStateProjection(ticket), nextAction: 'none' }
       const job: DialogueJob = { trigger: origin,
         logicalSessionId: logical, scope: `qq:${audience}:${message.channel.thread}`, audience, generation: this.sessionGeneration(logical),
         prompt: `Express this task status notice as one short neutral sentence in the language of the ticket's original request. Do not add facts, results, numbers, links or commands.\n${JSON.stringify(notice)}`,
@@ -1371,6 +1454,8 @@ export class Runtime extends Service implements SourceHost {
       if (current === undefined || !liveTicket(current)) return
       // E03 barrier at the round's prepare point: a denied scope or a revoked consumed source never opens the round.
       this.admission.assert(scope)
+      this.taskSessions.set(ticketId, handle.agentSessionId)
+      this.taskTicketsByAgent.set(handle.agentSessionId, ticketId)
       const card = { ticket_id: ticketId, title: ticket.title.slice(0, 200), ...(recoveryNote ? { recovery: recoveryNote } : {}),
         ...(origin ? { request: origin.text.slice(0, 2000) } : {}) }
       const prompt = `Execute the accepted task yourself, inside the mandate and the direct execution budget (at most `
@@ -1380,6 +1465,12 @@ export class Runtime extends Service implements SourceHost {
         + `Never send results anywhere yourself and never redo an effect reported unresolved.\n${JSON.stringify(card)}`
       agent.followup(createUserMessage({ content: [{ type: 'text', text: prompt }], source: { kind: 'user', origin: 'myfish-router' } }))
       await agent.whenIdle()
+      // A5: inputs that reached the ticket while no round was open are flushed into the now-live session.
+      const flushed = this.store.tickets.get(ticketId)
+      const flushAssignment = flushed !== undefined && liveTicket(flushed) ? runningAssignment(flushed) : undefined
+      if (flushed !== undefined && flushAssignment !== undefined && flushAssignment.id === assignment.id && flushed.undelivered.length) {
+        this.executor.deliver(flushed, flushAssignment)
+      }
     })
   }
   /** The stable delivery key of one artifact delivery: target, notice kind, document origin, manifest revision and package hash (R3 §3.4). */
@@ -1418,7 +1509,11 @@ export class Runtime extends Service implements SourceHost {
     if (origin === undefined) return
     const audience: 'group' | 'private' = channel.address.kind === 'private' ? 'private' : 'group'
     const logical = `dialogue:${audience}:${channel.thread}`
-    const notice = { kind: 'task_notice', ticketId: ticket.id, status: 'done', file: filename, nextAction: 'none' }
+    // A3: the published-document notice carries the full contract projection — D15 `terminal`, the ledger state, the
+    // document's publication fact, and the one Outbox's delivery fact for THIS intent (never a result number or a body).
+    const notice = { kind: 'task_notice', ticketId: ticket.id, status: 'done', noticeKind: 'terminal',
+      executionState: executionStateProjection(ticket), publicationState: 'ready' as const,
+      deliveryState: this.outbox.inspectAttempt(intentId)?.state ?? 'none' as const, file: filename, nextAction: 'none' }
     if (channel.address.kind === 'private') this.privateThreadOwners.set(channel.thread, origin.actor.id)
     const job: DialogueJob = { trigger: origin, logicalSessionId: logical, scope: `qq:${audience}:${channel.thread}`, audience,
       purpose: 'task_notice', generation: this.sessionGeneration(logical),

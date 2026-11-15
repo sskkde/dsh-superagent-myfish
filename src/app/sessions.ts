@@ -8,6 +8,7 @@ import { dirname } from 'node:path'
 import { z } from 'zod'
 import { key, liveTicket, type ExecutionRef, type Ticket } from '../core/index.ts'
 import { assignmentOfSession, mandateInstructions, ticketOfSession } from '../executor/dsh.ts'
+import { digestOf } from '../router/tool-profile.ts'
 import type { HealthEntry } from '../infra/health.ts'
 import { AgentDelivery, messageId } from './delivery.ts'
 import type { Effects } from './effects.ts'
@@ -44,7 +45,17 @@ export interface SessionsHost {
    * ticket's durable budget. A refusal string blocks the call; absent means the host has no budget ledger and the
    * call proceeds (tests and hosts without an executor budget).
    */
-  budgetRefusal?(ticketId: string, tool: string): string | undefined
+  budgetRefusal?(ticketId: string, tool: string, argsDigest?: string): string | undefined
+  /**
+   * A6: the provider ACTUALLY reported token usage for one model step of `agentSessionId` — the host settles it onto
+   * the ticket's durable task budget. Usage the provider never reported never reaches this (and is never recorded as 0).
+   */
+  onTaskUsage?(agentSessionId: string, tokens: number): void
+  /**
+   * A7: whether `argsDigest` names an unresolved effect a PREVIOUS owner of `ticketId` recorded for `tool` — the host
+   * refuses the call before any dispatch. Absent when the host has no binding ledger (tests, hosts without one).
+   */
+  bindingRefusal?(ticketId: string, tool: string, argsDigest: string): string | undefined
 }
 
 /**
@@ -119,6 +130,15 @@ export class Sessions {
       if (!agent || !binding || binding.subagent) return
       this.retryHealth.observe(agent.id, event)
       this.updateModelHealth()
+      // A6: the provider's own token accounting for this step settles onto the ticket's durable task budget. The
+      // extraction is mechanical: `totalTokens` when the adapter preserved it, else the aggregate input+output pair;
+      // a step without usable accounting never settles anything (unknown usage is absent, never 0).
+      if (event.type === 'assistant/message' && event.data?.usage !== undefined) {
+        const usage = event.data.usage as { totalTokens?: unknown; inputTokens?: unknown; outputTokens?: unknown }
+        const total = typeof usage.totalTokens === 'number' ? usage.totalTokens
+          : typeof usage.inputTokens === 'number' && typeof usage.outputTokens === 'number' ? usage.inputTokens + usage.outputTokens : undefined
+        if (Number.isSafeInteger(total) && total! > 0) this.host.onTaskUsage?.(agent.id, total!)
+      }
     })
     ctx.on('agent/created', async ({ agent }) => {
       // The registry announces our create() only after setup; avoid decorating its unpublished scope a second time.
@@ -256,7 +276,7 @@ export class Sessions {
     return revision === this.promptVersion(sessionId).revision || (this.host.store.get(KV.sessions.prompts(sessionId)) ?? []).includes(revision)
   }
   /** Returns a tool registrar for `agent` that renders tool output as JSON text and attaches `output.image` as an image when present. */
-  private registerTool(agentCtx: Context, binding: SessionBinding): RegisterTool {
+  private registerTool(agentCtx: Context, binding: SessionBinding, ticketId?: string): RegisterTool {
     return (name, description, schema, execute) => {
       binding.disposers.push(agentCtx.tools.register({ name, description, parameters: z.toJSONSchema(schema),
         output: { schema: { type: 'object', additionalProperties: true }, render: (_args, value) => {
@@ -264,7 +284,16 @@ export class Sessions {
           const image = value && typeof value === 'object' && 'image' in value ? (value as { image: never }).image : undefined
           return image ? [text, { type: 'image' as const, attachment: image }] : [text]
         } },
-        execute: (args, execution) => execute(schema.parse(args), execution.signal) }))
+        execute: (args, execution) => {
+          const parsed = schema.parse(args)
+          // A7: a delegated owner's registered tool call cannot redo an effect a PREVIOUS owner bound as unresolved —
+          // the guard here has no args, so the registered wrapper is where the digest check lives.
+          if (ticketId !== undefined) {
+            const refusal = this.host.bindingRefusal?.(ticketId, name, digestOf(parsed))
+            if (refusal !== undefined) throw new Error(refusal)
+          }
+          return execute(parsed, execution.signal)
+        } }))
     }
   }
   /** Returns `sessionId`'s active model-budget retry state (`{ model_retry }`) for status listings, or `{}` when not waiting on one. */
@@ -316,7 +345,7 @@ export class Sessions {
       const execution = ticket !== undefined && assignment !== undefined && ownerEpoch > 0
         ? { ticketId: ticket.id, assignmentId: assignment, ownerEpoch } : undefined
       const localTools = host.tools(agent, ticket, execution)
-      const register = this.registerTool(agentCtx, binding)
+      const register = this.registerTool(agentCtx, binding, master ? undefined : ticket?.id)
       for (const tool of localTools) register(tool.name, tool.description, tool.schema, tool.execute)
       if (master) {
         binding.disposers.push(agentCtx.tools.restrict({ allow: ['skill', 'read', 'read_image'] }))

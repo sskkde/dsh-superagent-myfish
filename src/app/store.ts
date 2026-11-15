@@ -19,8 +19,13 @@ export type DropReason = 'channelGone' | 'channelIgnored'
 export interface Receipt extends OutboundMessage { status: ReplyStatus; dropped?: { at: string; reason: DropReason };
   /** Durable delivery attempt ledger for sources with `durableDelivery` (six states, §7.3); absent for the legacy fire-and-forget path. */
   delivery?: { state: 'queued' | 'sending' | 'sent' | 'unknown' | 'failed' | 'superseded'; attempts: number; may_have_submitted: boolean; updated_at: string;
+    channel_confirmation?: { level: string; channel_message_id?: string }
     /** Per-attempt detail (R3 §3.4, contract §8.1): one row per submit attempt with its three phases and evidence. */
-    attempts_detail?: SendAttemptDetail[] } }
+    attempts_detail?: SendAttemptDetail[]
+    /** R3 交接 A2: a human's decision to stop verifying an unknown delivery. A disposition marker only — the state stays
+     * `unknown`, no attempt is touched, and no automatic send ever follows; it keeps the decision visible instead of
+     * washing the fact. */
+    verification_stopped?: { at: string; reason: string } } }
 /** One submit attempt of an artifact or text intent (contract §8.1 `SendAttempt`), with its durable phase. */
 export interface SendAttemptDetail {
   attempt_id: string
@@ -282,7 +287,7 @@ export class Store implements Repositories {
   }
   /** Delivery attempt records for channels whose Source declares `durableDelivery` (R1 §7.3). */
   readonly deliveries = {
-    get: (id: string): { state: 'queued' | 'sending' | 'sent' | 'unknown' | 'failed' | 'superseded'; attempts: number; may_have_submitted: boolean; updated_at: string; channel_confirmation?: { level: string; channel_message_id?: string }; attempts_detail?: SendAttemptDetail[] } | undefined => {
+    get: (id: string): { state: 'queued' | 'sending' | 'sent' | 'unknown' | 'failed' | 'superseded'; attempts: number; may_have_submitted: boolean; updated_at: string; channel_confirmation?: { level: string; channel_message_id?: string }; attempts_detail?: SendAttemptDetail[]; verification_stopped?: { at: string; reason: string } } | undefined => {
       const receipt = this.receipts.get(id)
       return receipt?.delivery
     },
@@ -354,6 +359,41 @@ export class Store implements Repositories {
       }
       return converged
     },
+    /**
+     * R3 交接 A2: settle an UNKNOWN delivery as `sent` through one MATCHING trusted evidence (a verified file action with
+     * a real non-empty file_id — a text `get_msg` or a file_id recheck, never a wrapper ok). The evidence rewrites the
+     * named attempt to `confirmed` and the aggregate to `sent` in one write; any other state refuses.
+     * @returns whether the write happened (false when the state or the attempt does not admit this evidence).
+     */
+    confirmByEvidence: (id: string, attemptId: string, confirmation: { level: string; file_id: string; message_id?: string }, via: string): boolean => {
+      const receipt = this.receipts.get(id)
+      const delivery = receipt?.delivery
+      if (receipt === undefined || delivery === undefined || delivery.state !== 'unknown') return false
+      const detail = delivery.attempts_detail ?? []
+      const attempt = detail.find(item => item.attempt_id === attemptId)
+      // A provably not-submitted or already-confirmed attempt cannot be reinterpreted by later evidence.
+      if (attempt === undefined || attempt.outcome === 'not_submitted' || attempt.outcome === 'confirmed') return false
+      this.writeDelivery(id, receipt, {
+        ...delivery, state: 'sent', updated_at: new Date().toISOString(),
+        attempts_detail: detail.map(item => item.attempt_id === attemptId ? { ...item, phase: 'resolved' as const,
+          outcome: 'confirmed' as const, confirmation: { level: confirmation.level, file_id: confirmation.file_id,
+            ...(confirmation.message_id !== undefined ? { message_id: confirmation.message_id } : {}) },
+          reason_code: `RECONCILED_VIA_${via.toUpperCase().replace(/[^A-Z0-9_]/g, '_')}` } : item),
+        channel_confirmation: { level: confirmation.level, ...(confirmation.message_id !== undefined ? { channel_message_id: confirmation.message_id } : {}) },
+      })
+      return true
+    },
+    /**
+     * R3 交接 A2: record the decision to stop verifying an UNKNOWN delivery. A disposition marker only — the state stays
+     * `unknown`, no attempt is rewritten, and no automatic send ever follows; the marker just keeps the decision durable.
+     */
+    stopVerification: (id: string, reason: string): boolean => {
+      const receipt = this.receipts.get(id)
+      const delivery = receipt?.delivery
+      if (receipt === undefined || delivery === undefined || delivery.state !== 'unknown') return false
+      this.writeDelivery(id, receipt, { ...delivery, verification_stopped: { at: new Date().toISOString(), reason: reason.slice(0, 300) }, updated_at: new Date().toISOString() })
+      return true
+    },
   }
   private writeDelivery(id: string, receipt: Receipt, delivery: NonNullable<Receipt['delivery']>): void {
     // the attempt ledger is independent of the receipt status; a withdrawn-then-recreated
@@ -373,6 +413,9 @@ export class Store implements Repositories {
     get: (id: string): Receipt | undefined => this.values<Receipt>('SELECT value FROM outbox WHERE id = ?', id)[0],
     /** Pending message receipts, oldest first. */
     waiting: (): Receipt[] => this.values("SELECT value FROM outbox WHERE value ->> '$.status' = 'pending' ORDER BY rowid"),
+    /** All receipts, newest first; a `ticketId` narrows to that ticket's intents (A8: the six-state view's source). */
+    list: (ticketId?: string): Receipt[] => ticketId === undefined ? this.values<Receipt>('SELECT value FROM outbox ORDER BY rowid DESC')
+      : this.values<Receipt>("SELECT value FROM outbox WHERE value ->> '$.ticketId' = ? ORDER BY rowid DESC", ticketId),
     /** True if an earlier message for the same ticket and conversation is still pending with fewer than `failures` consecutive failed `reply` effect attempts. */
     behind: (id: string, failures: number): boolean => !!this.db.prepare(`SELECT 1 FROM outbox earlier
       JOIN outbox message ON message.id = ? LEFT JOIN effect ON effect.kind = 'reply' AND effect.key = earlier.id

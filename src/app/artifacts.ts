@@ -249,18 +249,32 @@ export interface ArtifactsHost {
   now(): string
   /** The workspace root a ticket's registered artifacts are read from (the executor's own directory). */
   workspaceOf(ticketId: string): string | undefined
-  /** The approved delivery limits (contract §7.1 / R3 §3.3). */
-  limits(): { maxFilesPerTask: number; maxTaskBytes: number; archiveQuotaBytes: number }
+  /**
+   * A4: the delivery limits a TICKET may use — its acceptance-time snapshot narrowed by the current settings (the
+   * minimum of both per dimension). Never the raw settings alone: what a ticket was authorized to deliver does not
+   * grow with the deployment's defaults, and a later narrowing applies to open tickets too.
+   */
+  limitsOf(ticket: Pick<Ticket, 'id' | 'deliveryConstraints'>): { maxFilesPerTask: number; maxTaskBytes: number; archiveQuotaBytes: number }
   /** Whether the ticket's original Mandate still holds under the current policy and the audience is still authorized. */
   authorizationHolds(ticket: Ticket): boolean
   /** Called after a manifest reached `ready` and its delivery intent was recorded on the one Outbox. */
   onPublished(info: { ticketId: string; manifestId: string; manifestRevision: number; filename: string; bytes: number; packageSha256: string }): void
+  /**
+   * A4: a new manifest EXPANDS a previous one of the same origin (adds entries the approved set did not have). The host
+   * re-checks the current authorization machine-side: every still-pending approval bound to the older manifest is
+   * revoked, so an expansion can never ride an approval that was granted against a smaller manifest.
+   */
+  onManifestExpanded?(info: { ticketId: string; manifestId: string; manifestRevision: number; previousManifestId: string; expanded: readonly string[] }): void
+  /** A8: the managed archive crossed its quota threshold (or dropped back below it) — an operational fact, never a task fact. */
+  onQuotaAlert?(info: { exceeded: boolean; archiveBytes: number; limit: number; threshold: number; at: string }): void
 }
 
 export interface RegisteredArtifact { relative_name: string; mime: string }
 
 const STAGING_EXPIRY_MS = 3_600_000
 const STAGING_QUOTA_BYTES = 64 * 1024 * 1024
+/** A8: the managed-archive usage fraction that raises the one-shot operational alert; dropping back below clears it. */
+export const QUOTA_ALERT_THRESHOLD = 0.8
 
 /**
  * The R3 ArtifactPort. Registration stays in the original Store (KV families under `artifact-*`); sealed bytes live
@@ -394,7 +408,7 @@ export class Artifacts {
   private async sealRegistered(ticket: Ticket, manifestId: string, registered: readonly RegisteredArtifact[],
     sealed: { entry: Omit<ArtifactEntryV1, 'artifact_revision'>; bytes: Buffer }[]): Promise<void> {
     const workspace = this.host.workspaceOf(ticket.id)
-    const limits = this.host.limits()
+    const limits = this.host.limitsOf(ticket)
     if (sealed.length - 1 + registered.length > limits.maxFilesPerTask) throw new Error('ARTIFACT_QUOTA_FILES')
     if (workspace === undefined) {
       if (registered.length) throw new Error('ARTIFACT_WORKSPACE_MISSING')
@@ -422,7 +436,7 @@ export class Artifacts {
   /** Write the manifest and its publication atomically: bytes first (fsynced), then `ready`; a crash leaves an orphan, never a false ready. */
   private writeManifest(ticket: Ticket, manifestId: string, origin: DocumentOriginV1,
     sealed: { entry: Omit<ArtifactEntryV1, 'artifact_revision'>; bytes: Buffer }[], kind: 'result' | 'status_only'): ArtifactManifestV1 {
-    const limits = this.host.limits()
+    const limits = this.host.limitsOf(ticket)
     const usage = this.host.store.get(KV.artifacts.taskUsage(ticket.id)) ?? { files: 0, bytes: 0, manifestIds: [] }
     const totalBytes = sealed.reduce((sum, item) => sum + item.bytes.length, 0)
     // Quota (R3 §3.3): a full archive stops NEW archives; a status-only fallback always keeps its reserve, and a
@@ -434,8 +448,21 @@ export class Artifacts {
     }
     // Seal every entry: tmp + fsync + rename into the content-addressed archive; a same-hash blob already sealed is reused.
     for (const item of sealed) this.sealBytes(item.entry.sha256, item.bytes)
-    const previousManifestId = [...usage.manifestIds].reverse()
-      .map(id => this.host.store.get(KV.artifacts.manifest(id))).find(prior => prior !== undefined && JSON.stringify(prior.origin) === JSON.stringify(origin))?.manifest_id
+    const previous = [...usage.manifestIds].reverse()
+      .map(id => this.host.store.get(KV.artifacts.manifest(id))).find(prior => prior !== undefined && JSON.stringify(prior.origin) === JSON.stringify(origin))
+    const previousManifestId = previous?.manifest_id
+    // A4: EXPANDING a manifest of the same origin (entries the approved set did not have) re-checks the CURRENT
+    // authorization at this decision point and revokes the older manifest's pending approvals machine-side — an
+    // expansion can never ride an approval granted against a smaller manifest, and never rides a lapsed grant.
+    if (previous !== undefined) {
+      const priorNames = new Set(previous.entries.map(entry => entry.relative_name))
+      const expanded = sealed.map(item => item.entry.relative_name).filter(name => !priorNames.has(name))
+      if (expanded.length > 0) {
+        if (!this.host.authorizationHolds(ticket)) throw new Error('ARTIFACT_EXPANSION_UNAUTHORIZED')
+        this.host.onManifestExpanded?.({ ticketId: ticket.id, manifestId, manifestRevision: usage.manifestIds.length + 1,
+          previousManifestId: previous.manifest_id, expanded })
+      }
+    }
     const manifestRevision = usage.manifestIds.length + 1
     const base = { schema_version: 1 as const, manifest_id: manifestId, manifest_revision: manifestRevision, ticket_id: ticket.id, origin,
       subject_id: ticket.id, audience: this.audienceOf(ticket),
@@ -454,6 +481,8 @@ export class Artifacts {
     // Bytes are sealed and durable before `ready` is published (contract §7.3): the ready write is its own atomic step.
     this.host.store.set(KV.artifacts.publication(manifestId), { manifest_id: manifestId, state: 'ready', at: this.host.now() })
     this.host.store.set(KV.artifacts.quota, { archiveBytes: this.archiveBytes() + totalBytes, blobBytes: this.archiveBytes() + totalBytes, at: this.host.now() })
+    // A8: the archive's usage may have crossed the operational threshold — raise the one-shot alert there.
+    this.updateQuotaAlert(limits.archiveQuotaBytes)
     return manifest
   }
 
@@ -476,14 +505,66 @@ export class Artifacts {
     return this.host.store.get(KV.artifacts.quota)?.archiveBytes ?? 0
   }
 
-  /** Metadata-only view (R3 §3.3 / RT21): no path, no body, and "no permission" is indistinguishable from "not found". */
-  inspect(manifestId: string): { manifest_id: string; manifest_revision: number; ticket_id: string; entries: { artifact_id: string; relative_name: string; mime: string; bytes: number; sha256: string }[]; publication: string } | undefined {
+  /**
+   * A8: the full TaskDocument metadata view (contract §7.1 DTO) — every field the contract names except the body and
+   * anything path-shaped (R3 §3.3 / RT21: metadata only; `read_for_execution` stays closed). `artifact_ids` come from
+   * the sealed entries; a "no permission" and a "not found" are the same `undefined`.
+   */
+  inspect(manifestId: string): {
+    schema_version: 1
+    document_id: string
+    document_kind: 'result' | 'status_only'
+    execution_outcome: string | undefined
+    manifest_id: string
+    manifest_revision: number
+    ticket_id: string
+    subject_id: string
+    audience: ArtifactManifestV1['audience']
+    origin: DocumentOriginV1
+    created_at: string
+    manifest_sha256: string
+    supersedes_manifest_id?: string
+    publication: ArtifactPublicationV1['state']
+    source_refs: { id: string; revision?: string; generation?: number }[]
+    artifact_ids: string[]
+    entries: { artifact_id: string; relative_name: string; mime: string; bytes: number; sha256: string }[]
+    unresolved_effect_ids: string[]
+    package?: { package_artifact_id: string; sha256: string; bytes: number; filename: string; mime: string }
+  } | undefined {
     const manifest = this.host.store.get(KV.artifacts.manifest(manifestId))
     const publication = this.host.store.get(KV.artifacts.publication(manifestId))
     if (manifest === undefined || publication === undefined) return undefined
-    return { manifest_id: manifest.manifest_id, manifest_revision: manifest.manifest_revision, ticket_id: manifest.ticket_id,
+    // The report the origin names (execution_report), else the latest document-bearing report (ledger_status fallback).
+    const ticket = this.host.store.tickets.get(manifest.ticket_id)
+    const reported = [...(ticket?.assignments ?? [])].reverse().find(assignment => assignment.report?.document !== undefined
+      && (manifest.origin.kind === 'ledger_status' || assignment.id === manifest.origin.execution.assignmentId))?.report
+    return {
+      schema_version: 1,
+      document_id: manifest.manifest_id,
+      document_kind: manifest.origin.kind === 'ledger_status' ? 'status_only' : reported?.document?.kind ?? 'result',
+      execution_outcome: reported?.document?.execution_outcome,
+      manifest_id: manifest.manifest_id,
+      manifest_revision: manifest.manifest_revision,
+      ticket_id: manifest.ticket_id,
+      subject_id: manifest.subject_id,
+      audience: manifest.audience,
+      origin: manifest.origin,
+      created_at: manifest.created_at,
+      manifest_sha256: manifest.manifest_sha256,
+      ...(manifest.supersedes_manifest_id !== undefined ? { supersedes_manifest_id: manifest.supersedes_manifest_id } : {}),
+      publication: publication.state,
+      source_refs: reported?.document?.source_refs ?? manifest.entries.flatMap(entry => entry.source_refs),
+      artifact_ids: manifest.entries.map(entry => entry.artifact_id),
       entries: manifest.entries.map(entry => ({ artifact_id: entry.artifact_id, relative_name: entry.relative_name, mime: entry.mime, bytes: entry.bytes, sha256: entry.sha256 })),
-      publication: publication.state }
+      unresolved_effect_ids: reported?.document?.unresolved_effect_ids ?? reported?.unresolvedEffects ?? [],
+      ...(this.#packageOf(manifestId)),
+    }
+  }
+
+  /** The sealed package's metadata, when the manifest is ready and its package was built (metadata only, never bytes). */
+  #packageOf(manifestId: string): { package: { package_artifact_id: string; sha256: string; bytes: number; filename: string; mime: string } } | {} {
+    const pkg = this.host.store.get(KV.artifacts.package(manifestId))
+    return pkg === undefined ? {} : { package: pkg }
   }
 
   /**
@@ -523,11 +604,40 @@ export class Artifacts {
     const staged = this.host.store.get(KV.artifacts.staging(stagingId))
     if (staged === undefined) return { released: false }
     try { rmSync(join(this.stagingDir, stagingId), { force: true }) } catch {
+      // A8: a failed cleanup is a durable OPS TODO — visible until a later release succeeds, never silently retried away.
       this.host.store.set(KV.artifacts.staging(stagingId), { ...staged, cleanup_failed: true })
+      this.host.store.set(KV.artifacts.stagingCleanupFailed(stagingId), { staging_id: stagingId, bytes: staged.bytes, failed_at: this.host.now() })
       return { released: false, cleanup_failed: true }
     }
     this.host.store.delete(KV.artifacts.staging(stagingId))
+    this.host.store.delete(KV.artifacts.stagingCleanupFailed(stagingId))
     return { released: true }
+  }
+
+  /** A8: the operational pending-view — staging copies whose cleanup failed, and the archive quota alert state. */
+  opsPending(): { stagingCleanupFailed: { staging_id: string; bytes: number; failed_at: string }[]; quotaAlert?: { exceeded: boolean; at: string } } {
+    return {
+      stagingCleanupFailed: this.host.store.keys(KV.artifacts.stagingCleanupFailed.prefix)
+        .map(name => this.host.store.get(KV.artifacts.stagingCleanupFailed(name.slice(KV.artifacts.stagingCleanupFailed.prefix.length))))
+        .filter((entry): entry is { staging_id: string; bytes: number; failed_at: string } => entry !== undefined),
+      quotaAlert: this.host.store.get(KV.artifacts.quotaAlert),
+    }
+  }
+
+  /** A8: re-evaluate the one-shot archive-quota alert against `limit`; crossing raises once, dropping below clears. */
+  private updateQuotaAlert(limit: number): void {
+    const usage = this.archiveBytes()
+    const exceeded = limit > 0 && usage >= limit * QUOTA_ALERT_THRESHOLD
+    const alert = this.host.store.get(KV.artifacts.quotaAlert)
+    if (exceeded && alert?.exceeded !== true) {
+      const at = this.host.now()
+      this.host.store.set(KV.artifacts.quotaAlert, { exceeded: true, at })
+      this.host.onQuotaAlert?.({ exceeded: true, archiveBytes: usage, limit, threshold: QUOTA_ALERT_THRESHOLD, at })
+    } else if (!exceeded && alert?.exceeded === true) {
+      const at = this.host.now()
+      this.host.store.set(KV.artifacts.quotaAlert, { exceeded: false, at })
+      this.host.onQuotaAlert?.({ exceeded: false, archiveBytes: usage, limit, threshold: QUOTA_ALERT_THRESHOLD, at })
+    }
   }
 
   /** Revoke a manifest: durable deny first, then an asynchronous best-effort cleanup whose failure stays visible (R3 §3.3). */
@@ -551,6 +661,9 @@ export class Artifacts {
         return
       }
       this.host.store.set(KV.artifacts.quota, { archiveBytes: Math.max(0, this.archiveBytes() - releasedBytes), blobBytes: Math.max(0, this.archiveBytes() - releasedBytes), at: this.host.now() })
+      // A8: the release may drop usage back below the alert threshold — clear the one-shot alert there.
+      const ticket = this.host.store.tickets.get(manifest.ticket_id)
+      if (ticket !== undefined) this.updateQuotaAlert(this.host.limitsOf(ticket).archiveQuotaBytes)
     })
     return { state: 'revoked' }
   }

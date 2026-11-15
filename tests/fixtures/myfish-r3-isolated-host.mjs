@@ -154,7 +154,7 @@ const artifactEffects = { enqueue: () => {}, cancel: () => {}, idle: async () =>
 const artifacts = new lib.Artifacts({
   store, effects: artifactEffects, stateDir, now: () => new Date().toISOString(),
   workspaceOf: ticketId => store.tickets.get(ticketId)?.execution?.directory ?? undefined,
-  limits: () => ({ maxFilesPerTask: 32, maxTaskBytes: 52_428_800, archiveQuotaBytes: 1_073_741_824 }),
+  limitsOf: () => ({ maxFilesPerTask: 32, maxTaskBytes: 52_428_800, archiveQuotaBytes: 1_073_741_824 }),
   authorizationHolds: ticket => {
     const origin = store.triggers.get(ticket.origin.triggerId)
     return origin !== undefined && origin.actor.id === '10001'
@@ -447,7 +447,7 @@ function recordDeliveryIntent() {
       bytes: publishedInfo.bytes, packageSha256: publishedInfo.packageSha256, filename: publishedInfo.filename,
       deliveryKey: intentId, noticeKind: 'terminal' } })
   // 任务通知是 Dialogue 闭 schema（fixture 站位 Runtime.enqueueTaskNotice）：只含封闭字段，无正文/数字
-  noticeJson = { kind: 'task_notice', ticketId: ticket.id, status: 'done', file: publishedInfo.filename, nextAction: 'none' }
+  noticeJson = { kind: 'task_notice', ticketId: ticket.id, status: 'done', noticeKind: 'terminal', executionState: 'completed', publicationState: 'ready', deliveryState: 'queued', file: publishedInfo.filename, nextAction: 'none' }
 }
 
 // ---- 主链：认证私聊消息 → Router → Brain 决策轮 → direct 任务轮 → 封存 → Outbox → file_action_ack

@@ -45,6 +45,10 @@ export class Tickets extends EnginePart {
     const origin = { triggerId: primary?.id ?? triggerIds[0]!, triggerIds }
     let ticket: Ticket = { id, title: outcome.title, decisionId, mandate, channels: [], assignments: [], inputs: [], undelivered: [],
       createdAt: at, updatedAt: at, origin }
+    // A4: bind the artifact delivery constraints to THIS ticket's authorization — the limits in force at acceptance,
+    // snapshotted immutably; the ArtifactPort later narrows them with the current settings but never widens them.
+    const limits = this.options.deliveryLimits?.()
+    if (limits !== undefined) ticket.deliveryConstraints = { ...limits }
     for (const triggerId of triggerIds) {
       const channel = this.repo.triggers.get(triggerId)?.channel
       if (channel && !ticket.channels.some(item => sameChannel(item, channel))) ticket.channels.push(channel)
@@ -256,8 +260,11 @@ export class Tickets extends EnginePart {
     this.repo.tickets.save(ticket)
     if (!liveTicket(ticket) || held) return
     const running = runningAssignment(ticket), latest = latestAssignment(ticket)
-    if (running?.mode === 'direct' || (running === undefined && latest?.mode === 'direct')) return
+    // A5: a direct owner's new Inputs are delivered too — into its task-execution session through the delivery
+    // effect. A direct Assignment that is still `pending` gets no Worker `start`: the Router opens its round, whose
+    // open flushes whatever is waiting.
     if (running) this.options.executor.deliver(ticket, running)
+    else if (latest?.mode === 'direct' && latest.state === 'pending') return
     else if (latest?.state === 'pending' && !waitsForPerson(ticket)) this.options.executor.start(ticket, latest)
   }
   /**
@@ -418,6 +425,9 @@ export class Tickets extends EnginePart {
     const report = running.report
     const facts = [
       ...(report?.unresolvedEffects?.length ? [`Unresolved effects (verify, never redo blindly): ${report.unresolvedEffects.join('; ')}`] : []),
+      // A7: the machine-enforced bindings travel with the facts — the guard refuses a matching call from the new owner.
+      ...(report?.unresolvedBindings?.length
+        ? [`Unresolved effect bindings (the guard refuses matching calls): ${report.unresolvedBindings.map(binding => `${binding.tool}#${binding.argsDigest.slice(0, 12)}`).join('; ')}`] : []),
       ...(report?.watermark ? [`Input watermark of the previous owner: ${report.watermark}`] : []),
       ...(note ? [note] : []),
     ]
