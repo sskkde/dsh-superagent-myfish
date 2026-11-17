@@ -12,6 +12,8 @@ export interface PassesHost {
   closing(): boolean
   /** Trusted security observation before each pass (channel-policy diff/revocation); must not throw. */
   securityTick?: () => void
+  /** M34 单任务批次（详案 §5.3）：许可存续期间本 pass 不评估到期 Eval；绑定任务的轮次由 Router 后提交调度驱动。 */
+  holdEvaluateDue?: () => boolean
 }
 
 const now = (): string => new Date().toISOString()
@@ -69,6 +71,7 @@ export class Passes {
     this.host.effects.kick()
     if (this.host.closing()) return
     // While processing is paused, the Engine only records the pause on active Evals so they do not expire.
-    this.host.engine.evaluateDue()
+    // M34 单任务批次：许可存续时整个评估面保持停用（dispatch 内的 permit gate 只放行绑定行）。
+    if (!this.host.holdEvaluateDue?.()) this.host.engine.evaluateDue()
   }
 }

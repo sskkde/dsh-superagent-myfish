@@ -37,6 +37,16 @@ interface Handler<K extends EffectKind> {
   quiet: boolean
 }
 type Options<K extends EffectKind> = Partial<Pick<Handler<K>, 'limit' | 'retry' | 'ordered' | 'quiet'>>
+/**
+ * M34 单任务批次许可的 dispatch 过滤（R3 SnowLuma 详案 §5.3）：在真实执行入口生效。
+ * 许可存续时只放行绑定行，未绑定工作一律滞留；无许可时 `active()` 为 false，行为与原 dispatch 完全一致。
+ */
+export interface EffectGate {
+  /** Whether the gate is in force (a batch permit record exists and is not closed/expired). */
+  active(): boolean
+  /** Whether one (kind, key) row may dispatch under the active permit. */
+  allow(kind: EffectKind, key: string): boolean
+}
 /** `seq` preserves the row's queue position; `generation` increments on payload updates so a running attempt does not delete a newer payload. */
 interface Row { key: string; value: string; seq: number; generation: number; attempts: number; due: number }
 type Task = { kind: EffectKind; key: string; done: Promise<void> }
@@ -56,7 +66,8 @@ export class Effects {
   /** Effects run only between `start` and `drain`; rows queued before `start` wait, such as while setup is incomplete. */
   private started = false
   private stopped = false
-  constructor(private readonly store: Store, private readonly board: Pick<HealthBoard, 'claim'>, private readonly now = () => Date.now()) {
+  constructor(private readonly store: Store, private readonly board: Pick<HealthBoard, 'claim'>, private readonly now = () => Date.now(),
+    private readonly gate?: EffectGate) {
     this.seq = Number(store.db.prepare('SELECT IFNULL(MAX(seq), 0) AS seq FROM effect').get()?.seq ?? 0)
   }
   /** Upserts an effect in the caller's transaction, coalescing with any waiting row of the same kind and key while keeping its queue position. */
@@ -112,8 +123,12 @@ export class Effects {
           ? this.store.db.prepare('SELECT key, value, seq, generation, attempts, due FROM effect WHERE kind = ? ORDER BY seq LIMIT 1').all(kind)
           : this.store.db.prepare('SELECT key, value, seq, generation, attempts, due FROM effect WHERE kind = ? AND due <= ? ORDER BY seq LIMIT ?')
             .all(kind, this.now(), 16 + running.size)) as unknown as Row[]
-        const ready = handler.ordered && running.size ? [] : rows.filter(row => row.due <= this.now() && !running.has(row.key))
-        let room = ready.length ? handler.limit() - running.size : 0
+        // M34 单任务批次：gate 存续时未绑定行滞留，绑定行的并发上限保持 1（gate 取代 paused 的
+        // limit 0 成为该行能否运行的执行入口判据，详案 §5.3）；无 gate 或 gate 未生效时行为不变。
+        const gateActive = this.gate?.active() ?? false
+        const ready = handler.ordered && running.size ? [] : rows.filter(row => row.due <= this.now() && !running.has(row.key)
+          && (this.gate === undefined || !gateActive || this.gate.allow(kind, row.key)))
+        let room = ready.length ? (gateActive ? 1 - running.size : handler.limit() - running.size) : 0
         for (const row of ready) {
           if (room-- <= 0) break
           this.run(kind, handler, row)

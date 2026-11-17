@@ -833,18 +833,25 @@ export function assertMonotonicBudgetRows(rows, kind) {
 }
 
 /** Strict frozen parent seed. Missing seed is an UNMEASURED hard stop, never zero. */
-export function loadParentSeed(ev, { parentLedgerPath = join(WORKSPACE, '.verification/r1-r2', PARENT_BATCH_ID, 'budget', 'checkpoints.jsonl') } = {}) {
+export function loadParentSeed(ev, { parentLedgerPath } = {}) {
   const path = join(ev, 'inputs', 'budget-parent.json')
   if (!existsSync(path)) throw new Fail('UNMEASURED: inputs/budget-parent.json missing; refusing to install')
   const seed = readJson(path)
-  if (seed.schema_version !== '1.0' || seed.parent_batch_id !== PARENT_BATCH_ID) throw new Fail('budget parent seed schema/batch mismatch')
+  // Chain continuation (2026-11-15, M34): the seed may name the audited R1/R2 parent (u-…) or an
+  // R3 batch (r3-…). The ledger that floors the seed is always the NAMED parent's own checkpoints
+  // ledger — the hash re-verification and the download-row floor below keep their full force.
+  const r3ChainParent = /^r3-\d{8}T\d{6}Z-[0-9a-f]{8}$/.test(String(seed.parent_batch_id))
+  if (seed.schema_version !== '1.0' || (seed.parent_batch_id !== PARENT_BATCH_ID && !r3ChainParent)) throw new Fail('budget parent seed schema/batch mismatch')
+  const ledger = parentLedgerPath
+    ?? (r3ChainParent ? join(WORKSPACE, '.verification/r3', String(seed.parent_batch_id), 'budget', 'checkpoints.jsonl')
+      : join(WORKSPACE, '.verification/r1-r2', PARENT_BATCH_ID, 'budget', 'checkpoints.jsonl'))
   const bytes = Number(seed.parent_bytes)
   if (!Number.isSafeInteger(bytes) || bytes < PARENT_DOWNLOAD_BYTES) throw new Fail(`budget parent seed is below measured parent total ${PARENT_DOWNLOAD_BYTES}`)
   if (!/^[0-9a-f]{64}$/.test(String(seed.parent_checkpoints_sha256 ?? ''))) throw new Fail('budget parent seed has no valid parent_checkpoints_sha256')
-  if (!existsSync(parentLedgerPath)) throw new Fail('UNMEASURED: parent budget checkpoint ledger missing')
-  const actualHash = sha256File(parentLedgerPath)
+  if (!existsSync(ledger)) throw new Fail('UNMEASURED: parent budget checkpoint ledger missing')
+  const actualHash = sha256File(ledger)
   if (actualHash !== seed.parent_checkpoints_sha256) throw new Fail('budget parent checkpoint hash mismatch; refusing to install')
-  const rows = readFileSync(parentLedgerPath, 'utf8').split('\n').filter(Boolean).map(line => JSON.parse(line))
+  const rows = readFileSync(ledger, 'utf8').split('\n').filter(Boolean).map(line => JSON.parse(line))
   // Only download-kind rows bound the download floor; disk/monitor rows are different units and
   // must never inflate the download seed (plan §4.2: no max-of-everything masking).
   const ledgerTotal = Math.max(PARENT_DOWNLOAD_BYTES, ...rows

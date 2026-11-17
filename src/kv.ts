@@ -68,6 +68,8 @@ export const KV = {
     sourceMeta: family<{ id: string; owner: string; audience: 'group' | 'private' | 'self'; groupId: string | null; revision: string; generation: number; at: string }, [source: string]>('router-source-meta:'),
     /** E03: retry marker written when a policy-outage generation bump could not be persisted; startup retries it before roles. */
     policyFence: family<{ at: string }, [logical: string]>('router-policy-fence:') },
+  /** M34 单任务批次许可（R3 SnowLuma 详案 §5.3）：原 Store/KV 内的一条授权控制记录。 */
+  m34: { permit: record<import('./app/m34-run-permit.ts').M34RunPermitV1>('m34-run-permit') },
   /** Schema 11 migration: legacy main-Session queues imported into the effect table. */
   queues: { relays: record<{ id: string; text: string }[]>('relay-queue'), unsubscribed: record<string[]>('subscription-results'),
     prompts: record<number | null>('prompt-notification'), settings: record<number | null>('settings-notification') },

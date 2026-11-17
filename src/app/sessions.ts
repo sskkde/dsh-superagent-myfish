@@ -215,7 +215,9 @@ export class Sessions {
   private async createViaAgentsSetup(id: string, cwd: string, role: 'orchestrator' | 'worker', model: Parameters<typeof initializeRoleModel>[2]): Promise<AgentHandle> {
     const ctx = this.ctx
     const setup = async (agentCtx: Context, agent: Agent): Promise<void> => {
-      await initializeRoleModel(agentCtx, agent, model)
+      // The setup callback receives the agent's own context, which carries no service injections: flush persistence through
+      // the plugin context that owns the injection instead of throwing on `agentCtx.sessionPersistence` (R3 §12.1).
+      await initializeRoleModel(agentCtx, agent, model, this.ctx)
       await this.decorate(agent, agentCtx)
     }
     this.setupSessions.add(id)
@@ -348,7 +350,7 @@ export class Sessions {
       const register = this.registerTool(agentCtx, binding, master ? undefined : ticket?.id)
       for (const tool of localTools) register(tool.name, tool.description, tool.schema, tool.execute)
       if (master) {
-        binding.disposers.push(agentCtx.tools.restrict({ allow: ['skill', 'read', 'read_image'] }))
+        binding.disposers.push(this.restrictMaster(agent, agentCtx))
       } else {
         // An Executor Session keeps the profile's work tools it has, which DSH requires to be known; its own tools are not masked.
         binding.disposers.push(...this.workOnly(agent, ticket!.id, agentCtx))
@@ -361,6 +363,47 @@ export class Sessions {
       this.updateModelHealth()
       throw error
     }
+  }
+  /**
+   * The main Session keeps only the read tools its router preset contributes (`skill`/`read`/`read_image`) beside its own
+   * registered control tools. The preset's tools reach it through the agent plane, which DSH mounts around
+   * `create({ setup })` and rebinds when a preset revision changes, so `restrict()` can run after setup: unlike the worker
+   * path, a name that is not readable yet cannot be named at all (R3 §12.1). The mask is installed as soon as the tools
+   * are known — never by throwing out of `decorate()`, which would leave the whole plugin inactive on a restart.
+   */
+  private restrictMaster(agent: Agent, agentCtx: Context): () => void {
+    const allow = ['skill', 'read', 'read_image']
+    const disposers: (() => void)[] = []
+    const removers: (() => void)[] = []
+    let applied = false
+    const stopWatching = (): void => { for (const remove of removers.splice(0)) remove() }
+    const restrictTo = (names: string[]): boolean => {
+      disposers.push(agentCtx.tools.restrict({ allow: names }))
+      applied = true
+      stopWatching()
+      return true
+    }
+    const attempt = (): boolean => {
+      if (applied) return true
+      // A minimal host (tests, hosts with a register-only tools stub) has no scoped read-back: keep the historical list.
+      let known: string[]
+      try { known = typeof agentCtx.tools.get === 'function' ? allow.filter(name => agentCtx.tools.get(name) !== undefined) : allow }
+      catch { known = allow }
+      if (known.length === 0) return false
+      try { return restrictTo(known) } catch (error) {
+        this.ctx.logger.warn('dsh-superagent waits for the main Session tools before restricting them: %s', String(error))
+        return false
+      }
+    }
+    if (!attempt()) {
+      const watch = (): void => { try { attempt() } catch (error) { this.ctx.logger.warn('dsh-superagent could not restrict the main Session tools: %s', String(error)) } }
+      removers.push(
+        this.ctx.on('tools/change', watch),
+        this.ctx.on('agent-preset/selected', (sessionId: string) => { if (sessionId === agent.id) watch() }),
+      )
+      disposers.push(stopWatching)
+    }
+    return () => { stopWatching(); for (const dispose of disposers.splice(0)) dispose() }
   }
   /**
    * An Executor Session's tools: only the profile's work tools, which DSH requires to be known, and none once its ticket

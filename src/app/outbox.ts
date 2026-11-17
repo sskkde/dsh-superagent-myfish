@@ -7,6 +7,7 @@ import type { SourceRegistry } from '../sources/registry.ts'
 import { NotSubmittedError } from '../sources/kind.ts'
 import { FAILURES_BEFORE_ERROR, Later, type Effects } from './effects.ts'
 import { FILE_ACTION_ACK, type SealedDeliveryRefV1 } from './artifacts.ts'
+import type { M34OutboxGate } from './m34-run-permit.ts'
 import type { Store } from './store.ts'
 
 const addressKey = (channel: OutboundMessage['channel']): string => `${channel.source}:${channel.address.kind}:${channel.address.conversation_id}`
@@ -35,6 +36,8 @@ export interface OutboxHost {
    * ArtifactPort keeps working for text — the first artifact intent without it is refused before staging or submit.
    */
   readonly artifacts?: Pick<import('./artifacts.ts').Artifacts, 'prepareDelivery' | 'releaseStage'>
+  /** M34 单任务批次许可的 deliver 入口核验（详案 §5.3）；undefined 时行为与原来完全一致。 */
+  readonly m34Gate?: M34OutboxGate
   readonly commands: Commands
   paused(): boolean
 }
@@ -210,6 +213,26 @@ export class Outbox implements OutboxPort {
       // failure (NotSubmittedError) downgrades to failed and re-enters the bounded retry.
       const ledger = receipt.delivery
       if (ledger?.state === 'unknown' || ledger?.state === 'sent') return
+      // M34 单任务分支（R3 SnowLuma 详案 §5.3）：先验证许可/绑定/账本 attempt 计数，再进入任何
+      // begin/submit；一次 attempt 结束后无论结果都关闭许可；本分支内任何失败都不抛可重试 Later。
+      const m34 = receipt.artifact !== undefined ? this.host.m34Gate : undefined
+      if (m34 !== undefined) {
+        const verdict = m34.verifyIntent(id, receipt)
+        if (!verdict.ok) {
+          // 提交前拒绝（绑定/目标/账本不符）：可证未提交——首例留痕 not_submitted 后按 failed 结案并停本批。
+          const priorAttempts = ledger?.attempts ?? 0
+          const mayHave = ledger?.may_have_submitted === true
+          store.atomic(() => {
+            const attemptId = priorAttempts === 0
+              ? store.deliveries.begin(id, { payloadSha256: receipt.artifact?.packageSha256, targetDigest: targetDigestOf(receipt.channel) })
+              : undefined
+            if (attemptId !== undefined) store.deliveries.resolveAttempt(id, attemptId, 'not_submitted', undefined, verdict.code)
+            store.deliveries.settle(id, 'failed', mayHave)
+          })
+          m34.close('gate_refused', verdict.code)
+          return
+        }
+      }
       if (receipt.artifact !== undefined && (ledger?.attempts ?? 0) >= MAX_ARTIFACT_ATTEMPTS) {
         // R3 §3.4: the same intent accumulates at most two submit attempts; unknown spends none of them and is never auto-retried.
         store.atomic(() => store.deliveries.settle(id, 'failed', ledger?.may_have_submitted === true))
@@ -231,6 +254,7 @@ export class Outbox implements OutboxPort {
             if (attemptId !== undefined) store.deliveries.resolveAttempt(id, attemptId, 'not_submitted', undefined, 'CAPABILITY_NOT_VERIFIED')
             store.deliveries.settle(id, 'failed', false)
           })
+          if (m34 !== undefined) m34.close('gate_refused', 'CAPABILITY_NOT_VERIFIED')
           return
         }
       }
@@ -245,6 +269,7 @@ export class Outbox implements OutboxPort {
         if (artifacts === undefined) {
           store.atomic(() => store.deliveries.resolveAttempt(id, attemptId!, 'not_submitted', undefined, 'ARTIFACT_PORT_UNAVAILABLE'))
           store.atomic(() => store.deliveries.settle(id, 'failed', false))
+          if (m34 !== undefined) m34.close('gate_refused', 'ARTIFACT_PORT_UNAVAILABLE')
           return
         }
         try {
@@ -252,6 +277,7 @@ export class Outbox implements OutboxPort {
         } catch (error) {
           store.atomic(() => store.deliveries.resolveAttempt(id, attemptId!, 'not_submitted', undefined, 'STAGE_FAILED'))
           store.atomic(() => store.deliveries.settle(id, 'failed', false))
+          if (m34 !== undefined) { m34.close('attempt_consumed', `STAGE_FAILED: ${String(error).slice(0, 150)}`); return }
           throw new Later(`Staging failed; retrying: ${String(error).slice(0, 200)}`)
         }
       }
@@ -266,18 +292,31 @@ export class Outbox implements OutboxPort {
           store.atomic(() => store.deliveries.resolveAttempt(id, attemptId!, 'not_submitted', undefined, 'NOT_SUBMITTED'))
           store.atomic(() => store.deliveries.settle(id, 'failed', false))
           if (staged !== undefined) this.host.artifacts?.releaseStage(staged.stagingId)
+          if (m34 !== undefined) { m34.close('attempt_consumed', `NOT_SUBMITTED: ${String(error.message).slice(0, 150)}`); return }
           throw new Later(`Not submitted; retrying: ${String(error.message).slice(0, 200)}`)
         }
         // Unexplained failure: converge to unknown (may have submitted); plain retries never re-send.
         store.atomic(() => store.deliveries.resolveAttempt(id, attemptId!, 'unknown', undefined, 'SUBMIT_OUTCOME_UNCLEAR'))
         store.atomic(() => store.deliveries.settle(id, 'unknown', true))
+        if (m34 !== undefined) m34.close('attempt_consumed', 'SUBMIT_OUTCOME_UNCLEAR')
         return
       }
-      if (sent === 'waiting') throw new Later('The Source is not installed')
+      if (sent === 'waiting') {
+        if (m34 !== undefined) {
+          // M34：Source 未安装＝可证未提交——按 not_submitted/failed 结案并停本批，不重排。
+          store.atomic(() => store.deliveries.resolveAttempt(id, attemptId!, 'not_submitted', undefined, 'SOURCE_WAITING'))
+          store.atomic(() => store.deliveries.settle(id, 'failed', false))
+          if (staged !== undefined) this.host.artifacts?.releaseStage(staged.stagingId)
+          m34.close('attempt_consumed', 'SOURCE_WAITING')
+          return
+        }
+        throw new Later('The Source is not installed')
+      }
       const result = typeof sent === 'string' ? { status: sent } : sent
       if (result.status === 'unknown') {
         store.atomic(() => store.deliveries.resolveAttempt(id, attemptId!, 'unknown', undefined, 'OUTCOME_UNKNOWN'))
         store.atomic(() => store.deliveries.settle(id, 'unknown', true))
+        if (m34 !== undefined) m34.close('attempt_consumed', 'OUTCOME_UNKNOWN')
         return
       }
       if (receipt.artifact !== undefined) {
@@ -292,10 +331,12 @@ export class Outbox implements OutboxPort {
           })
           store.receipts.settle(receipt, 'sent')
           if (staged !== undefined) this.host.artifacts?.releaseStage(staged.stagingId)
+          if (m34 !== undefined) m34.close('attempt_consumed', 'sent')
           return
         }
         store.atomic(() => store.deliveries.resolveAttempt(id, attemptId!, 'unknown', undefined, 'FILE_ACK_INCOMPLETE'))
         store.atomic(() => store.deliveries.settle(id, 'unknown', true))
+        if (m34 !== undefined) m34.close('attempt_consumed', 'FILE_ACK_INCOMPLETE')
         return
       }
       // 成功发送时把渠道确认层级与渠道消息 id 一并落到 attempt 上（§7.3：回执要绑定确认层级）。

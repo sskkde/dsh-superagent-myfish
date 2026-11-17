@@ -409,11 +409,13 @@ async function runRoleChain() {
       current_state: ['probe_echo', 'dialogue_notice', 'orchestrator_reply'],
     }),
     dialogue: lib.computeProfile({
-      router_required: ['probe_echo'],
-      principal_grant: ['probe_echo', 'orchestrator_ack', 'orchestrator_reply'],
-      role_allowed: ['probe_echo', 'orchestrator_ack', 'orchestrator_reply'],
-      ticket_mandate: ['probe_echo'],
-      current_state: ['probe_echo', 'orchestrator_ack', 'orchestrator_reply'],
+      // R3 契约（runtime.ts roleProfile）：Dialogue 的 profile 恒为空——它是唯一表达角色，通知由 runtime
+      // 投影组装而非模型工具体；空的 profile 会把继承面收窄到零，请求里不再出现任何工具体。
+      router_required: [],
+      principal_grant: [],
+      role_allowed: [],
+      ticket_mandate: [],
+      current_state: [],
     }),
     worker: lib.computeProfile({
       router_required: ['probe_echo'],
@@ -476,7 +478,9 @@ async function runRoleChain() {
       },
     },
     snapshot: input => myFish.snapshot({ role: input.role, audience: input.audience, at: input.at }),
-    profile: role => profiles[role],
+    // R3 起的 RoleSessions 宿主契约：profile 以 {role, purpose, taskRef} 对象调用（role-sessions.ts），
+    // 不再是裸 role 字符串——签名漂移会让 profile 永远 miss（'host-surface' 兜底 + 继承面不受限）。
+    profile: input => profiles[input.role],
     agentOptions: () => ({ provider: 'fake-myfish', model: 'fake-model' }),
     admissionDenied: () => live.admissionDenied,
     terminal: () => live.terminal,

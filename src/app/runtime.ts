@@ -38,6 +38,7 @@ import { pullEndNotices } from '../sources/github-pull.ts'
 import { HealthBoard } from '../infra/health.ts'
 import { Outbox } from './outbox.ts'
 import { Artifacts } from './artifacts.ts'
+import { bindM34Artifact, bindM34Ticket, createM34Gates, deliveryTargetDigest, parseM34RunPermit } from './m34-run-permit.ts'
 import { Passes } from './passes.ts'
 import { Setup } from './setup.ts'
 import { feishuSettings } from '../sources/feishu.ts'
@@ -225,7 +226,10 @@ export class Runtime extends Service implements SourceHost {
       store.set(KV.runtime.masterId, masterId)
       const commands = this.commands = new Commands(() => setup.deployment, setup.commandEnvironment, this.lifetime)
       const board = this.board
-      const effects = this.effects = new Effects(store, board)
+      // M34 单任务批次许可（R3 SnowLuma 详案 §5.3）：有许可记录时 Effects dispatch/Outbox deliver/本
+      // pass 只放行绑定 trigger 的任务与绑定 artifact intent；无许可记录时行为与原来完全一致。
+      const m34 = createM34Gates(store, error => { ctx.logger.warn('dsh-superagent: %s', error) })
+      const effects = this.effects = new Effects(store, board, () => Date.now(), m34.effectGate)
       const sources = this.sources = new SourceRegistry(() => store.settings(), board, kind => {
         // Sync source member lists once startup completes when a source plugin loads dynamically.
         if (kind.policy?.sync) void this.ready?.then(() => this.settings.syncable().includes(kind.kind) ? this.settings.sync(kind.kind) : undefined)
@@ -270,7 +274,7 @@ export class Runtime extends Service implements SourceHost {
       this.assessor = new MasterAssessor({ get engine() { return runtime.engine }, commands, get deployment() { return setup.deployment }, effects,
         settings: () => store.settings(), paused: () => this.paused(), threadContext: trigger => sources.threadContext(trigger),
         deliver: (id, text) => sessions.prompt(masterId, id, text, 'steer'), candidateCard: candidate => candidateCard(links, candidate) })
-      const outbox = this.outbox = new Outbox({ store, effects, sources, commands, paused: () => this.paused(),
+      const outbox = this.outbox = new Outbox({ store, effects, sources, commands, paused: () => this.paused(), m34Gate: m34.outboxGate,
         artifacts: {
           prepareDelivery: (manifestId, attemptId, intentId) => {
             const sealed = this.artifacts
@@ -351,7 +355,9 @@ export class Runtime extends Service implements SourceHost {
                 topic: ticket.title.slice(0, 80), at: ticket.updatedAt, revision: policyVersion(store.settings()), generation: 1,
                 text: ticket.title.slice(0, 600) })
             }
-            runtime.enqueueTicketAck(event.data.ticketId)
+            // M34 单任务许可：原 Engine 创建 Ticket 后在这里一次绑定票号；绑定任务本批不排 ack
+            // 自然通知轮（详案 §5.3——只要文件，不要通知，外发文本恒 0）。
+            if (!runtime.m34ClaimTicket(event.data.ticketId)) runtime.enqueueTicketAck(event.data.ticketId)
           }
           // R3 §3.2: an executor document reported with a Report is sealed by the fixed-code publisher effect after the
           // report transaction commits — never by a model round and never by an arbitrary write tool.
@@ -383,7 +389,7 @@ export class Runtime extends Service implements SourceHost {
       const evaluateDue = () => { engine.evaluateDue(); evals.set(evalsHealth(store)) }
       const passes = this.passes = new Passes({ engine: { receive: trigger => engine.receive(runtime.withRoute(trigger)), evaluateDue }, effects,
         health: this.runtimeHealth, lifetime: this.lifetime, configured: () => setup.configured(), closing: () => this.closing(),
-        securityTick: () => { this.observeChannelPolicy() } })
+        securityTick: () => { this.observeChannelPolicy() }, holdEvaluateDue: () => m34.holdEvaluateDue() })
       this.sourceDeps = { store, engine, outbox, commands, sources, get ready() { return runtime.ready },
         get deployment() { return setup.deployment }, configured: () => setup.configured(),
         get setupProblem() { return setup.problem }, get feishuProblem() { return setup.feishuProblem }, receive: trigger => passes.receive(trigger) }
@@ -1493,11 +1499,33 @@ export class Runtime extends Service implements SourceHost {
     if (channel === undefined) return
     const assignment = runningAssignment(ticket) ?? latestAssignment(ticket)
     const intentId = key('artifact-delivery', this.artifactDeliveryKey(ticket, info.manifestRevision, info.packageSha256))
+    // M34 单任务许可：封存完成后机器一次绑定交付义务事实（与 Outbox intent/delivery ledger 对账），
+    // 再记唯一 intent；绑定任务本批不排 task_notice 自然通知轮（详案 §5.3）。
+    const m34Bound = this.m34BindArtifact(intentId, info, channel)
     this.outbox.send({ id: intentId, channel, text: '', kind: 'notice', ticketId: ticket.id,
       ...(assignment !== undefined ? { execution: { ticketId: ticket.id, assignmentId: assignment.id, ownerEpoch: ticket.assignments.length } } : {}),
       artifact: { manifestId: info.manifestId, manifestRevision: info.manifestRevision, packageArtifactId: key('artifact-package', info.manifestId),
         bytes: info.bytes, packageSha256: info.packageSha256, filename: info.filename, deliveryKey: intentId, noticeKind: 'terminal' } })
-    this.enqueueTaskNotice(ticket, channel, info.filename, intentId)
+    if (!m34Bound) this.enqueueTaskNotice(ticket, channel, info.filename, intentId)
+  }
+  /**
+   * M34（详案 §5.3）：许可已认领且该票是绑定票时，原子绑定 trigger→ticket（一次）。返回是否发生了
+   * 绑定——绑定任务据此跳过 ack/task_notice 自然通知轮。
+   */
+  private m34ClaimTicket(ticketId: string): boolean {
+    const permit = parseM34RunPermit(this.store.get(KV.m34.permit))
+    if (permit === undefined || permit.status !== 'claimed' || permit.trigger_ref === undefined) return false
+    return bindM34Ticket(this.store, permit.trigger_ref, ticketId)
+  }
+  /** M34：Artifact 封存后一次绑定交付义务事实；非绑定票据返回 false，走原通知流程。 */
+  private m34BindArtifact(intentId: string, info: { ticketId: string; manifestId: string; manifestRevision: number; filename: string; bytes: number; packageSha256: string },
+    channel: ChannelRef): boolean {
+    const permit = parseM34RunPermit(this.store.get(KV.m34.permit))
+    if (permit === undefined || permit.status !== 'claimed' || permit.ticket_ref !== info.ticketId) return false
+    const mime = this.store.get(KV.artifacts.package(info.manifestId))?.mime ?? ''
+    return bindM34Artifact(this.store, { intent_id: intentId, manifest_id: info.manifestId, manifest_revision: info.manifestRevision,
+      package_sha256: info.packageSha256, bytes: info.bytes, mime, filename: info.filename, delivery_key: intentId,
+      target_digest: deliveryTargetDigest(channel) })
   }
   /**
    * R3 §3.5: the natural expression of a published document is the Dialogue role's closed task notice — ticket id, state,

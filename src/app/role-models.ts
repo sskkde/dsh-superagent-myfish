@@ -11,8 +11,10 @@ export async function resolveRoleModel(ctx: Context, model: RoleModel): Promise<
   return { provider: value.provider, model: value.model, ...(value.reasoningEffort ? { reasoningEffort: value.reasoningEffort } : {}) }
 }
 
-/** Seed a role's configured model onto a brand-new session before its first request, leaving later manual or durable selections intact. */
-export async function initializeRoleModel(ctx: Context, agent: Agent, model: RoleModel | null): Promise<void> {
+/** Seed a role's configured model onto a brand-new session before its first request, leaving later manual or durable selections intact.
+ * `persist` is the context that owns the persistence injection: inside `agents.create({ setup })` DSH hands the setup callback the
+ * agent's own context, which carries no service injections, so the caller passes its own context to flush with (R3 §12.1). */
+export async function initializeRoleModel(ctx: Context, agent: Agent, model: RoleModel | null, persist: Context = ctx): Promise<void> {
   if (!model) return
   if (agent.session.requestHeader() || agent.session.snapshotEvents().some(event => event.type === 'model/selection')) return
   const selected = await resolveRoleModel(ctx, model)
@@ -40,5 +42,5 @@ export async function initializeRoleModel(ctx: Context, agent: Agent, model: Rol
     ]
     return () => disposers.forEach(dispose => dispose())
   })
-  await ctx.sessionPersistence.flush()
+  await persist.sessionPersistence.flush()
 }

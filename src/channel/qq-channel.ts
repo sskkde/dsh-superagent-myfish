@@ -16,6 +16,8 @@
 import { timingSafeEqual } from 'node:crypto'
 import { randomUUID } from 'node:crypto'
 import { z } from 'zod'
+import { KV } from '../kv.ts'
+import { claimM34RunPermit, m34InboundView, parseM34RunPermit } from '../app/m34-run-permit.ts'
 import type { Store } from '../app/store.ts'
 import type { ChannelRef, ReceiveResult, Trigger } from '../core/index.ts'
 import { isoTime } from '../core/index.ts'
@@ -254,7 +256,12 @@ export function createQqChannelHost(deps: QqChannelHostDeps): QqChannelHost {
     // this private conversation maps to exactly one Ticket; ambiguity is recorded without fan-out and answered as a
     // clarification; a new addressed intent goes to the Brain role, never straight to a worker.
     if (isControlCommand(trigger, policy)) trigger.meta.control = true
-    const decision = resolveDecision(store, trigger, inbound, policy, deps.paused?.() ?? false)
+    // M34 单任务许可（R3 SnowLuma 详案 §5.3）：armed 许可且 bot/owner/recipient/输入 sha256/截止
+    // 精确匹配的唯一入站获得窄的有效运行视图；其余任何入站（含全局 paused 下的一切）保持原判。
+    const permit = parseM34RunPermit(store.get(KV.m34.permit))
+    const m34View = m34InboundView(permit, { bot_id: inbound.bot_id, actor_id: inbound.actor.id,
+      conversation_id: inbound.conversation_id, text: inbound.content.text, nowMs: Date.now() }).ok
+    const decision = resolveDecision(store, trigger, inbound, policy, (deps.paused?.() ?? false) && !m34View)
     trigger.meta.route = decision.action === 'ticket' && decision.ticketId !== null
       ? { mode: 'exact', ticketId: decision.ticketId }
       : { mode: 'none' }
@@ -280,6 +287,12 @@ export function createQqChannelHost(deps: QqChannelHostDeps): QqChannelHost {
           if (existing.payload_sha256 !== digest) return { status: 'conflict' as const }
           void deps.receive(trigger) // 已入库：幂等重放，Engine 以 trigger.id 去重
           return { status: 'duplicate' as const }
+        }
+        if (m34View) {
+          // M34：认领与接收同一事务——namespace 复核不过（旧 Ticket/待发 receipt/Effect）或已被
+          // 其他 trigger 认领时整事务回滚拒绝，绝不清空旧记录，也绝不让第二条输入启新任务。
+          const claimed = claimM34RunPermit(store, inbound.event_key)
+          if (!claimed.ok) throw new Error(claimed.code)
         }
         void deps.receive(trigger)
         store.channelReceive.put({
