@@ -30,6 +30,7 @@ function isRecord(value: unknown): value is JevAuditRecord {
     && r.shadow === true && typeof r.recorded_at === 'string'
 }
 
+/** Bounded, atomic, restart-readable audit log for Jev outcomes (never the safe-input text). */
 export class JevPersistedAudit {
   readonly path: string
   private loaded = false
