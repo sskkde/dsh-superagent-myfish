@@ -197,7 +197,13 @@ beforeEach(async () => {
                 return (scope === preset || own) && inherited.includes(name) || own && name === 'subagent' ? { name } : undefined
             },
             restrict: vi.fn((rule: { allow: string[] }) => {
-                if (rule.allow.some(name => !inherited.includes(name))) throw new Error('Restriction names a non-inherited tool')
+                // Role sessions (role-*) legally carry the MyFish task/brain surfaces; list the exact tools instead of
+                // allowing every `orchestrator_*` name, so a restriction naming another orchestrator tool still fails.
+                const roleTools = new Set(['brain_decide', 'orchestrator_read', 'orchestrator_thread_unrelated',
+                    'orchestrator_thread_follow', 'orchestrator_trigger_handback', 'orchestrator_report'])
+                const known = (name: string) => inherited.includes(name)
+                    || (sessionId.startsWith('role-') && roleTools.has(name))
+                if (rule.allow.some(name => !known(name))) throw new Error('Restriction names a non-inherited tool')
                 restricts.set(sessionId, [...restricts.get(sessionId) ?? [], rule]); return () => { }
             }),
             guard: vi.fn((check: Guard) => { guards.set(sessionId, check); return () => { } })
@@ -242,6 +248,17 @@ beforeEach(async () => {
             const built = buildSession(sessionId, meta?.agentPreset)
             await setup(built.agent.ctx, built.agent)
             agents.set(sessionId, built.agent as never)
+            bindScopeParent(built.agent, built.preset)
+            return { agent: built.agent, dispose: vi.fn(async () => { }) }
+        })
+        // The production resume fallback (runtime.ts roleHost): after a host restart the persisted role Session already
+        // exists and `create` refuses a second one, so the same setup composition is resumed by id instead.
+        ; (agents as unknown as { resume: unknown }).resume = vi.fn(async ({ resumeSessionId, setup }: {
+            resumeSessionId: string; agentOptions?: unknown; setup: (agentCtx: Context, agent: unknown) => Promise<void>
+        }) => {
+            const built = buildSession(resumeSessionId)
+            await setup(built.agent.ctx, built.agent)
+            agents.set(resumeSessionId, built.agent as never)
             bindScopeParent(built.agent, built.preset)
             return { agent: built.agent, dispose: vi.fn(async () => { }) }
         })
@@ -303,6 +320,108 @@ it('reserves a direct QQ report dispatch and persists only bounded task refusal 
         tool: 'orchestrator_read', code: 'TASK_REPORT_SLOT_RESERVED', dispatches: 1, max_dispatches: 2
     })
     expect(JSON.stringify(runtime.store.get(traceKey))).not.toContain('Generate a Markdown file')
+})
+
+const directTicketTrigger = (triggerId: string, text: string): Trigger => ({
+    id: triggerId, source: 'qq', threads: [{ source: 'qq', id: '10001' }],
+    actor: { source: 'qq', id: '10001' }, human: true, addressed: 'direct', at: '2026-11-22T08:00:00.000Z', text,
+    channel: { source: 'qq', thread: '10001', address: { kind: 'private', conversation_id: '10001' } }, meta: {}
+})
+
+const saveDirectTicket = (id: string, trigger: Trigger, overrides: Partial<Ticket> = {}): Ticket => {
+    const at = '2026-11-22T08:00:00.000Z'
+    const ticket: Ticket = {
+        id, title: 'Direct budget test', decisionId: 'decision-budget',
+        mandate: { strength: 'explicit', policyVersion: 'p1', basis: { via: 'addressed', addressed: 'direct' },
+            actor: { source: 'qq', id: '10001' }, scope: 'qq:private:10001' },
+        channels: [trigger.channel!], assignments: [{ id: 'assignment-budget', state: 'running', createdAt: at, startedAt: at, mode: 'direct' }],
+        inputs: [], undelivered: [], createdAt: at, updatedAt: at, origin: { triggerId: trigger.id, triggerIds: [trigger.id] }, ledgerRevision: 1,
+        ...overrides,
+    }
+    runtime.store.tickets.save(ticket)
+    return ticket
+}
+
+const taskPhases = (id: string) => runtime.store.keys(`myfish:task:trace:${id}:`)
+    .map(key => runtime.store.get<Record<string, unknown>>(key)?.phase as string | undefined)
+
+it('ends a direct ticket deterministically when its budget is exhausted without a report — restart recovery never leaves it open', () => {
+    const id = 'task-budget-exhausted-terminal'
+    runtime.store.triggers.save(directTicketTrigger(`qq:v1:90000:private:10001:${id}`, 'Generate a Markdown file'))
+    // The R4 real run's stuck-ticket shape: every dispatch spent, no report recorded, and the round dead (a restart).
+    saveDirectTicket(id, runtime.store.triggers.get(`qq:v1:90000:private:10001:${id}`)!, { taskBudget: { dispatches: 2, toolMs: 50 } })
+    const enqueue = vi.spyOn(runtime.effects, 'enqueue')
+    const internal = runtime as unknown as { enqueueTaskExecution(id: string, recoveryNote?: string): void }
+    internal.enqueueTaskExecution(id, 'The host restarted during this direct execution round.')
+    // The deterministic terminal: the ledger records the give-up (never a fabricated Report), the Assignment ends with it,
+    // and the mechanical status-only fallback is enqueued — the same facts a human-visible notice carries.
+    expect(runtime.store.tickets.get(id)!.ended).toMatchObject({ by: 'executor', outcome: 'dropped', reason: 'dispatch budget exhausted without a report' })
+    expect(runtime.store.tickets.get(id)!.assignments[0]!.state).toBe('ended')
+    expect(enqueue).toHaveBeenCalledWith('artifact_publish', `artifact-status:${id}`, { ticketId: id, mode: 'status_only', reason: 'dropped' })
+    const phases = taskPhases(id)
+    expect(phases).toContain('round-skipped-budget-exhausted')
+    // No model round is reopened for the dead budget.
+    expect(phases).not.toContain('round-queued')
+    enqueue.mockRestore()
+})
+
+it('ends a direct ticket when its round idles with the budget spent and still no report', async () => {
+    const id = 'task-round-idle-exhausted'
+    const triggerId = `qq:v1:90000:private:10001:${id}`
+    runtime.store.triggers.save(directTicketTrigger(triggerId, 'Generate a Markdown file'))
+    // One of two dispatches already spent; the round below spends the last slot on a non-report that fails after its
+    // reservation (simulated by the fake round's budget bump) and then idles with no report.
+    saveDirectTicket(id, runtime.store.triggers.get(triggerId)!, { taskBudget: { dispatches: 1, toolMs: 10 } })
+    runtime.setCoreSource(() => ({
+        revision: 'stub-core',
+        snapshot: () => ({ revision: "core-r1", personaRevision: "p1", diaryRevision: "d1", moodRevision: "m1", moodAsOf: null, audience: "owner_private", diary: [], sections: [] }),
+        management: { parse: () => ({ ok: false as const, code: 'NOT_A_COMMAND' }), execute: async () => ({ ok: false as const, code: 'NOT_A_COMMAND' }) }
+    }))
+    const agentsFake = agents as unknown as { create: { getMockImplementation(): (args: unknown) => unknown; mockImplementation(fn: unknown): void } }
+    const realCreate = agentsFake.create.getMockImplementation()!
+    agentsFake.create.mockImplementation(async (rawArgs: unknown) => {
+        const args = rawArgs as { sessionId: string; meta?: { agentPreset?: string }; setup: (agentCtx: Context, agent: unknown) => Promise<void> }
+        const result = await realCreate(args)
+        // The round's fake model burns the last dispatch and never reports: whenIdle runs with the budget exhausted.
+        const roundAgent = agents.get(args.sessionId) as unknown as { whenIdle: () => Promise<void> }
+        roundAgent.whenIdle = async () => {
+            const ticket = runtime.store.tickets.get(id)
+            if (ticket !== undefined && ticket.taskBudget?.dispatches === 1) {
+                runtime.store.tickets.save({ ...ticket, taskBudget: { dispatches: 2, toolMs: 30 } })
+            }
+        }
+        return result
+    })
+    const internal = runtime as unknown as { enqueueTaskExecution(id: string, recoveryNote?: string): void }
+    internal.enqueueTaskExecution(id)
+    await vi.waitFor(() => expect(runtime.store.tickets.get(id)!.ended).toBeDefined())
+    expect(runtime.store.tickets.get(id)!.ended).toMatchObject({ by: 'executor', outcome: 'dropped' })
+    expect(taskPhases(id)).toEqual(expect.arrayContaining(['round-queued', 'round-idle-no-report', 'round-terminal-budget-exhausted']))
+    agentsFake.create.mockImplementation(realCreate)
+})
+
+it('resumes an existing role session after a restart instead of failing on SessionAlreadyExistsError', async () => {
+    const logical = 'brain:restart-resume'
+    runtime.setCoreSource(() => ({
+        revision: 'stub-core',
+        snapshot: () => ({ revision: "core-r1", personaRevision: "p1", diaryRevision: "d1", moodRevision: "m1", moodAsOf: null, audience: "owner_private", diary: [], sections: [] }),
+        management: { parse: () => ({ ok: false as const, code: 'NOT_A_COMMAND' }), execute: async () => ({ ok: false as const, code: 'NOT_A_COMMAND' }) }
+    }))
+    const agentsFake = agents as unknown as { create: unknown; resume: unknown }
+    const realCreate = agentsFake.create
+    // The RC2 registry refuses a second create for a persisted Session id (the R4 real run's silent `none` route).
+    agentsFake.create = vi.fn(async () => {
+        const error = new Error('session already exists')
+        ;(error as { name?: string }).name = 'SessionAlreadyExistsError'
+        throw error
+    })
+    const handle = await (runtime as unknown as { roleSessions: { open(input: Record<string, unknown>): Promise<{ agentSessionId: string }> } })
+        .roleSessions.open({
+            logicalSessionId: logical, role: 'brain', purpose: 'decision', generation: 1, audience: 'private', at: new Date().toISOString()
+        })
+    expect((agentsFake.resume as ReturnType<typeof vi.fn>).mock.calls[0]![0]).toMatchObject({ resumeSessionId: handle.agentSessionId })
+    expect(agents.has(handle.agentSessionId)).toBe(true)
+    agentsFake.create = realCreate
 })
 
 it('does not offer an old idle private QQ task as an implicit attach target for a new owner request', () => {

@@ -1,7 +1,7 @@
 /** The domain Engine: the single entry point of the core, and the role interfaces its callers receive. */
 import { UserError } from './errors.ts'
 import { isoTime, liveTicket } from './model.ts'
-import type { ChannelRef, Decision, ExecutionRef, PolicyEffect, ThreadRef, Ticket, Trigger } from './model.ts'
+import type { ChannelRef, Decision, ExecutionRef, PolicyEffect, ThreadRef, Ticket, TicketOutcome, Trigger } from './model.ts'
 import type { Candidate, Repositories } from './ports.ts'
 import type { EngineOptions } from './part.ts'
 import { Assignments, type WorkerReport } from './assignments.ts'
@@ -166,6 +166,16 @@ export class Engine {
    * @throws UserError when the ticket is unknown.
    */
   stopTicket(ticketId: string, reason?: string): Ticket { return this.repo.atomic(() => this.tickets.stop(ticketId, reason)) }
+  /**
+   * The runtime's deterministic executor-side end of an open ticket (P1-3): a direct round whose dispatch budget is
+   * exhausted without any report can neither report nor act any more, so the ledger records the give-up outcome instead of
+   * leaving the accepted ticket open forever (the R4 real run's stuck tickets). An end without an executor document gets the
+   * mechanical status-only fallback from the `ticket.ended` handler.
+   * @throws UserError when the ticket is unknown.
+   */
+  endTicketByExecutor(ticketId: string, outcome: TicketOutcome, reason?: string): Ticket {
+    return this.repo.atomic(() => { this.tickets.end(ticketId, 'executor', outcome, undefined, reason); return this.repo.tickets.get(ticketId)! })
+  }
   /**
    * A person retries a ticket whose worker reported failed or blocked (or whose input delivery failed): the stalled
    * Assignment ends and a new one starts under the same Mandate.

@@ -2154,6 +2154,11 @@ export class Runtime extends Service implements SourceHost {
                 dispatches: ticket.taskBudget?.dispatches ?? 0, max_dispatches: dispatchLimit,
                 pending_inputs: ticket.undelivered.length
             })
+            // P1-3: a budget exhausted with no report can neither report nor act (the guard reserves the last slot for a
+            // report, and a report call that fails after its reservation still spends the slot). When no round is open — a
+            // restart recovery or a re-route onto a dead round — the ticket ends deterministically instead of staying open
+            // forever; an open round ends the ticket itself when it idles without a report (the `round-idle-no-report` branch).
+            if (this.taskSessions.get(ticketId) === undefined) this.endBudgetExhaustedTicket(ticketId)
             return
         }
         if (assignment.state === 'pending') this.engine.assignmentStarted(ticketId, assignment.id)
@@ -2218,6 +2223,17 @@ export class Runtime extends Service implements SourceHost {
                 if (flushed !== undefined && flushAssignment !== undefined && flushAssignment.id === assignment.id && flushed.undelivered.length) {
                     this.executor.deliver(flushed, flushAssignment)
                 }
+                // P1-3: a round that idled with its dispatch budget spent and still no report is over — every later call is
+                // refused, so the ticket ends deterministically instead of staying open (the R4 real run's stuck tickets).
+                const spent = this.store.tickets.get(ticketId)
+                if (spent !== undefined && liveTicket(spent) && report === undefined
+                    && (spent.taskBudget?.dispatches ?? 0) >= this.directDispatchLimit(spent)) {
+                    this.traceTaskExecution(ticketId, assignment.id, 'round-terminal-budget-exhausted', {
+                        dispatches: spent.taskBudget?.dispatches ?? 0, max_dispatches: this.directDispatchLimit(spent),
+                        pending_inputs: spent.undelivered.length
+                    })
+                    this.endBudgetExhaustedTicket(ticketId)
+                }
             } catch (error) {
                 this.traceTaskExecution(ticketId, assignment.id, 'round-failed', {
                     code: taskErrorCode(error),
@@ -2226,6 +2242,14 @@ export class Runtime extends Service implements SourceHost {
                 throw error
             }
         })
+    }
+    /**
+     * The deterministic executor-side give-up of a direct ticket whose dispatch budget was spent without any report
+     * (P1-3): the ledger records `dropped` — never a fabricated Report — and the `ticket.ended` handler's mechanical
+     * status-only fallback notifies the owner. The ending also stops the executor, so no model round reopens.
+     */
+    private endBudgetExhaustedTicket(ticketId: string): void {
+        this.engine.endTicketByExecutor(ticketId, 'dropped', 'dispatch budget exhausted without a report')
     }
     /** The stable delivery key of one artifact delivery: target, notice kind, document origin, manifest revision and package hash (R3 §3.4). */
     private artifactDeliveryKey(ticket: Ticket, manifestRevision: number, packageSha256: string): string {
