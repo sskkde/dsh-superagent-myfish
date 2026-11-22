@@ -69,6 +69,7 @@ import { validateMyFishCoreShape, validateMyFishOwnerPort } from '../router/myfi
 import type { ChannelPolicy } from '../channel/acl.ts'
 import { createJevAdapter, jevRequestFields, type JevAdapterOptions } from '../router/jev-adapter.ts'
 import { JEV_DEADLINE_MS_DEFAULT, type JevAudit, type JevSignalPort, type JevTransport } from '../router/jev-port.ts'
+import { JEVAUDIT_MAX_ENTRIES, JevPersistedAudit, type JevAuditRecord } from '../router/jev-persisted-audit.ts'
 import { createConfiguredJevNeoHorseTransport } from '../router/jev-neohorse.ts'
 import { createMyFishMemoryAuthority, MYFISH_POLICY_SCOPE, type MyFishMemoryAuthority } from '../router/myfish-memory-authority.ts'
 import type { EnvironmentRuleView } from './views/myfish.ts'
@@ -279,6 +280,7 @@ export class Runtime extends Service implements SourceHost {
     /** R4 §9: the typed Jev shadow port; its transport is absent until an approved endpoint installs one. */
     private jevOptions?: JevAdapterOptions
     private jevAdapter?: JevSignalPort & { readonly auditTrail: () => readonly JevAudit[] }
+    private jevAuditStore?: JevPersistedAudit
     private jevRequestCount = 0
     private lastJevOutcome: string | null = null
     /** R4 §4.2: trusted facts for the OpenViking broker (owner/epoch/audience/deny/Outbox receipt). */
@@ -581,6 +583,14 @@ export class Runtime extends Service implements SourceHost {
                         },
                         at: receipt.delivery?.updated_at ?? null,
                     }
+                },
+                // rev5 (D1): the full receipt state, so a durably `dropped` intent is never mistaken for one still in flight.
+                receiptStatus: intentId => {
+                    const receipt = this.store.receipts.get(intentId)
+                    return receipt === undefined ? 'missing'
+                        : receipt.status === 'sent' ? 'sent'
+                        : receipt.status === 'pending' ? 'pending'
+                        : 'dropped'
                 },
                 // R4 §6.2: the real inbound and assistant-final bindings; both are durable and re-checked on every capture.
                 inboundCapture: messageId => this.inboundCaptureRow(messageId),
@@ -1324,11 +1334,27 @@ export class Runtime extends Service implements SourceHost {
 
     /** R4 §9: install/remove the typed Jev transport; real endpoints only after the approved preflight. */
     setJevTransport(transport: JevTransport | undefined): void { if (this.jevOptions !== undefined) this.jevOptions.transport = transport }
-    jevStatus(): { enabled: boolean; requests: number; last: string | null; audit: readonly JevAudit[] } {
+    jevStatus(): { enabled: boolean; requests: number; last: string | null; audit: readonly JevAudit[]; audit_path: string | null; persisted_audit: readonly JevAuditRecord[] } {
         return {
             enabled: this.jevAdapter?.enabled === true, requests: this.jevRequestCount, last: this.lastJevOutcome,
-            audit: this.jevAdapter?.auditTrail() ?? []
+            audit: this.jevAdapter?.auditTrail() ?? [],
+            // rev5 (D2): the durable audit face — the state-dir file and its entries, readable after a restart, are the
+            // verifiable evidence for real Jev calls (the in-process trail alone proved nothing).
+            audit_path: this.jevAuditPath(),
+            persisted_audit: this.jevAuditLog().entries(),
         }
+    }
+
+    /** rev5 (D2): the persisted Jev audit log under the state dir (created lazily, never on the hot import path). */
+    private jevAuditLog(): JevPersistedAudit {
+        if (this.jevAuditStore === undefined) {
+            this.jevAuditStore = new JevPersistedAudit(this.machine.stateDir, JEVAUDIT_MAX_ENTRIES,
+                message => this.ctx.logger.warn('dsh-superagent: %s', message))
+        }
+        return this.jevAuditStore
+    }
+    private jevAuditPath(): string | null {
+        try { return this.jevAuditLog().path } catch { return null }
     }
 
     /**
@@ -1342,12 +1368,20 @@ export class Runtime extends Service implements SourceHost {
         if (safe.length === 0) return
         this.jevRequestCount++
         const fields = jevRequestFields(`jev-${randomUUID()}`, 'route', safe)
-        void adapter.classify(fields, this.stopped.signal).then((outcome: { ok: boolean; code?: string }) => {
+        void adapter.classify(fields, this.stopped.signal).then((outcome: { ok: boolean; code?: string; audit?: JevAudit }) => {
             this.lastJevOutcome = outcome.ok ? 'ok' : (outcome.code ?? 'JEV_UNKNOWN')
+            // rev5 (D2): every real request/result lands one bounded record in the durable audit file. The record carries
+            // hashes/enums only — never the safe_input text, tokens, credentials or the provider's raw response.
+            if (outcome.audit !== undefined) this.jevAuditLog().record(outcome.audit)
         }).catch((error: unknown) => {
             // A provider failure is a fallback, never a retry: the Router already ran deterministically.
             this.lastJevOutcome = 'JEV_TRANSPORT_ERROR'
             void error
+            this.jevAuditLog().record({
+                request_id: fields.request_id, kind: fields.kind, question_revision: this.jevOptions?.questionRevision ?? 'jev-q-v1',
+                input_sha256: fields.input_sha256, started_at: new Date().toISOString(), elapsed_ms: 0,
+                outcome: 'JEV_TRANSPORT_ERROR', attempts: 1, shadow: true,
+            })
         })
     }
 

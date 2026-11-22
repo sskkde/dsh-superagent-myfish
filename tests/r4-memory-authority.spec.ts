@@ -121,3 +121,57 @@ describe('R4 memory authority: canonical capture bindings (R4 §6.2)', () => {
     expect(authority.canonicalSent(unbound)).toEqual({ ok: false, code: 'SENT_UNBOUND' })
   })
 })
+
+describe('rev5 D1: receipt status distinction and the dropped head blocker', () => {
+  const sentEvent = { type: 'assistant/message', data: { message: { id: 'msg-out', role: 'assistant' } } }
+  const receipt = (id: string) => ({ intent_id: id, message_id: 'm-1', channel: { source: 'qq', thread: '10001', kind: 'private' as const }, at: '2026-11-22T00:00:00.000Z' })
+  const bound = (overrides: Partial<MyFishMemoryAuthoritySource> = {}): MyFishMemoryAuthoritySource => ({
+    ownerId: () => '10001',
+    policyEpoch: () => 4,
+    audienceOf: () => null,
+    sourceState: () => ({ denied: false, generation: 0, revision: null }),
+    sentReceipt: () => null,
+    inboundCapture: () => null,
+    inboundReceipt: () => null,
+    sentCapture: (id) => id === 'msg-out' ? 'intent-1' : null,
+    dialogueSession: () => false,
+    ...overrides,
+  })
+
+  it('receiptStatus distinguishes sent / pending / dropped / missing, and falls back to the sentReceipt-only view', () => {
+    const authority = createMyFishMemoryAuthority(bound({
+      receiptStatus: (id) => id === 'i-sent' ? 'sent' : id === 'i-pending' ? 'pending' : id === 'i-dropped' ? 'dropped' : 'missing',
+    }))
+    expect(authority.receiptStatus('i-sent')).toBe('sent')
+    expect(authority.receiptStatus('i-pending')).toBe('pending')
+    expect(authority.receiptStatus('i-dropped')).toBe('dropped')
+    expect(authority.receiptStatus('i-none')).toBe('missing')
+    // A source without the new method keeps working: sent → sent, everything else degrades to missing (never invented).
+    const legacy = createMyFishMemoryAuthority(bound({ sentReceipt: (id) => id === 'i-sent' ? receipt(id) : null }))
+    expect(legacy.receiptStatus('i-sent')).toBe('sent')
+    expect(legacy.receiptStatus('i-none')).toBe('missing')
+  })
+
+  it('a bound final whose Outbox intent was durably dropped is refused non-retryably as SENT_DROPPED, not pending', () => {
+    // The rev4 real-run defect: the dropped intent answered RECEIPT_NOT_SENT, the OV replay mapped it to pending and
+    // `replayPending` broke behind the stale head item forever.
+    const authority = createMyFishMemoryAuthority(bound({ receiptStatus: (id) => id === 'intent-1' ? 'dropped' : 'missing' }))
+    expect(authority.canonicalSent(sentEvent)).toEqual({ ok: false, code: 'SENT_DROPPED' })
+    expect(authority.isConfirmedSent(sentEvent)).toBe(false)
+    // `sentReceipt` keeps its old contract: only a durable sent receipt admits.
+    expect(authority.sentReceipt('intent-1')).toEqual({ ok: false, code: 'RECEIPT_NOT_SENT' })
+  })
+
+  it('keeps the sent and waitable-pending paths unchanged', () => {
+    const sent = createMyFishMemoryAuthority(bound({
+      sentReceipt: (id) => id === 'intent-1' ? receipt(id) : null,
+      receiptStatus: (id) => id === 'intent-1' ? 'sent' : 'pending',
+    }))
+    expect(sent.canonicalSent(sentEvent)).toEqual({ ok: true, intent_id: 'intent-1' })
+    const inflight = createMyFishMemoryAuthority(bound({ receiptStatus: () => 'pending' }))
+    expect(inflight.canonicalSent(sentEvent)).toEqual({ ok: false, code: 'RECEIPT_NOT_SENT' })
+    // Without the new method the binding+sentReceipt path stays exactly as before.
+    const legacySent = createMyFishMemoryAuthority(bound({ sentReceipt: (id) => id === 'intent-1' ? receipt(id) : null }))
+    expect(legacySent.canonicalSent(sentEvent)).toEqual({ ok: true, intent_id: 'intent-1' })
+  })
+})

@@ -29,6 +29,12 @@ export interface AuthoritySentReceipt {
   readonly at: string | null
 }
 
+/**
+ * The Outbox receipt state of one intent, distinguished so a durably `dropped` intent is never confused with one that
+ * is merely still in flight (`pending`). `missing` means the ledger holds no row for the id at all.
+ */
+export type AuthorityReceiptStatus = 'sent' | 'pending' | 'dropped' | 'missing'
+
 /** One durable binding: a Dialogue-session user message the Router created from a real, already-received inbound. */
 export interface AuthorityInboundCapture {
   readonly inbound_id: string
@@ -55,6 +61,11 @@ export interface MyFishMemoryAuthoritySource {
   sourceState(sourceId: string): AuthoritySourceState
   /** The Outbox receipt for one intent; only a durable `sent` receipt may authorize assistant capture. */
   sentReceipt(intentId: string): AuthoritySentReceipt | null
+  /**
+   * The full receipt state of one intent. Optional so existing sources keep working; when absent the authority
+   * falls back to the `sentReceipt`-only view (`sent`/`missing`), which cannot distinguish `pending` from `dropped`.
+   */
+  receiptStatus?(intentId: string): AuthorityReceiptStatus
   /** Durable inbound binding for one DSH user-message id (written when the Router delivered the real inbound). */
   inboundCapture(messageId: string): AuthorityInboundCapture | null
   /** Durable channel-receive row by inbound id; the second, independent proof that the inbound was really received. */
@@ -72,6 +83,8 @@ export interface MyFishMemoryAuthority {
   audienceOf(scope: string): ContractAudience | null
   sourceState(sourceId: string): AuthoritySourceState
   sentReceipt(intentId: string): ({ readonly ok: true } & AuthoritySentReceipt) | { readonly ok: false; readonly code: 'RECEIPT_NOT_SENT' }
+  /** The full receipt state of one intent (`sent`/`pending`/`dropped`/`missing`), for the capture replay gate. */
+  receiptStatus(intentId: string): AuthorityReceiptStatus
   /** Reference for a confirmed capture; the broker re-checks the current audience/deny state on every use. */
   sourceRef(input: { id: string; revision: string; audience: ContractAudience; purpose: string }): SourceRef | null
   /**
@@ -150,6 +163,14 @@ export function createMyFishMemoryAuthority(source: MyFishMemoryAuthoritySource)
     if (messageId === null) return { ok: false, code: 'MESSAGE_ID_UNKNOWN' }
     const intent = source.sentCapture(messageId)
     if (intent !== null) {
+      // rev5 (D1): the receipt state is read in full. A binding whose Outbox intent was durably `dropped` can never
+      // become sent — it must be refused with a non-retryable, distinct code (the replay gate dequeues on it) instead
+      // of the waitable `RECEIPT_NOT_SENT`, which used to block the whole pending queue behind a stale notice capture.
+      const status = source.receiptStatus !== undefined
+        ? source.receiptStatus(intent)
+        : source.sentReceipt(intent) !== null ? 'sent' as const : 'missing' as const
+      if (status === 'dropped') return { ok: false, code: 'SENT_DROPPED' }
+      if (status !== 'sent') return { ok: false, code: 'RECEIPT_NOT_SENT' }
       const receipt = source.sentReceipt(intent)
       if (receipt === null) return { ok: false, code: 'RECEIPT_NOT_SENT' }
       return { ok: true, intent_id: receipt.intent_id }
@@ -177,6 +198,9 @@ export function createMyFishMemoryAuthority(source: MyFishMemoryAuthoritySource)
       const receipt = source.sentReceipt(intentId)
       return receipt === null ? { ok: false as const, code: 'RECEIPT_NOT_SENT' as const } : { ok: true as const, ...receipt }
     },
+    receiptStatus: (intentId: string): AuthorityReceiptStatus => source.receiptStatus !== undefined
+      ? source.receiptStatus(intentId)
+      : source.sentReceipt(intentId) !== null ? 'sent' : 'missing',
     sourceRef(input: { id: string; revision: string; audience: ContractAudience; purpose: string }): SourceRef | null {
       const state = source.sourceState(input.id)
       if (state.denied) return null
