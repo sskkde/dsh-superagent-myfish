@@ -131,6 +131,9 @@ importers:
       '@types/react-dom':
         specifier: 18.3.7
         version: 18.3.7(@types/react@18.3.28)
+      dsh-my-fish:
+        specifier: file:../dsh-my-fish
+        version: file:../dsh-my-fish
       jsdom:
         specifier: 29.1.1
         version: 29.1.1
@@ -597,6 +600,9 @@ packages:
   detect-libc@2.1.2:
     resolution: {integrity: sha512-Btj2BOOO83o3WyH59e8MgXsxEQVcarkUOpEYrubB0urwnN10yQ364rsiByU11nZlqWYZm05i/of7io4mzihBtQ==}
     engines: {node: '>=8'}
+
+  dsh-my-fish@file:../dsh-my-fish:
+    resolution: {directory: ../dsh-my-fish, type: directory}
 
   dts-resolver@3.0.0:
     resolution: {integrity: sha512-1T1f+z+4tl9XD+m+0HBgWoL/nm0bOIffyWaUuUSBlFg/86IWvfx+wjNaO/ybU0AJzG9/Mi5hBUgGV6zCmWEN7Q==}
@@ -1385,6 +1391,8 @@ snapshots:
   defu@6.1.7: {}
 
   detect-libc@2.1.2: {}
+
+  dsh-my-fish@file:../dsh-my-fish: {}
 
   dts-resolver@3.0.0: {}
 

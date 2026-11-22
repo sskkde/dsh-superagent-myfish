@@ -6,8 +6,10 @@ import { KV } from './kv.ts'
 import type { ChannelPolicy } from './channel/acl.ts'
 import type { RoleSnapshotSource } from './app/runtime.ts'
 import { Config, machineOf, type DeploymentConfig } from './deployment.ts'
+import { createMyFishManagementIntake, validateManagementSurface } from './router/myfish-management.ts'
 
 import { createQqChannelHost, qqSourceKind, type QqBridgeSendResult, type QqBridgeFileResult } from './channel/qq-channel.ts'
+import { myfishTestDirectoryKind } from './sources/myfish-test-directory.ts'
 
 export const name = 'dsh-superagent'
 export const inject = ['agents', 'sessionController', 'sessionPersistence', 'workspaceRegistry', 'permissionPresets', 'tools', 'systemPrompt', 'skills', 'webServer', 'llm', 'subprocess']
@@ -16,6 +18,13 @@ export async function apply(ctx: Context, config: DeploymentConfig): Promise<voi
   const machine = machineOf(config)
   // Volatile trusted policy accessor: read on every inbound AND on every security pass, so a grant removed in
   // the host config is revoked through the production chain before the next role/tool/send is admitted.
+  // R5 §4.2/§5.3: the single management owner binding, read fresh on every management decision (volatile config).
+  const currentManagementOwnerId = (): string => {
+    const configured = config.channelPolicy === undefined
+      ? undefined
+      : (config.channelPolicy as unknown as { get(): { managementOwnerId?: string } }).get()
+    return configured?.managementOwnerId ?? ''
+  }
   const currentPolicy = (): ChannelPolicy | undefined => {
     const configured = config.channelPolicy === undefined
       ? undefined
@@ -38,6 +47,12 @@ export async function apply(ctx: Context, config: DeploymentConfig): Promise<voi
   runtime.setChannelPolicySource(currentPolicy)
   // R2 §8.1: the core plugin provides the read-only identity snapshot; without it role sessions fail closed.
   runtime.setCoreSource(() => ctx.get('myFishCore' as never) as RoleSnapshotSource | undefined)
+  // R4/R5: the full core (bounded owner port) and the explicit single manager binding; both re-read per use.
+  runtime.setMyFishCoreSource(() => ctx.get('myFishCore' as never))
+  runtime.setManagementOwnerIdSource(currentManagementOwnerId)
+  // R5 §7.3: the single test-directory SourceKind is installed on every host (with or without a QQ bridge); its instance
+  // stays inert until the deployment configures a canonical root, an explicit subscription and its own test-only rule.
+  runtime.sources.register(myfishTestDirectoryKind() as never)
   ctx.effect(() => async () => { await runtime.stop() })
   await runtime.ready
   // R1 收口：宿主侧可信通道。只在 QQ 桥真正出现时认证 transport、注册 handler、
@@ -94,9 +109,17 @@ export async function apply(ctx: Context, config: DeploymentConfig): Promise<voi
       // R3 §3.4: the verified file capability is durable KV evidence (registered by the deployment or an approved
       // verification batch), read fresh on every gate — never a peer's self-declared supports=true.
       const fileCapabilities = () => runtime.store.get(KV.channel.capability('qq'))
+      // R4 §8.4: the owner-private management intake consumes control commands at the trusted seam (no Ticket, no
+      // learning, no Brain turn); the core surface is re-validated on every event, never cached from model input.
+      const myFishManagement = createMyFishManagementIntake({
+        surface: () => validateManagementSurface(ctx.get('myFishCore' as never)),
+        policyEpoch: scope => runtime.admission.epoch(scope as never),
+        managementOwnerId: currentManagementOwnerId,
+      })
       const channel = createQqChannelHost({ store: runtime.store, receive: trigger => runtime.receive(trigger), policy: currentPolicy,
         transportToken: currentToken, sendViaBridge, sendViaBridgeFile, fileCapabilities, paused: () => runtime.processingPaused,
-        afterReceive: (trigger, decision) => runtime.afterReceive(trigger, decision) })
+        afterReceive: (trigger, decision) => runtime.afterReceive(trigger, decision), myFishManagement,
+        jevObservation: input => runtime.observeJev(input) })
       child.effect(() => () => channel.close())
       // router-only 出站走原 Outbox → SourceRegistry → 桥发送 seam（唯一发送事实源）
       runtime.sources.register(qqSourceKind({ sendViaBridge, sendViaBridgeFile, fileCapabilities, policy: currentPolicy }) as never)
@@ -148,3 +171,13 @@ export { Artifacts, canonicalJson, manifestHash, zipCreate, zipVerify, MAX_DOCUM
 export type { ArtifactManifestV1, ArtifactEntryV1, ArtifactPublicationV1, DocumentOriginV1, StagedRefV1, SealedDeliveryRefV1, ChannelCapabilitiesV1 } from './app/artifacts.ts'
 export { executorTools } from './app/tools/executor.ts'
 export { KV } from './kv.ts'
+// R4 memory/persona/Jev surface: the typed Jev seam and the owner management intake (isolation fixture drives these).
+export { createJevAdapter, parseJevResponse, jevRequestFields } from './router/jev-adapter.ts'
+export { createMyFishMemoryAuthority, MYFISH_POLICY_SCOPE } from './router/myfish-memory-authority.ts'
+export type { MyFishMemoryAuthority, MyFishMemoryAuthoritySource, AuthoritySentReceipt, AuthoritySourceState } from './router/myfish-memory-authority.ts'
+export { myfishTestDirectoryKind, TestDirectoryWatcher, TestDirectoryConfigSchema, MYFISH_TEST_DIRECTORY, MYFISH_TEST_DIRECTORY_HEALTH } from './sources/myfish-test-directory.ts'
+export type { EnvironmentEvent, EnvironmentIntake, EnvironmentIntakeResult, TestDirectoryConfig } from './sources/myfish-test-directory.ts'
+export { JEV_DEADLINE_MS_DEFAULT, JEV_SAFE_INPUT_MAX_CHARS } from './router/jev-port.ts'
+export type { JevAudit, JevErrorCode, JevOutcome, JevRequest, JevResponse, JevSignal, JevSignalPort, JevTransport } from './router/jev-port.ts'
+export { createMyFishManagementIntake, validateManagementSurface, validateMyFishCoreShape, validateMyFishOwnerPort, MANAGEMENT_COMMAND_PREFIX } from './router/myfish-management.ts'
+export type { ManagementIntakeResult, ManagementSurface, MyFishManagementIntake } from './router/myfish-management.ts'

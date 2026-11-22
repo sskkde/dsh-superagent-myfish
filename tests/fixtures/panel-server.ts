@@ -397,6 +397,27 @@ const ROUTES: { [K in keyof Api]: Route<K> } = {
       skills: Object.fromEntries(skills),
       orchestrator: composePrompt(body, 'orchestrator'), worker: composePrompt(body, 'worker'), scope: '' }
   } },
+  // R5: the MyFish owner page reads only these bounded routes; the fixture returns the empty/default state.
+  'GET myfish/status': { answer: () => ({ status: { revision: 'r2-initial', identityRevision: 'r2-initial', storageMode: 'domain' as const,
+    timeZone: 'Asia/Shanghai', personaRevision: 'r2-initial', personaRuleCount: 0, diaryRevision: 'diary-empty-v1', diaryEntries: 0,
+    diaryRemoved: 0, diaryQuota: { day_key: '', appended: 0 }, samples: { pending: 0, approved: 0, revoked: 0 }, mood: 'disabled' as const,
+    generatedAt: '2026-11-19T00:00:00.000Z' } }) },
+  'GET myfish/persona': { answer: () => ({ revision: 'r2-initial', rules: [], history: [],
+    anchors: { identity_revision: 'r2-initial', mode: 'owner_only' as const, writable_from_panel: false as const } }) },
+  'GET myfish/diary': { query: ['audience', 'limit', 'offset'], answer: ({ query }) => ({ audience: (query.audience ?? 'owner_private') as 'owner_private',
+    view: { revision: 'diary-empty-v1', entries: [], quota: { day_key: '', appended: 0 },
+      limits: { daily: 3, entry_code_points: 300, injection_tokens: 1200 } } }) },
+  'GET myfish/samples': { query: ['limit', 'offset'], answer: () => ({ summary: { pending: 0, approved: 0, revoked: 0 }, items: [] }) },
+  'GET myfish/forget-progress': { answer: () => ({ persona_revoked_sources: 0, diary_removed_entries: 0, expression_revoked_samples: 0 }) },
+  'GET myfish/environment-rule': { answer: () => ({ kind: 'myfish-test-directory' as const, state: 'not_installed' as const,
+    root_id: null, subscription_id: null, rule_id: null, detail: 'The test-directory Source is not installed in this host.',
+    events_seen: 0, last_event_at: null }) },
+  'POST myfish/samples/:id/approve': { body: true, answer: ({ params }) => ({ command_id: `web:owner:${params.id}`, source_event_ref: 'web:owner',
+    verified_actor_ref: 'owner', operation: 'expression_review', object_id: params.id, before_revision: 'review-initial-v1',
+    after_revision: 'review-next', policy_epoch: 0, disposition: 'accepted' as const }) },
+  'POST myfish/samples/:id/revoke': { body: true, answer: ({ params }) => ({ command_id: `web:owner:${params.id}`, source_event_ref: 'web:owner',
+    verified_actor_ref: 'owner', operation: 'expression_review', object_id: params.id, before_revision: 'review-initial-v1',
+    after_revision: 'review-next', policy_epoch: 0, disposition: 'accepted' as const }) },
 }
 
 function match(method: string, segments: string[]) {

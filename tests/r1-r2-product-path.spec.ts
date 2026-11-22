@@ -20,7 +20,7 @@ import { KV } from '../src/kv.ts'
 import { approvalReference, resolveDecision } from '../src/channel/qq-channel.ts'
 import { feishu, startRuntime, type Host } from './fixtures/host.ts'
 
-const snapshot = { revision: 'core-r1', personaRevision: 'p1', diaryRevision: 'd1', moodRevision: 'm1', sections: [] as { id: string; text: string }[] }
+const snapshot = { revision: 'core-r1', personaRevision: 'p1', diaryRevision: 'd1', moodRevision: 'm1', moodAsOf: null as string | null, audience: 'owner_private' as const, diary: [] as { at: string; text: string }[], sections: [] as { id: string; text: string }[] }
 let h: Host
 beforeEach(async () => { h = await startRuntime() })
 afterEach(async () => { await h.stop() })
@@ -63,7 +63,7 @@ describe('R2 product Runtime composition', () => {
   })
 
   it('expresses an admitted chat message through the Dialogue role, and only through the Outbox', async () => {
-    h.runtime.setCoreSource(() => ({ snapshot: () => snapshot }))
+    h.runtime.setCoreSource(() => ({ revision: 'stub-core', snapshot: () => snapshot, management: { parse: () => ({ ok: false as const, code: 'NOT_A_COMMAND' }), execute: async () => ({ ok: false as const, code: 'NOT_A_COMMAND' }) } }))
     const trigger = feishu('21', '@bot 你好')
     h.runtime.receive(trigger)
     h.runtime.afterReceive(trigger, { action: 'dialogue', reason: 'chat', ticketId: null, needsClarification: false })
@@ -86,7 +86,7 @@ describe('R2 product Runtime composition', () => {
   })
 
   it('acknowledges a group task through Dialogue, into the owner private channel, bound to its Assignment', async () => {
-    h.runtime.setCoreSource(() => ({ snapshot: () => snapshot }))
+    h.runtime.setCoreSource(() => ({ revision: 'stub-core', snapshot: () => snapshot, management: { parse: () => ({ ok: false as const, code: 'NOT_A_COMMAND' }), execute: async () => ({ ok: false as const, code: 'NOT_A_COMMAND' }) } }))
     allowQqOwner()
     const trigger = qqGroup()
     h.runtime.receive(trigger)
@@ -201,7 +201,7 @@ describe('R2 product Runtime composition', () => {
   })
 
   it('[B04-POS-01] a PR terminal notice is expressed by Dialogue into the owner-private channel with the fixed text only as mouth-failure fallback', async () => {
-    h.runtime.setCoreSource(() => ({ snapshot: () => snapshot }))
+    h.runtime.setCoreSource(() => ({ revision: 'stub-core', snapshot: () => snapshot, management: { parse: () => ({ ok: false as const, code: 'NOT_A_COMMAND' }), execute: async () => ({ ok: false as const, code: 'NOT_A_COMMAND' }) } }))
     allowQqOwner()
     const accepted = await h.acceptedTicket(qqGroup({ id: 'qq-event-pr-terminal' }))
     const ticket = accepted.ticket
@@ -241,7 +241,7 @@ describe('R2 product Runtime composition', () => {
   })
 
   it('[E03-POS-01] the Brain turn consumes the audience-filtered SessionIndex with bounded slices bound as source dependencies', async () => {
-    h.runtime.setCoreSource(() => ({ snapshot: () => snapshot }))
+    h.runtime.setCoreSource(() => ({ revision: 'stub-core', snapshot: () => snapshot, management: { parse: () => ({ ok: false as const, code: 'NOT_A_COMMAND' }), execute: async () => ({ ok: false as const, code: 'NOT_A_COMMAND' }) } }))
     allowQqOwner()
     // Two group entries in DIFFERENT groups and one private entry of the same owner.
     h.runtime.sessionIndex.add({ id: 'ticket:other-group', owner: 'owner-1', audience: 'group', groupId: 'qq:group:30002', topic: '别的群任务', at: '2026-11-12T09:00:00.000Z', revision: 'r1', generation: 1, text: 'other group content'.repeat(40) })
@@ -262,7 +262,7 @@ describe('R2 product Runtime composition', () => {
   })
 
   it('[E03-NEG-01] revokeSourceScope denies durably first, swaps the Session generation, withdraws drafts and tears the projection down', async () => {
-    h.runtime.setCoreSource(() => ({ snapshot: () => snapshot }))
+    h.runtime.setCoreSource(() => ({ revision: 'stub-core', snapshot: () => snapshot, management: { parse: () => ({ ok: false as const, code: 'NOT_A_COMMAND' }), execute: async () => ({ ok: false as const, code: 'NOT_A_COMMAND' }) } }))
     allowQqOwner()
     const trigger = qqGroup({ id: 'qq-event-revoke' })
     h.runtime.receive(trigger)
@@ -284,7 +284,7 @@ describe('R2 product Runtime composition', () => {
   })
 
   it('[E03-POS-02] ending a ticket revokes its exact source for every real consumer, persists the tombstone/watermark and withdraws the unsent draft', async () => {
-    h.runtime.setCoreSource(() => ({ snapshot: () => snapshot }))
+    h.runtime.setCoreSource(() => ({ revision: 'stub-core', snapshot: () => snapshot, management: { parse: () => ({ ok: false as const, code: 'NOT_A_COMMAND' }), execute: async () => ({ ok: false as const, code: 'NOT_A_COMMAND' }) } }))
     allowQqOwner()
     const trigger = qqGroup({ id: 'qq-event-e03-source-end' })
     h.runtime.receive(trigger)
@@ -317,7 +317,7 @@ describe('R2 product Runtime composition', () => {
   })
 
   it('[E03-NEG-02] a trusted policy snapshot that drops a group is revoked from the production tick, including other Sessions and current-policy filtering', async () => {
-    h.runtime.setCoreSource(() => ({ snapshot: () => snapshot }))
+    h.runtime.setCoreSource(() => ({ revision: 'stub-core', snapshot: () => snapshot, management: { parse: () => ({ ok: false as const, code: 'NOT_A_COMMAND' }), execute: async () => ({ ok: false as const, code: 'NOT_A_COMMAND' }) } }))
     const policy = { owner_ids: ['owner-1'], allowed_groups: ['20001'] }
     h.runtime.setChannelPolicySource(() => policy)
     expect(h.runtime.observeChannelPolicy().revoked).toEqual([])
@@ -426,7 +426,7 @@ describe('R2 product Runtime composition', () => {
   })
 
   it('[R2-3] rechecks the conversation admission scope on every role call', async () => {
-    h.runtime.setCoreSource(() => ({ snapshot: () => snapshot }))
+    h.runtime.setCoreSource(() => ({ revision: 'stub-core', snapshot: () => snapshot, management: { parse: () => ({ ok: false as const, code: 'NOT_A_COMMAND' }), execute: async () => ({ ok: false as const, code: 'NOT_A_COMMAND' }) } }))
     const trigger = qqGroup({ id: 'qq-event-admission', threads: [{ source: 'qq', id: '20001' }],
       channel: { source: 'qq', thread: '20001', address: { conversation_id: '20001', kind: 'group' } } })
     h.runtime.receive(trigger)

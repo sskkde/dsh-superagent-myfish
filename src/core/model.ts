@@ -258,6 +258,8 @@ export interface ReportDocument {
   body: string
   /** The controlled artifacts the report registers, sealed by the publisher from the ticket workspace. */
   artifacts: { relative_name: string; mime: string }[]
+  /** A safe explicitly requested outer filename for a standalone Markdown package. */
+  packageFilename?: string
   /** A8: the TaskDocument DTO fields knowable at report time (contract §7.1): id, outcome word, lineage, unresolved facts. */
   document_id?: string
   execution_outcome?: string

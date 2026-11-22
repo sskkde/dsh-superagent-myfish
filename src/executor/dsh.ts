@@ -67,8 +67,10 @@ export function transient(error: unknown): boolean {
   const text = error instanceof Error ? `${error.name} ${error.message} ${String((error as { code?: unknown }).code ?? '')}` : String(error)
   return PASSING.test(text)
 }
-/** Appends a stable 12-character ticket ID suffix to a validated English worktree name. */
-const ticketWorktreeName = (name: string, id: string): string => `${WorktreeNameSchema.parse(name)}-${id.slice(0, 12)}`
+/** Appends a stable 12-character ticket ID suffix to a validated English worktree name. An accept outcome without a
+ * model-chosen name (the Brain's controlled tool and the deterministic environment intake both leave it absent) takes
+ * the deterministic `task` base rather than failing the whole decision; a model-CHOSEN name is still validated strictly. */
+const ticketWorktreeName = (name: string, id: string): string => `${WorktreeNameSchema.parse(name === '' ? 'task' : name)}-${id.slice(0, 12)}`
 /** Host dependencies used by `DshExecutor`. */
 export interface ExecutorHost {
   /** DSH Cordis context: agents and their events, and the subprocess service used to run prepare commands. */

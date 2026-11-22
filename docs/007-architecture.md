@@ -301,6 +301,7 @@ Some generic modules still refer directly to GitHub or Feishu:
 | `src/kv.ts` | `KV`: every family of `kv` records with its key, its value's type and its owner, and the `Key` and `Family` types the Store and `SourceContext.state` take |
 | `src/navigation.ts` | Opens a DeepSeek Harness Session from the panel once the host's catalog lists it |
 | `src/core/model.ts` | The domain types, among them the typed Ticket and `MandateBasis`, with `threadKey`, `ticketOutcome`, `reached`, `followupOwners`, `settled`, `waitsForPerson`, `liveTicket`, `runningAssignment`, `latestAssignment` and `latestReport` |
+| `src/core/document-filename.ts` | Validates safe standalone Markdown package basenames and the 65,536-byte requested-file limit |
 | `src/core/ports.ts` | The ports: `Repositories`, `Policy`, `SourceScope`, `Assessor`, `Executor`, `Outbox`, and the domain events |
 | `src/core/engine.ts` | The Engine, the core's entry point, and the role interfaces `EngineForSources`, `EngineForMainSession`, `EngineForPeople`, `EngineForSettings` and `EngineForExecutor` |
 | `src/core/part.ts` | `EnginePart`, the base of the Engine's parts, and `EngineOptions` |
@@ -324,6 +325,7 @@ Some generic modules still refer directly to GitHub or Feishu:
 | `src/app/notices.ts` | The main Session's notices and relays: `eventNotice`, `reportRelay`, `resultRelay` and `followupRelay` |
 | `src/app/store.ts` | The Store, and `Receipt`, a message of the outbox |
 | `src/app/store-read.ts` | `storeReads`: the Store's read queries for the views, the tools and the Sources' polls, which never write |
+| `src/app/myfish-file-gate.ts` | The R4/R5 artifact delivery gate: owner-private targets only, at most four accepted intents per batch (failed and unknown occupy a slot), one non-sensitive Markdown of at most 65,536 bytes, and one delivery attempt per intent; a live M34 permit keeps precedence over its own bound intent |
 | `src/app/migration.ts` | The schema 11 migration: one step from schema 10 that writes every stored record in its current shape |
 | `src/app/effects.ts` | Effects |
 | `src/app/versions.ts` | `Versions`: a record kept as numbered snapshots with a pointer to the current one, for the settings and the prompts |
@@ -354,6 +356,7 @@ Some generic modules still refer directly to GitHub or Feishu:
 | `src/app/views/threads.ts` | The Thread lists, a Thread's timeline, the search and the Decision list |
 | `src/app/views/sources.ts` | The Source status: each Source instance's state, its last day's counts, and what it filtered and dropped in that day |
 | `src/app/views/settings.ts` | The settings page's view: each block with its revision, each Source's settings with its kind's form, and the execution environment |
+| `src/app/views/myfish.ts` | R5 MyFish owner page DTOs: bounded status/persona/history/diary/sample/forget/environment views built only from the core's validated admin port; no raw memory bodies, other audiences' rows, hidden session metadata or file downloads |
 | `src/app/views/overview.ts` | The overview: Tickets that need a person, problems, the last day's flow and the Executor's load |
 | `src/executor/dsh.ts` | The DshExecutor, `WorkerSlots`, `ticketExecution`, `inputMessage` and `mandateInstructions` |
 | `src/executor/background.ts` | A worker's background work in DeepSeek Harness, the shell jobs its Session owns (`ctx.jobs`) and its subagents (`ctx.subagents`): `runningJobs`, `untilQuiet`, `killJobs`, `collectJobs`, `stopSubagents`, `stopBackground`, `until`, and `cancelled`, the workers whose turn a stop of their subagents cancelled |
@@ -376,6 +379,7 @@ Some generic modules still refer directly to GitHub or Feishu:
 | `src/sources/feishu-loops.ts` | The Feishu loops: the event consumer, history recovery, chat names and polling of subscribed topics |
 | `src/sources/feishu-channel.ts` | The Feishu Channel: topic replies, `sent` or `gone` |
 | `src/sources/feishu-read.ts` | The `feishu/` reads of a Trigger's message, its root, parent and topic, and `feishuThreadContext`, which gives them to assessments with their images |
+| `src/sources/myfish-test-directory.ts` | R5 test-only directory Source: canonical root, strict top-level/extension/size/symlink checks, explicit subscription plus its own rule gate, bounded dedupe and read-only events (content hashed, never executed) |
 | `src/sources/admission-context.ts` | The bounded window an assessment starts from: the first pages of a Trigger's Thread, read through its kind, and the messages around the Trigger |
 | `src/sources/feishu-image.ts` | Reads a Feishu message's image as an attachment for the assessing Session |
 | `src/client/index.tsx` | The client plugin entry: the sidebar entry, the main panel and the page in DeepSeek Harness's Plugin Manager |
@@ -383,6 +387,7 @@ Some generic modules still refer directly to GitHub or Feishu:
 | `src/client/provider.tsx` | What every page reads from its host: copy, calls, navigation, notices, the state poll, and `restart`, which reads the state quickly while dsh-superagent restarts |
 | `src/client/api.ts` | Calls and polls of the management API, typed by `src/app/api.ts`, and the Decision filters of the Eval status |
 | `src/client/route.ts` | The tabs, the settings groups, the typed routes that `parseRoute` reads, and the route memory with the settings group opened last |
+| `src/client/myfish.tsx` | The MyFish owner page: status, persona rules/history, owner-private diary, sample review with exact quote hash/revision, forget counts and the test-directory environment state |
 | `src/client/overview.tsx` | The overview |
 | `src/client/source.tsx`, `trigger.tsx`, `eval.tsx`, `execution.tsx` | One file per stage: its status, and its settings where it has some |
 | `src/client/thread.tsx`, `ticket.tsx` | The record pages: a Thread with its timeline, and a Ticket with its authorization, Inputs and Assignments |
@@ -412,6 +417,11 @@ Some generic modules still refer directly to GitHub or Feishu:
 | `src/router/accept.ts` | R1 accept seam: transport-auth binding, event-key idempotent receive with a payload digest, one Ticket per event, owner fencing and the Outbox six-state machine (MOCK layer; the R1 channel batch wires it to the original Store) |
 | `src/channel/qq-channel.ts` | R1 host-side ChannelPort: authenticates the bridge transport session (constant-time token compare, bot identity bound to the session), validates and ACL-checks each normalized inbound (default-deny without `channelPolicy`), commits the idempotent receive record with the original `Engine.receive` in one `repo.atomic` and returns structured receipts; also exports the `qq` SourceKind whose send is the bridge router-only seam |
 | `src/channel/acl.ts` | R1 host-side ACL: private chats must match the owner list, groups the allowed-group list, and the audience must agree with the transport auth (W1-3) |
+| `src/router/jev-port.ts` | R4 P0 Jev seam: the bounded typed `JevSignalPort` contract (`route|privacy` only), the ≤1024-char safe-input limit, the 1500ms deadline default (a design parameter, not an SLA), and the audit record shape that never carries the safe_input text |
+| `src/router/myfish-memory-authority.ts` | R4/R5 narrow same-process authority for the OV broker: current owner/epoch binding, host-scope audience mapping, durable source deny/generation, the unique Outbox confirmed-sent receipt, and canonical-capture bindings (exact DSH message id → real inbound with a durable channel receive, or → the intent whose receipt is `sent`); it signs no access view |
+| `src/router/jev-adapter.ts` | R4 P0 typed Jev adapter: default OFF (zero requests), exactly one attempt per classify (no retry), closed-schema response parse with association binding (request id/question revision/input hash), late/aborted/malformed responses discarded, missing confidence preserved as undefined |
+| `src/router/jev-neohorse.ts` | TokenRhythm NeoHorse transport: one abortable POST to `/v1/decision`, fixed `NeoHorse-Jev-4B` model, only route/privacy Choice mappings, fail-closed volatile-config/env-key factory, and no request/key logging |
+| `src/router/myfish-management.ts` | R4 owner management intake: runtime-validated `myFishCore` boundary shape (fail closed, no casts), owner-private-only command consumption through the core's management port, structured receipts — never a Ticket, learning evidence or a Brain turn |
 
 `src/sources/github.ts` and `src/sources/feishu.ts` are also the entries of the two Source plugins, built by `tsdown.config.ts` and exported in `package.json` as `./github-watch` and `./feishu-watch`. The bundle's `cordis.patch.yml` inserts the three plugins, with Feishu disabled.
 
@@ -454,6 +464,20 @@ Some generic modules still refer directly to GitHub or Feishu:
 | `tests/r3-outbox.spec.ts` | RT13–RT20: one Outbox for text and artifacts, attempt phases with the `may_have_submitted` boundary, the `file_action_ack` confirmation boundary, the capability gate, bounded retries and unknown discipline, real SIGKILL crash windows via the crash child, final delivery after the Assignment closed, staging hygiene and the no-capture boundary |
 | `tests/r3-isolated.spec.ts` | The R3 vertical chain in the isolated host: authenticated private input through the real bridge and ledger to a direct owner, sealed report, one artifact intent and the `file_action_ack` confirmation, with the closed notice schema and real guard refusals |
 | `tests/r3-gaps.spec.ts` | The R3 handover gap closure (A2–A8): the unknown verification exit (`reconcile`/`inspectAttempt`/`deliveryStatus`), the closed task-notice contract projection, the per-ticket delivery-constraints view and the manifest-expansion authorization re-check with approval revocation, direct-round input delivery, provider usage settlement, the binding-form enforcement of unresolved effects end to end, the archive-quota alert, the staging ops todo, and the full `TaskDocument` metadata DTO |
+| `tests/r4-jev-adapter.spec.ts` | R4 P0 Jev adapter fixtures: off mode with zero requests, the safe-input length gate, deadline/abort/late-response handling, typed schema and association binding, zero retry, and a redacted audit trail |
+| `tests/r4-jev-http.spec.ts` | R4 TokenRhythm HTTP transport against a local `node:http` mock only: route/privacy body and result mapping, confidence bounds, non-2xx and malformed-response outcomes, one request per classify, abortable deadline, and fail-closed missing-config installation |
+| `tests/r4-management-intake.spec.ts` | R4 owner management intake: authority fall-through (non-owner/group/synthetic), structured receipts over the real core port, no Ticket/trigger/decision rows, duplicate replay handling, and the inspect→approve→selector flow |
+| `tests/r4-memory-session.spec.ts` | R4 snapshot projection: Dialogue-only diary with null mood, explicit contract-audience binding, and fail-closed boundary validation of unknown core shapes |
+| `tests/r4-jev-runtime.spec.ts` | R4 Jev runtime reachability and local filtering: ids/links/paths removed before any request, the contract length cap, 0 calls while off, exactly one shadow attempt after a transport is installed, and a counted transport failure with no retry |
+| `tests/r4-memory-authority.spec.ts` | R4 memory authority: unbound owner/invalid epoch refusal, only three host scopes mapped, denied source refs, assistant capture allowed only by a durable sent receipt, and canonical inbound/sent capture bindings (exact message id + durable channel receive + audience) |
+| `tests/r4-domain-facility.spec.ts` | R4 real DSH durable facility: target runtime's storage hub + JSON backend + domain form mounted on a real cordis Context, open → durable write → restart → same head, `myFishCore` provided only after the open, and a corrupt stored record fails closed |
+| `tests/r4-management-auth.spec.ts` | R5 management authentication: owner-Peer-only admission, fail-closed missing/rejected/non-owner peers, MyFish binding required, server-derived command auth, idempotent replay and same-id conflict |
+| `tests/r5-environment-source.spec.ts` | R5 test-directory Source: no reads before subscription+rule, stable hashed events with dedupe, refused events retried, hidden/symlink/subdirectory/oversize/extension skips, non-canonical root blocked, ledger-level scope gate |
+| `tests/r5-env-intake.spec.ts` | R5 environment intake: end-to-end watcher event → deterministic direct ticket (env-report name, rule basis), duplicate refused, and accepts without a model-chosen name take the deterministic `task-<id>` base |
+| `tests/myfish-file-gate.spec.ts` | R4/R5 file gate: owner-private Markdown targets only, per-intent single attempt, batch budget of four attempts charged on acceptance (failed/unknown occupy a slot), refusals charge nothing |
+| `tests/r4-r5-product-path.spec.ts` | R4/R5 joint product path: one management owner among ownerIds, management commands consumed without a Ticket/route turn, group/replayed frames refused, audience mapping and the authority's deny/epoch/receipt facts |
+| `tests/r4-product-path.spec.ts` | R4 product path: snapshot revision binding as persona/diary state changes, the deterministic Router without a Jev dependency, default-off Jev with no endpoint, and one-invalidation derived cleanup across persona/diary/expression |
+| `tests/r4r5-diary-attach-fix.spec.ts` | 2026-11-21 real-run fix: a canonical owner-private chat turn feeds the core's deterministic diary/sample ingestion with the verbatim inbound, and an old idle ticket on the same channel is no longer offered as a follow-up attach target (stale skip traced; a recently active ticket still is) |
 | `tests/r3-m34-pause-permit.spec.ts` | The M34 permit matrix over the real Runtime: the armed permit's exact inbound claim inside the receive transaction, the bound chain to one confirmed file submit, restart recovery without a second attempt, and the negatives — no/expired/wrong-input/non-owner refusals, non-empty namespace refusal without clearing, second-input denial, capability/stage/NotSubmitted/unknown terminal outcomes, tampered binding refusal, and the no-permit passthrough control |
 | `tests/store.spec.ts` | Repositories and their working sets, in SQLite as in memory, the kv area, with every key of `KV` spelled only in `src/kv.ts` and the migration, settings history and queries |
 | `tests/prompts.spec.ts` | Prompt validation, assembly and versions |

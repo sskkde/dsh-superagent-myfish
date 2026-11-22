@@ -29,12 +29,25 @@ import type { Ticket } from '../core/index.ts'
 import { authorize, type ChannelPolicy } from './acl.ts'
 import type { FenceOutcome } from '../router/accept.ts'
 import { NotSubmittedError } from '../sources/kind.ts'
+import type { ManagementIntakeResult, MyFishManagementIntake } from '../router/myfish-management.ts'
 
 export type QqChannelReceipt =
-  | { status: 'accepted'; receive_id: string }
+  | { status: 'accepted'; receive_id: string; management?: QqManagementDispatch }
   | { status: 'duplicate'; receive_id: string }
   | { status: 'conflict'; code: string }
   | { status: 'rejected'; code: string; field?: string }
+
+/**
+ * R4 §8.4: the structured result of a management command consumed at the trusted intake. It rides on the accepted
+ * receipt (still one durable receive record, still no Ticket); management traffic is never ordinary chat evidence.
+ */
+export interface QqManagementDispatch {
+  readonly kind: 'receipt' | 'refused'
+  readonly command_id: string | null
+  /** Structured receipt/preview from the core's management port, or a refused code. */
+  readonly receipt?: unknown
+  readonly code?: string
+}
 
 /** 一次桥→宿主的已认证 transport 会话；bot 身份在此绑定，事件正文无法伪造。 */
 export interface TransportSession {
@@ -84,6 +97,17 @@ export interface QqChannelHostDeps {
    * only after the durable receive committed, so no role ever sees a message the ledger does not hold.
    */
   afterReceive?: (trigger: Trigger, decision: Decision) => void
+  /**
+   * R4 §8.4: the owner-private management intake. Present and matching ⇒ the message is consumed as control traffic
+   * (durable receive, NO Engine intake, no Ticket, no learning, no Brain turn) and the structured result rides on the
+   * receipt. undefined keeps the legacy behavior byte-for-byte.
+   */
+  myFishManagement?: MyFishManagementIntake
+  /**
+   * R4 §9: one shadow Jev observation per accepted, non-management input — after the durable receipt and before any
+   * role turn. It never changes the decision (the Router already decided deterministically); undefined keeps Jev at 0.
+   */
+  jevObservation?: (input: { text: string; scope: string }) => void
 }
 
 export interface QqChannelHost {
@@ -115,27 +139,54 @@ function authFromSession(session: TransportSession, inbound: { actor: { id: stri
   }
 }
 
+/** Maps the intake result onto the serializable receipt field. */
+function toDispatch(result: ManagementIntakeResult): QqManagementDispatch {
+  if (result.kind === 'refused') return { kind: 'refused', command_id: null, code: result.code }
+  return { kind: 'receipt', command_id: result.command_id, ...(result.kind === 'receipt' ? { receipt: result.result } : {}) }
+}
+
 /** Live tickets a replied-to trigger belongs to (open only, plus whether an ended one owns it so it is not resurrected). */
 function ticketsOfTrigger(store: Store, triggerId: string): Ticket[] {
   return store.tickets.list().filter(ticket => ticket.origin.triggerId === triggerId || ticket.origin.triggerIds.includes(triggerId)
     || ticket.inputs.some(input => input.kind === 'trigger' && input.triggerId === triggerId))
 }
-/** Open tickets whose delivery target is this conversation (private DM: the owner's task channel; group: its channels). */
+/** The source of a ticket's origin trigger, taken from the authoritative ledger; undefined when none of them survives. */
+function ticketOriginSource(store: Store, ticket: Ticket): string | undefined {
+  for (const id of [ticket.origin.triggerId, ...ticket.origin.triggerIds]) {
+    const source = store.triggers.get(id)?.source
+    if (source !== undefined) return source
+  }
+  return undefined
+}
+/**
+ * Open tickets whose delivery target is this conversation (private DM: the owner's task channel; group: its channels).
+ * Only QQ-origin tickets count: a ticket opened by another source (e.g. an environment-report task that merely delivers
+ * to the owner's private channel) is a delivery target, not a conversation counterpart — the owner's ordinary private
+ * chat must stay a new conversation, never be swallowed as an input of that ticket (R4 real-run fix).
+ */
 function ticketsOfConversation(store: Store, conversationId: string, kind: 'private' | 'group'): Ticket[] {
-  return store.tickets.list().filter(ticket => ticket.ended === undefined && [ticket.taskChannel, ...ticket.channels]
-    .some(channel => channel !== undefined && channel.thread === conversationId && (channel.address?.kind ?? 'group') === kind))
+  return store.tickets.list().filter(ticket => ticket.ended === undefined && ticketOriginSource(store, ticket) === QQ_SOURCE
+    && [ticket.taskChannel, ...ticket.channels]
+      .some(channel => channel !== undefined && channel.thread === conversationId && (channel.address?.kind ?? 'group') === kind))
 }
 
 /**
- * Router decision for one authenticated QQ event. Only a reply reference or the single live ticket of a private
- * conversation resolves an exact Ticket; anything ambiguous is a clarification, never a fan-out (R1 §7.1 precise
- * continuation). The actor/bot/conversation fields come from the transport session, not the message body.
+ * Router decision for one authenticated QQ event. An explicit reply reference or clear continuation phrase resolves private
+ * continuation; a private stop command may target the sole live ticket. A new owner-private message is a fresh Brain decision, never
+ * implicitly attached to an open task; ambiguity is a clarification, never a fan-out (R1 §7.1 precise continuation).
+ * The actor/bot/conversation fields come from the transport session, not the message body.
  */
 /** An explicit stop command from an owner: the only message that may authorize stopping a running ticket (R2 §8.1). */
 export function isControlCommand(trigger: Trigger, policy: ChannelPolicy): boolean {
   // Injected/replayed frames are never a person's command, whatever their text or actor id says.
   if (trigger.human !== true || trigger.addressed === undefined || !policy.owner_ids.includes(trigger.actor.id)) return false
   return /^\s*(?:stop|cancel)\b|^\s*(?:停止|取消|别做了|不做了)/iu.test(trigger.text)
+}
+
+/** Explicit short continuation language may resume the sole live private task; a new task request never implies continuation. */
+export function isExplicitContinuation(trigger: Trigger): boolean {
+  if (trigger.human !== true || trigger.addressed === undefined) return false
+  return /^(?:继续(?:上个|之前|刚才|这个)?(?:任务|工作)?|接着(?:做|处理|完成)?(?:这个任务)?|续做|resume(?: this task)?)[。！？.!?\s]*$/iu.test(trigger.text.trim())
 }
 
 /** A precise approval reference: an owner's private message that names the approval id and the decision, nothing else. */
@@ -149,6 +200,7 @@ export function approvalReference(trigger: Trigger, policy: ChannelPolicy, inbou
 export function resolveDecision(store: Store, trigger: Trigger, inbound: { channel: ChannelV1; conversation_id: string; bot_id: number },
   policy: ChannelPolicy, paused: boolean): Decision {
   const replyTo = typeof trigger.meta.reply_to === 'string' && trigger.meta.reply_to !== '' ? trigger.meta.reply_to : undefined
+  const control = isControlCommand(trigger, policy)
   let exact: string | null = null
   let ambiguous = false
   if (replyTo !== undefined) {
@@ -158,7 +210,8 @@ export function resolveDecision(store: Store, trigger: Trigger, inbound: { chann
     if (live.length === 1) exact = live[0]!.id
     else if (live.length > 1) ambiguous = true
     // A reference to a terminal ticket wakes nothing: it is recorded, not resumed.
-  } else if (inbound.channel === 'private') {
+  } else if (inbound.channel === 'private' && (control || isExplicitContinuation(trigger))) {
+    // A private task intent is new by default; only control commands or clear continuation language may infer a live ticket.
     const active = ticketsOfConversation(store, inbound.conversation_id, 'private')
     if (active.length === 1) exact = active[0]!.id
     else if (active.length > 1) ambiguous = true
@@ -166,7 +219,7 @@ export function resolveDecision(store: Store, trigger: Trigger, inbound: { chann
   const addressed = trigger.addressed !== undefined
   const approval = approvalReference(trigger, policy, inbound)
   if (approval !== undefined) trigger.meta.approval = approval
-  if (isControlCommand(trigger, policy)) {
+  if (control) {
     // The Router resolves the one ticket a stop command may end; no target or several means ask, never guess (R2 §8.1).
     if (exact !== null) trigger.meta.controlTarget = exact
   }
@@ -181,7 +234,7 @@ export function resolveDecision(store: Store, trigger: Trigger, inbound: { chann
     activeTicketId: exact,
     ambiguousTicket: ambiguous,
     hasApprovalRef: approval !== undefined,
-    hasControlCommand: isControlCommand(trigger, policy),
+    hasControlCommand: control,
   })
 }
 
@@ -223,6 +276,19 @@ export function createQqChannelHost(deps: QqChannelHostDeps): QqChannelHost {
     const acl = authorize(auth, bound.value.audience, policy)
     if (!acl.ok) return { status: 'rejected', code: acl.code }
 
+    // R4 §8.4: precise management control is consumed here — after transport auth + ACL, BEFORE normal routing/model
+    // assembly. Owner-private human events only (checked inside the intake); anything else falls through untouched.
+    const management = await deps.myFishManagement?.handle({
+      text: inbound.content.text,
+      actorId: inbound.actor.id,
+      channel: inbound.channel,
+      conversationId: inbound.conversation_id,
+      ownerIds: policy.owner_ids,
+      human: !inbound.signals.injected && !inbound.signals.replayed,
+      sourceEventRef: inbound.source_event_id,
+      at: isoTime(new Date(inbound.received_at_ms).toISOString()),
+    })
+
     // R1 §7.1: an execution task asked for in a group is private. The owner's private conversation is derived from the
     // server-side policy (actor listed as owner) and the transport's own conversation id — never from message content. When
     // the actor is not a known owner the mapping is absent and the Engine refuses to create a group-visible task.
@@ -252,9 +318,9 @@ export function createQqChannelHost(deps: QqChannelHostDeps): QqChannelHost {
         audience: bound.value.audience,
       },
     }
-    // R1 §7.1/§8.1: the trusted Router places the message before it reaches the Engine. A reply or the one live ticket of
-    // this private conversation maps to exactly one Ticket; ambiguity is recorded without fan-out and answered as a
-    // clarification; a new addressed intent goes to the Brain role, never straight to a worker.
+    // R1 §7.1/§8.1: the trusted Router places the message before it reaches the Engine. Only an explicit reply reference
+    // maps an ordinary message to an existing Ticket; a new addressed owner-private intent goes to Brain, never to an
+    // arbitrary open ticket. Stop commands may use the sole live ticket through the control-only target above.
     if (isControlCommand(trigger, policy)) trigger.meta.control = true
     // M34 单任务许可（R3 SnowLuma 详案 §5.3）：armed 许可且 bot/owner/recipient/输入 sha256/截止
     // 精确匹配的唯一入站获得窄的有效运行视图；其余任何入站（含全局 paused 下的一切）保持原判。
@@ -279,9 +345,13 @@ export function createQqChannelHost(deps: QqChannelHostDeps): QqChannelHost {
       attachments: [],
     })
 
-    // 原账本上的可靠接收：摘要记录与 Engine.receive 在同一事务内提交
+    // 原账本上的可靠接收：摘要记录与 Engine.receive 在同一事务内提交。
+    // R4 §8.4：管理控制消息仍留一条可靠接收记录（幂等/对账），但绝不进 Engine.receive ——
+    // 不建 Ticket、不算学习证据、不触发普通 Brain 决策；结构化回执挂在 accepted 上。
+    const managementDispatch = management === undefined ? undefined : toDispatch(management)
+    let result: { status: 'accepted' } | { status: 'duplicate' } | { status: 'conflict' }
     try {
-      const result = store.atomic(() => {
+      result = store.atomic(() => {
         const existing = store.channelReceive.get(inbound.event_key)
         if (existing !== undefined) {
           if (existing.payload_sha256 !== digest) return { status: 'conflict' as const }
@@ -294,7 +364,7 @@ export function createQqChannelHost(deps: QqChannelHostDeps): QqChannelHost {
           const claimed = claimM34RunPermit(store, inbound.event_key)
           if (!claimed.ok) throw new Error(claimed.code)
         }
-        void deps.receive(trigger)
+        if (managementDispatch === undefined) void deps.receive(trigger)
         store.channelReceive.put({
           event_key: inbound.event_key,
           payload_sha256: digest,
@@ -305,12 +375,22 @@ export function createQqChannelHost(deps: QqChannelHostDeps): QqChannelHost {
         })
         return { status: 'accepted' as const }
       })
-      if (result.status === 'conflict') return { status: 'conflict', code: 'IDEMPOTENCY_CONFLICT' }
-      if (result.status === 'accepted') deps.afterReceive?.(trigger, decision)
-      return { status: result.status, receive_id: inbound.event_key }
     } catch {
       return { status: 'rejected', code: 'RECEIVE_TRANSACTION_FAILED' }
     }
+    if (result.status === 'conflict') return { status: 'conflict', code: 'IDEMPOTENCY_CONFLICT' }
+    if (result.status === 'accepted') {
+      if (managementDispatch === undefined) {
+        // Shadow observation only: local filter + typed adapter; its result is never consulted by the Router.
+        try { deps.jevObservation?.({ text: inbound.content.text, scope: `qq:${inbound.channel}:${inbound.conversation_id}` }) } catch { /* shadow never blocks delivery */ }
+        // The receive transaction has committed above: a hook failure here must NOT turn this receipt into a false
+        // 'rejected' (the ledger does hold the receive) nor be swallowed by the transaction catch silently — the
+        // Router hook traces its own durable reason for every dispatch step and failure.
+        deps.afterReceive?.(trigger, decision)
+      }
+      return { status: 'accepted', receive_id: inbound.event_key, ...(managementDispatch === undefined ? {} : { management: managementDispatch }) }
+    }
+    return { status: result.status, receive_id: inbound.event_key }
   }
 
   const report = (refRaw: unknown, _final: boolean): FenceOutcome => {

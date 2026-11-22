@@ -38,6 +38,8 @@ export interface OutboxHost {
   readonly artifacts?: Pick<import('./artifacts.ts').Artifacts, 'prepareDelivery' | 'releaseStage'>
   /** M34 单任务批次许可的 deliver 入口核验（详案 §5.3）；undefined 时行为与原来完全一致。 */
   readonly m34Gate?: M34OutboxGate
+  /** R4/R5 文件门：本批 owner-private 文件预算（≤4 次 attempt、单个 ≤64 KiB Markdown、单 intent 单次）。 */
+  readonly artifactGate?: M34OutboxGate
   readonly commands: Commands
   paused(): boolean
 }
@@ -215,7 +217,8 @@ export class Outbox implements OutboxPort {
       if (ledger?.state === 'unknown' || ledger?.state === 'sent') return
       // M34 单任务分支（R3 SnowLuma 详案 §5.3）：先验证许可/绑定/账本 attempt 计数，再进入任何
       // begin/submit；一次 attempt 结束后无论结果都关闭许可；本分支内任何失败都不抛可重试 Later。
-      const m34 = receipt.artifact !== undefined ? this.host.m34Gate : undefined
+      // The R4/R5 file gate takes precedence; a run assembled with only the M34 permit keeps the old behavior.
+      const m34 = receipt.artifact !== undefined ? (this.host.artifactGate ?? this.host.m34Gate) : undefined
       if (m34 !== undefined) {
         const verdict = m34.verifyIntent(id, receipt)
         if (!verdict.ok) {

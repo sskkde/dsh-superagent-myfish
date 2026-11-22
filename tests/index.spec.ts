@@ -12,7 +12,10 @@ vi.mock('../src/app/runtime.ts', () => ({ Runtime: class {
   policySource: (() => ChannelPolicy | undefined) | undefined = undefined
   constructor(_ctx: unknown, readonly machine: Machine, readonly restart: () => void) { runtimes.push(this) }
   configured() { return true }
+  sources = { register: () => () => {} }
   setCoreSource() {}
+  setMyFishCoreSource() {}
+  setManagementOwnerIdSource() {}
   // Same signature as the real Runtime: the accessor is re-read on every use, never a snapshot.
   setChannelPolicySource(read: () => ChannelPolicy | undefined): void { this.policySource = read }
   async stop() {}

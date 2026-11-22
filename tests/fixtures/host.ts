@@ -258,9 +258,12 @@ export async function startRuntime(seed?: (store: Store) => void, options: { dir
   }
   const jobs = jobRegistry(id => agents.get(id))
   const subagents = subagentRuntime(agents)
+  // R5 §5: the management routes admit only an authenticated owner Peer. The simulated host stands in for the real
+  // `dsh-client-connection` carrier with a fixed local owner (the dedicated auth fixtures cover the negatives).
+  const connection = { admit: () => ({ peer: { id: 'owner-peer', principal: { kind: 'owner' } } }) }
   const services = { agents, llm: { resolveCallConfig: vi.fn(async (value: unknown) => value) }, sessionController: controller,
     sessionPersistence: persistence, workspaceRegistry: { create: async (cwd: string) => ({ id: cwd }) }, permissionPresets: { set: () => {} }, subprocess, webServer,
-    jobs: jobs.service, subagents: subagents.service }
+    jobs: jobs.service, subagents: subagents.service, connection }
   const ctx = new Context()
   for (const [name, service] of Object.entries(services)) ctx.reflect.provide(name, service)
   for (const cli of [AGENT, BOT]) writeFileSync(cli, '#!/bin/sh\n', { mode: 0o755 })

@@ -8,6 +8,8 @@ import type { SettingsView } from './views/settings.ts'
 import type { SourceStatusView } from './views/sources.ts'
 import type { DecisionListView, SearchView, ThreadDetailView, ThreadListView } from './views/threads.ts'
 import type { TicketListView } from './views/tickets.ts'
+import type { DiaryPage, EnvironmentRuleView, PersonaPage, StatusPage } from './views/myfish.ts'
+import type { ForgetProgressView, ManagementReceipt, SamplesAdminView } from 'dsh-my-fish'
 
 export const TICKET_FILTERS = ['open', 'person', 'working', 'idle', 'ended'] as const
 export const THREAD_FILTERS = ['subscribed', 'evaluating', 'recent', 'all'] as const
@@ -43,6 +45,14 @@ export interface Api {
   'GET prompts': { query?: { revision?: number; offset?: number }; response: PromptsView }
   'PUT prompts': { body: { config: PromptConfig; baseRevision: number }; response: { revision: number; context_delivery: Delivery } }
   'POST prompts/preview': { body: PromptConfig; response: ReturnType<Prompts['preview']> }
+  'GET myfish/status': { response: StatusPage }
+  'GET myfish/persona': { response: PersonaPage }
+  'GET myfish/diary': { query?: { audience?: 'group' | 'owner_private' | 'task_private'; limit?: number; offset?: number }; response: DiaryPage }
+  'GET myfish/samples': { query?: { limit?: number; offset?: number }; response: SamplesAdminView }
+  'GET myfish/forget-progress': { response: ForgetProgressView }
+  'GET myfish/environment-rule': { response: EnvironmentRuleView }
+  'POST myfish/samples/:id/approve': { body: { command_id: string; quote_sha256: string; review_revision: string }; response: ManagementReceipt | { ok: false; code: string } }
+  'POST myfish/samples/:id/revoke': { body: { command_id: string; expected_revision: string }; response: ManagementReceipt | { ok: false; code: string } }
 }
 type Path<K> = K extends `${string} ${infer P}` ? P : never
 type Params<P> = P extends `${string}:${infer Name}/${infer Rest}` ? Record<Name, string> & Params<Rest>

@@ -1,5 +1,6 @@
 /** Reusable proactive-agent core: model, ports, engine and in-memory repositories. */
 export * from './model.ts'
+export { MAX_REQUESTED_MARKDOWN_BYTES, MAX_REQUESTED_MARKDOWN_FILENAME_CHARS, isRequestedMarkdownFilename } from './document-filename.ts'
 export * from './ports.ts'
 export { Engine, DIRECT_MAX_DISPATCHES, DIRECT_MAX_TOOL_MS, type EngineForExecutor, type EngineForMainSession, type EngineForPeople, type EngineForSettings,
   type EngineForSources, type EngineOptions, type Outcome, type ReceiveResult, type Reply, type ReplyRequest, type WorkerReport } from './engine.ts'

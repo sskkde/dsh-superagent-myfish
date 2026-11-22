@@ -10,9 +10,25 @@ import { SetupError } from '../src/setup.ts'
 type Handler = (req: unknown, res: unknown) => Promise<void>
 type Headers = Record<string, string | undefined>
 /** Mount management HTTP routes on a fake web server and return a request helper that includes default panel headers. */
-function serve(runtime: Partial<Record<keyof HttpHost, unknown>>, host = '127.0.0.1') {
+/**
+ * R5 §5: the fake host's authenticated-peer carrier. `x-test-peer` selects the admission outcome; the default is the
+ * real local owner so the legacy route assertions keep their meaning. Identity never comes from a header in production —
+ * this is only the fixture's stand-in for `ctx.connection.admit`.
+ */
+function connectionFor(mode: string | undefined) {
+  if (mode === 'none') return undefined
+  return {
+    admit() {
+      if (mode === 'reject') return { rejection: 401 as const }
+      if (mode === 'api') return { peer: { id: 'api-peer', principal: { kind: 'api' } } }
+      return { peer: { id: 'owner-peer', principal: { kind: 'owner' } } }
+    },
+  }
+}
+function serve(runtime: Partial<Record<keyof HttpHost, unknown>>, host = '127.0.0.1', peerMode: string | undefined = undefined) {
   let handler: Handler = async () => {}
-  const ctx = { webServer: { host, port: 3082, register: (route: { handler: Handler }) => { handler = route.handler; return () => {} } } }
+  const ctx = { webServer: { host, port: 3082, register: (route: { handler: Handler }) => { handler = route.handler; return () => {} } },
+    get: (name: string) => name === 'connection' ? connectionFor(peerMode) : undefined }
   registerHttp(ctx as never, { ready: Promise.resolve(), ...runtime } as unknown as HttpHost)
   return async (method: string, path: string, body?: unknown, headers: Headers = {}) => {
     let status = 0, text = ''
@@ -95,4 +111,27 @@ it('answers a prompt save that lost a race with 409, and a settings body over 12
   expect(await call('PUT', 'settings/executor', { value, revision: 0 })).toEqual({ status: 400,
     body: { error: `Request exceeds ${128 * 1024} bytes` } })
   expect(saves).toEqual([])
+})
+
+it('requires the authenticated owner Peer for every route, before record lookup', async () => {
+  const runtime = { sessions: { delivery: async () => 'injected' }, engine: { unsubscribe: () => true } }
+  const owner = serve(runtime)
+  expect(await owner('POST', 'threads/github%3A1/unsubscribe')).toMatchObject({ status: 200 })
+  // No connection service (fail closed), a rejected credential, and a non-owner API Peer are indistinguishable refusals.
+  const none = serve(runtime, '127.0.0.1', 'none')
+  expect(await none('POST', 'threads/github%3A1/unsubscribe')).toEqual({ status: 503, body: { error: 'Management authentication is unavailable' } })
+  const rejected = serve(runtime, '127.0.0.1', 'reject')
+  expect(await rejected('POST', 'threads/github%3A1/unsubscribe')).toEqual({ status: 401, body: { error: 'Authenticated owner Peer required' } })
+  const api = serve(runtime, '127.0.0.1', 'api')
+  expect(await api('POST', 'threads/github%3A1/unsubscribe')).toEqual({ status: 403, body: { error: 'Authenticated owner Peer required' } })
+  // An unknown record behind a valid owner still reports 404 (the fixture store has no tickets).
+  expect(await serve({ store: { tickets: { get: () => undefined } } }, '127.0.0.1')('POST', 'tickets/t9/retry'))
+    .toMatchObject({ status: 404 })
+})
+
+it('closes the MyFish family when no management owner is bound, even for the owner Peer', async () => {
+  const call = serve({ managementOwnerId: () => '', myFish: () => undefined })
+  expect(await call('GET', 'myfish/status')).toEqual({ status: 403, body: { error: 'Management owner binding is not configured' } })
+  const bound = serve({ managementOwnerId: () => '10001', myFish: () => undefined })
+  expect(await bound('GET', 'myfish/status')).toEqual({ status: 503, body: { error: 'The MyFish core is unavailable' } })
 })

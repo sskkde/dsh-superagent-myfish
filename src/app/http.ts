@@ -27,6 +27,9 @@ import { settingsView } from './views/settings.ts'
 import { sourcesStatus, type SetupState } from './views/sources.ts'
 import { decisionList, search, threadDetail, threadList } from './views/threads.ts'
 import { executorLoad, ticketDetail, ticketList } from './views/tickets.ts'
+import type { ManagementAuthContext, ManagementReceipt, MyFishCore } from 'dsh-my-fish'
+import { diaryPage, environmentPage, forgetPage, personaPage, samplesPage, statusPage, type EnvironmentRuleView, type MyFishOwnerPort }
+  from './views/myfish.ts'
 
 export interface HttpHost {
   readonly store: Store
@@ -53,12 +56,20 @@ export interface HttpHost {
   checkSetup(): void
   requestPass(): void
   models(): Promise<ModelCatalog>
+  /** R5 §5: the single deployment management owner binding (`''` = unbound: MyFish pages/mutations fail closed). */
+  managementOwnerId(): string
+  /** Policy epoch bound into one management command (read fresh per request, never cached). */
+  managementEpoch(scope: string): number
+  /** The validated core admin/management surface; undefined while the core is absent (fail closed). */
+  myFish(): (MyFishOwnerPort & Pick<MyFishCore, 'management'>) | undefined
+  /** Test-directory environment source status; undefined when the kind is not installed. */
+  environmentRule(): Omit<EnvironmentRuleView, 'kind'> | undefined
 }
 /**
  * Represents a client-facing 400 or 404 error raised during management route parsing or lookup.
  * Route handlers throw it when request bodies are malformed or target records are missing, and registerHttp serializes its status and message in the HTTP response.
  */
-class RouteError extends Error { constructor(readonly status: 400 | 404, message: string) { super(message) } }
+class RouteError extends Error { constructor(readonly status: 400 | 403 | 404 | 409 | 503, message: string) { super(message) } }
 async function readBody(req: IncomingMessage, maxBytes = 128 * 1024): Promise<unknown> {
   let size = 0; const chunks: Buffer[] = []
   for await (const chunk of req) {
@@ -77,6 +88,27 @@ export function sameOrigin(req: Pick<IncomingMessage, 'headers'>, port: number):
   if (host !== `127.0.0.1:${port}` && host !== `localhost:${port}`) return false
   return req.headers['x-orchestrator-request'] === '1' && (req.headers.origin === undefined || req.headers.origin === `http://${host}`)
 }
+/** Structural view of `@deepseek-ai/dsh-client-connection`'s authenticated Peer admission (host-owned service). */
+interface ConnectionPeer { readonly id: string; readonly principal: { readonly kind: string } }
+interface ConnectionHost { admit(request: { headers: IncomingMessage['headers'] }): { readonly peer: ConnectionPeer } | { readonly rejection: 401 | 403 } }
+
+export type OwnerAdmission = { readonly ok: true; readonly peerId: string } | { readonly ok: false; readonly status: 401 | 403 | 503 }
+
+/**
+ * R5 §5: the only identity for management routes. Host/Origin (`sameOrigin`) stays as CSRF defense, never as identity:
+ * the request must carry a live authenticated browser Peer whose principal is this machine's owner. A missing
+ * connection service, missing/expired credential, unknown principal or a non-owner API Peer all fail closed, before any
+ * body parse or record lookup. A payload field can never set identity.
+ */
+export function admitOwner(ctx: { get(name: string): unknown }, req: Pick<IncomingMessage, 'headers'>): OwnerAdmission {
+  const connection = ctx.get('connection') as ConnectionHost | undefined
+  if (connection === undefined || typeof connection.admit !== 'function') return { ok: false, status: 503 }
+  const admitted = connection.admit({ headers: req.headers })
+  if ('rejection' in admitted) return { ok: false, status: admitted.rejection }
+  if (admitted.peer?.principal?.kind !== 'owner') return { ok: false, status: 403 }
+  return { ok: true, peerId: String(admitted.peer.id) }
+}
+
 /** Maps errors to HTTP status codes and structured payloads that the panel localizes in the interface language. */
 function failure(error: unknown): [number, Record<string, unknown>] {
   if (error instanceof z.ZodError) {
@@ -131,6 +163,46 @@ function promptsView(runtime: HttpHost, revision: number | undefined, offset: nu
 }
 export type PromptsView = ReturnType<typeof promptsView>
 
+const MYFISH_COMMAND_TTL_MS = 5 * 60_000
+const MYFISH_UNAVAILABLE = 'The MyFish core is unavailable'
+
+function ownerPort(runtime: HttpHost): MyFishOwnerPort & Pick<MyFishCore, 'management'> {
+  const port = runtime.myFish()
+  if (port === undefined) throw new RouteError(503, MYFISH_UNAVAILABLE)
+  return port
+}
+/** Commands are short-lived and bind the current server-side owner; the page cannot extend the expiry. */
+function commandAuth(runtime: HttpHost, peerId: string, commandId: string): ManagementAuthContext {
+  return {
+    actor: 'owner',
+    audience: 'owner_private',
+    sourceEventRef: `web:${peerId}:${commandId}`,
+    policyEpoch: runtime.managementEpoch('web:owner'),
+    at: new Date().toISOString(),
+  }
+}
+/** A review route only ever yields a receipt or a refusal; an inspect preview here would be a contract bug. */
+function reviewResult(result: ManagementReceipt | { ok: false; code: string } | { readonly verb: string }): ManagementReceipt | { ok: false; code: string } {
+  return 'verb' in result ? { ok: false, code: 'UNEXPECTED_PREVIEW_RESULT' } : result
+}
+const ApproveSample = z.object({
+  command_id: z.string().min(8).max(128),
+  quote_sha256: z.string().regex(/^[0-9a-f]{64}$/u),
+  review_revision: z.string().min(1).max(128),
+})
+const RevokeSample = z.object({
+  command_id: z.string().min(8).max(128),
+  expected_revision: z.string().min(1).max(128),
+})
+const pageSize = z.coerce.number().int().positive().catch(50).transform(value => Math.min(100, value))
+const pageOffset = z.coerce.number().int().nonnegative().catch(0)
+const MyFishDiaryQuery = z.object({
+  audience: z.enum(['group', 'owner_private', 'task_private']).catch('owner_private'),
+  limit: pageSize,
+  offset: pageOffset,
+})
+const MyFishSampleQuery = z.object({ limit: pageSize, offset: pageOffset })
+
 interface Input<K extends keyof Api> {
   params: RouteParams<K>; query: Record<string, string>; body: (maxBytes?: number) => Promise<unknown>
 }
@@ -148,7 +220,7 @@ const SourceBlock = z.templateLiteral(['source:', z.string().regex(/^[a-z][a-z0-
 const SettingsBlockSchema = z.union([z.enum(['policy', 'eval', 'executor']), SourceBlock])
 const SaveRequest = z.object({ value: z.unknown(), revision: z.number().int().nonnegative() })
 
-function routes(runtime: HttpHost): Routes {
+function routes(runtime: HttpHost, peer: { id: string }, commandReplay: { run<T>(key: string, digest: string, work: () => Promise<T>): Promise<T> }): Routes {
   const { store } = runtime
   const ticket = (id: string) => { if (!store.tickets.get(id)) throw new RouteError(404, 'Ticket not found'); return id }
   const promptBody = (input: { body: (maxBytes?: number) => Promise<unknown> }) => input.body(4 * runtime.machine.promptMaxChars.get() + 4096)
@@ -210,6 +282,41 @@ function routes(runtime: HttpHost): Routes {
       return savePrompts(runtime, request.config, request.baseRevision, 'panel')
     },
     'POST prompts/preview': async input => runtime.prompts.preview(await promptBody(input)),
+    'GET myfish/status': () => statusPage(ownerPort(runtime)),
+    'GET myfish/persona': () => personaPage(ownerPort(runtime)),
+    'GET myfish/diary': ({ query }) => {
+      const parsed = MyFishDiaryQuery.parse(query)
+      return diaryPage(ownerPort(runtime), parsed.audience, parsed.limit, parsed.offset)
+    },
+    'GET myfish/samples': ({ query }) => {
+      const parsed = MyFishSampleQuery.parse(query)
+      return samplesPage(ownerPort(runtime), parsed.limit, parsed.offset)
+    },
+    'GET myfish/forget-progress': () => forgetPage(ownerPort(runtime)),
+    'GET myfish/environment-rule': () => environmentPage(runtime.environmentRule()),
+    'POST myfish/samples/:id/approve': async ({ params, body }): Promise<ManagementReceipt | { ok: false; code: string }> => {
+      const request = ApproveSample.parse(await body())
+      const port = ownerPort(runtime)
+      return commandReplay.run<ManagementReceipt | { ok: false; code: string }>(`${peer.id}:${request.command_id}`, JSON.stringify([params.id, request]), async () =>
+        reviewResult(await port.management.execute({
+          verb: 'approve-sample',
+          sample_id: params.id,
+          quote_sha256: request.quote_sha256,
+          review_revision: request.review_revision,
+          expires_at: new Date(Date.now() + MYFISH_COMMAND_TTL_MS).toISOString(),
+        }, commandAuth(runtime, peer.id, request.command_id))))
+    },
+    'POST myfish/samples/:id/revoke': async ({ params, body }): Promise<ManagementReceipt | { ok: false; code: string }> => {
+      const request = RevokeSample.parse(await body())
+      const port = ownerPort(runtime)
+      return commandReplay.run<ManagementReceipt | { ok: false; code: string }>(`${peer.id}:${request.command_id}`, JSON.stringify([params.id, request]), async () =>
+        reviewResult(await port.management.execute({
+          verb: 'revoke-sample',
+          sample_id: params.id,
+          expected_revision: request.expected_revision,
+          expires_at: new Date(Date.now() + MYFISH_COMMAND_TTL_MS).toISOString(),
+        }, commandAuth(runtime, peer.id, request.command_id))))
+    },
   }
 }
 function decoded(segment: string): string {
@@ -229,7 +336,26 @@ function match(table: Routes, method: string, segments: string[]) {
 }
 export function registerHttp(ctx: Context, runtime: HttpHost): () => void {
   if (ctx.webServer.host !== '127.0.0.1') throw new Error('Orchestrator management requires a loopback Web server')
-  const table = routes(runtime)
+  // Bounded replay cache: the same command id re-sent with the same parameters returns the first result; a different
+  // parameter set with a used id is a conflict. Restart drops the cache, but every command is also CAS-bound, so a
+  // replay after restart can never double-apply a review.
+  const commands = new Map<string, { digest: string; result: unknown }>()
+  const commandReplay = {
+    async run<T>(key: string, digest: string, work: () => Promise<T>): Promise<T> {
+      const hit = commands.get(key)
+      if (hit !== undefined) {
+        if (hit.digest !== digest) throw new RouteError(409, 'This command id was already used with different parameters')
+        return hit.result as T
+      }
+      const result = await work()
+      commands.set(key, { digest, result })
+      if (commands.size > 100) commands.delete(commands.keys().next().value!)
+      return result as T
+    },
+  }
+  // The table is immutable; the admitted peer id is threaded through a per-request holder so a MyFish mutation binds it.
+  const peerHolder = { id: '' }
+  const table = routes(runtime, peerHolder, commandReplay)
   // RC2: `webServer.port` 可能为 undefined（alpha 时代是 number）；管理 API 必须显式拒绝。
   const webPort = ctx.webServer.port
   if (webPort === undefined) throw new Error('Orchestrator management requires a Web server port')
@@ -238,6 +364,20 @@ export function registerHttp(ctx: Context, runtime: HttpHost): () => void {
       const url = new URL(req.url ?? '/', 'http://localhost')
       if (!url.pathname.startsWith('/orchestrator/api/')) { res.writeHead(404); res.end(); return }
       if (!sameOrigin(req, webPort)) { json(res, 403, { error: 'Same-origin management request required' }); return }
+      // R5 §5.2/§5.4: EVERY management route (legacy tasks/approvals/artifacts/settings/prompts and the new MyFish
+      // family) requires the authenticated owner Peer; the MyFish family additionally requires the explicit binding.
+      const admission = admitOwner(ctx, req)
+      if (!admission.ok) {
+        // No existence leak: the refusal is the same for an unknown ticket and an unauthenticated caller.
+        json(res, admission.status, { error: admission.status === 503 ? 'Management authentication is unavailable' : 'Authenticated owner Peer required' })
+        return
+      }
+      peerHolder.id = admission.peerId
+      // The MyFish family additionally requires the single deployment binding; an unbound deployment has no manager.
+      if (url.pathname.startsWith('/orchestrator/api/myfish/') && runtime.managementOwnerId().trim() === '') {
+        json(res, 403, { error: 'Management owner binding is not configured' })
+        return
+      }
       try {
         await runtime.ready
         const route = match(table, req.method ?? 'GET', url.pathname.slice('/orchestrator/api/'.length).split('/'))

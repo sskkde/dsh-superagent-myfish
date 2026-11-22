@@ -97,6 +97,8 @@ Copy [examples/profile.cordis.patch.yml](../examples/profile.cordis.patch.yml) t
 
 After the first start, edit machine limits in **Settings → Deployment** or the DeepSeek Harness Plugin Manager. Changes apply without restart. `stateDir` cannot be changed there. Invalid values or unknown configuration keys prevent startup; the log identifies the key.
 
+The MyFish management surface has one explicit owner binding inside `channelPolicy`: `managementOwnerId` (default empty). Only that QQ owner may run `myfish …` control commands in an owner DM or use the MyFish panel; the other `ownerIds` stay task participants. With the binding empty, the MyFish routes and the owner-DM management intake fail closed. The panel routes themselves require the host's authenticated browser owner Peer (`ctx.connection.admit`); same-origin headers alone are never identity.
+
 ## Start and stop
 
 ```sh

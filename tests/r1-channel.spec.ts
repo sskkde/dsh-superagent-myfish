@@ -15,7 +15,8 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, describe, expect, it } from 'vitest'
 import { Store, Effects, Outbox, Engine, createQqChannelHost, qqSourceKind } from '../src/index.ts'
-import type { OutboundMessage, ScopeResult, Trigger } from '../src/core/index.ts'
+import type { OutboundMessage, ScopeResult, Ticket, Trigger } from '../src/core/index.ts'
+import { resolveDecision } from '../src/channel/qq-channel.ts'
 import type { Commands } from '../src/infra/commands.ts'
 import type { SendOutcome, SourceInstance } from '../src/sources/kind.ts'
 import type { SourceRegistry } from '../src/sources/registry.ts'
@@ -142,6 +143,63 @@ function ledgerCounts(store: Store): { receive: number; trigger: number; ticket:
   const count = (table: string) => Number((store.db.prepare(`SELECT COUNT(*) AS n FROM ${table}`).get() as { n: number }).n)
   return { receive: count('channel_receive'), trigger: count('trigger'), ticket: count('ticket'), decision: count('decision'), outbox: count('outbox'), effect: count('effect') }
 }
+
+describe('owner-private precise continuation', () => {
+  it('starts a new Brain decision despite an exhausted open ticket; only explicit reply_to continues it', async () => {
+    const h = harness()
+    const privateChannel = { source: 'qq', thread: '10001', address: { kind: 'private' as const, conversation_id: '10001' } }
+    const oldId = 'qq:v1:90000:private:10001:old-task'
+    const oldAt = '2026-11-21T14:27:26.176Z'
+    h.store.triggers.save({ id: oldId, source: 'qq', threads: [{ source: 'qq', id: '10001' }], actor: { source: 'qq', id: '10001' },
+      human: true, addressed: 'direct', at: oldAt, text: 'old task', channel: privateChannel, meta: {} })
+    const old: Ticket = { id: 'old-open-ticket', title: 'Old task', decisionId: 'decision-old',
+      mandate: { strength: 'explicit', policyVersion: 'p1', basis: { source: 'qq', scope: {}, via: 'addressed', addressed: 'direct' },
+        actor: { source: 'qq', id: '10001' }, scope: 'qq:private:10001' },
+      channels: [privateChannel], assignments: [{ id: 'assignment-old', state: 'running', createdAt: oldAt, startedAt: oldAt, mode: 'direct' }],
+      inputs: [], undelivered: [], createdAt: oldAt, updatedAt: oldAt, origin: { triggerId: oldId, triggerIds: [oldId] },
+      taskBudget: { dispatches: 2, toolMs: 4 }, ledgerRevision: 3 }
+    h.store.tickets.save(old)
+    const policy = { owner_ids: ['10001'], allowed_groups: ['20001'] }
+    const makeTrigger = (id: string, replyTo: string | null): Trigger => ({
+      id: `qq:v1:90000:private:10001:${id}`, source: 'qq', threads: [{ source: 'qq', id: '10001' }],
+      actor: { source: 'qq', id: '10001' }, human: true, addressed: 'direct', at: '2026-11-21T15:49:30.150Z',
+      text: '帮我生成一份测试说明 Markdown，文件名 task-r4r5-task1.md', channel: privateChannel,
+      meta: { reply_to: replyTo },
+    })
+    const fresh = makeTrigger('new-task', null)
+    expect(resolveDecision(h.store, fresh, { channel: 'private', conversation_id: '10001', bot_id: 90000 }, policy, false))
+      .toMatchObject({ action: 'brain', reason: 'ADDRESSED', ticketId: null })
+    const freshReceipt = await h.channel.handler(h.inbound('new-task', {
+      channel: 'private', conversation_id: '10001', event_key: fresh.id, source_event_id: 'new-task', content: { text: fresh.text },
+      signals: { mentioned_bot: false, reply_to: null, injected: false, replayed: false },
+    }), { session_id: h.session_id })
+    expect(freshReceipt.status).toBe('accepted')
+    expect(h.store.triggers.get(fresh.id)?.meta.route).toEqual({ mode: 'none' })
+    expect(h.store.tickets.get(old.id)!.inputs).toHaveLength(0)
+    const continuePhrase = { ...makeTrigger('continue-phrase', null), text: '继续' }
+    expect(resolveDecision(h.store, continuePhrase, { channel: 'private', conversation_id: '10001', bot_id: 90000 }, policy, false))
+      .toMatchObject({ action: 'ticket', reason: 'ACTIVE_TICKET', ticketId: old.id })
+    const accepted = h.engine.decide(fresh.id, { kind: 'accept', title: 'New owner task', scope: 'new task',
+      reason: { code: 'explicitRouted' }, executionMode: 'direct' })
+    const newTicket = h.store.tickets.get(accepted.ticketId!)!
+    expect(newTicket.id).not.toBe(old.id)
+    expect(newTicket.assignments).toHaveLength(1)
+    expect(newTicket.assignments[0]?.mode).toBe('direct')
+    expect(newTicket.taskBudget?.dispatches ?? 0).toBe(0)
+    expect(h.store.tickets.get(old.id)!.taskBudget?.dispatches).toBe(2)
+    const continuation = makeTrigger('continued-task', 'old-task')
+    expect(resolveDecision(h.store, continuation, { channel: 'private', conversation_id: '10001', bot_id: 90000 }, policy, false))
+      .toMatchObject({ action: 'ticket', reason: 'ACTIVE_TICKET', ticketId: old.id })
+    const replyReceipt = await h.channel.handler(h.inbound('continued-task', {
+      channel: 'private', conversation_id: '10001', event_key: continuation.id, source_event_id: 'continued-task', content: { text: continuation.text },
+      signals: { mentioned_bot: false, reply_to: 'old-task', injected: false, replayed: false },
+    }), { session_id: h.session_id })
+    expect(replyReceipt.status).toBe('accepted')
+    expect(h.store.triggers.get(continuation.id)?.meta.route).toEqual({ mode: 'exact', ticketId: old.id })
+    expect(h.store.tickets.get(old.id)!.inputs).toHaveLength(1)
+    h.close()
+  })
+})
 
 describe('UT02 trusted entry and default-deny', () => {
   it('[UT02-NEG-01] rejects every event while channelPolicy is missing and creates no ledger row', async () => {

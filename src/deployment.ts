@@ -20,19 +20,35 @@ export const Config = s.object({
     .description('Pages of thread context one assessment may read.').volatile(),
   admissionContextTimeoutMs: s.number().min(LIMITS.admissionContextTimeoutMs.min).max(LIMITS.admissionContextTimeoutMs.max).step(1)
     .default(15000).description('Time limit of one context read during an assessment, in milliseconds.').volatile(),
+  jev: s.object({
+    enabled: s.boolean().default(false),
+    endpoint: s.string().default(''),
+    model: s.string().default(''),
+    apiKeyEnv: s.string().default(''),
+    deadlineMs: s.number().min(1).max(60000).step(1).default(1500),
+  }).default({}).description('Volatile TokenRhythm NeoHorse Jev transport configuration; disabled by default and installed only when its endpoint, fixed model, env-variable name and non-empty env value are present.').volatile(),
   channelPolicy: s.object({
     ownerIds: s.array(s.string()).default([]).description('R1: private-chat actors the channel accepts; empty (with allowedGroups) means the policy is not configured and every event is rejected.'),
     allowedGroups: s.array(s.string()).default([]).description('R1: group ids the channel accepts; empty (with ownerIds) means the policy is not configured and every event is rejected.'),
     transportToken: s.string().default('').description('R1 §7.1: shared secret the QQ bridge authenticates with before any event is accepted; empty means the transport refuses authentication.'),
     hostCapability: s.string().default('').description('R1 §7.1: separate secret that authorizes THIS host to register the router handler and use the bridge send seam; it is not the transport token, and empty leaves the bridge host API fail-closed.'),
+    managementOwnerId: s.string().default('').description('R4/R5 §5: the ONE deployment QQ owner allowed to use MyFish management (Web panel and owner DM). It must be set explicitly; an empty binding closes the MyFish family and the owner DM management intake. Other ownerIds stay task participants, never managers.'),
   }).description('R1 host-side ACL and transport authentication for the QQ channel; unset/empty means default-deny.').volatile(),
 })
 export type DeploymentConfig = ReturnType<typeof Config>
+export interface JevDeploymentConfig {
+  enabled?: boolean
+  endpoint?: string
+  model?: string
+  apiKeyEnv?: string
+  deadlineMs?: number
+}
 export interface Machine {
   stateDir: string
   promptMaxChars: Volatile<number>
   admissionContextMaxPages: Volatile<number>
   admissionContextTimeoutMs: Volatile<number>
+  jev?: Volatile<JevDeploymentConfig>
 }
 const MOVED: Record<string, string> = {
   repository: 'on the GitHub Source', branchPrefix: 'in the prepare command of the Execution settings', github: 'on the GitHub Source',
@@ -44,8 +60,8 @@ const MOVED: Record<string, string> = {
 export function machineOf(config: DeploymentConfig): Machine {
   const unknown = Object.keys(config).filter(key => !(key in (Config.dict ?? {})))
   if (unknown.length) throw new Error(`dsh-superagent configuration has keys it does not use: ${unknown.map(key => MOVED[key] ? `${key} (now ${MOVED[key]})` : key).join(', ')}; docs/006-deployment.md lists the keys`)
-  const { stateDir, promptMaxChars, admissionContextMaxPages, admissionContextTimeoutMs } = config
-  return { stateDir, promptMaxChars, admissionContextMaxPages, admissionContextTimeoutMs }
+  const { stateDir, promptMaxChars, admissionContextMaxPages, admissionContextTimeoutMs, jev } = config
+  return { stateDir, promptMaxChars, admissionContextMaxPages, admissionContextTimeoutMs, jev }
 }
 
 export const GithubAccountsSchema = z.object({

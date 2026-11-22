@@ -232,6 +232,13 @@ export class Store implements Repositories {
     }),
     disposition: (id: string): TriggerDisposition | undefined => { const row = this.db.prepare('SELECT value FROM disposition WHERE id=?').get(id); return row ? JSON.parse(String(row.value)) as TriggerDisposition : undefined },
     saveDisposition: (id: string, value: TriggerDisposition): void => { this.db.prepare('INSERT INTO disposition VALUES (?,?) ON CONFLICT(id) DO UPDATE SET value=excluded.value').run(id, JSON.stringify(value)) },
+    /** Removes a just-received Trigger the intake could not decide: without this, a permanent first-round failure
+     * would poison every later resubmission of the same event as a duplicate. Ledger-scoped to the intake's rollback. */
+    forget: (id: string): void => this.atomic(() => {
+      this.db.prepare('DELETE FROM disposition WHERE id=?').run(id)
+      this.db.prepare('DELETE FROM trigger_thread WHERE id=?').run(id)
+      this.db.prepare('DELETE FROM trigger WHERE id=?').run(id)
+    }),
   }
   readonly threads = {
     get: (keyValue: string): Thread | undefined => { const row = this.db.prepare('SELECT value FROM thread WHERE key=?').get(keyValue); return row ? JSON.parse(String(row.value)) as Thread : undefined },
