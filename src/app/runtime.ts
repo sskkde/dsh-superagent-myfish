@@ -1652,13 +1652,21 @@ export class Runtime extends Service implements SourceHost {
             item.source === channel.source && item.thread === channel.thread
             && item.address.kind === channel.address.kind && item.address.conversation_id === channel.address.conversation_id))
         if (matches.length === 0) return undefined
-        // 2026-11-21 real-run fix: a new owner message is not attached to a candidate merely because it is the same
-        // private conversation; below, only a ticket that was itself active inside the bounded window is offered.
-        // 2026-11-21 real-run fix: an ordinary owner message on the same channel must not silently attach to an old, idle
-        // ticket (the env ticket `1c664de8…` swallowed the follow-up semantics). Follow-up attach is offered only while the
-        // ticket was itself active inside a bounded window. The activity clock EXCLUDES this message's own intake: intake
-        // records the trigger as an input (and bumps `updatedAt`) before the Brain turn is even scheduled, so the raw
-        // timestamps always look fresh. Last activity = the newest previous input/assignment fact.
+        // 2026-11-22 restore (P1-1): the private-chat guard verified by the 2026-11-21/22 real run. An ordinary owner
+        // message on a QQ private channel (no explicit reply_to) is a NEW intent, not a follow-up to whatever ticket
+        // happens to be open on that conversation — even a recently active one. Explicit reply_to / continuation-word
+        // routing is handled by the QQ channel layer before this point; the 30-minute activity window below stays in
+        // force only for non-private / non-QQ channels.
+        if (channel.source === QQ_SOURCE && channel.address.kind === 'private' && trigger.human === true
+            && !(typeof trigger.meta?.reply_to === 'string' && trigger.meta.reply_to !== '')) {
+            this.traceRouter('attach-target-private-new-intent', { triggerId: trigger.id, candidateCount: matches.length })
+            return undefined
+        }
+        // 2026-11-21 real-run fix, for channels outside the private guard above: an ordinary message must not silently
+        // attach to an old, idle ticket (the env ticket `1c664de8…` swallowed the follow-up semantics). Follow-up attach
+        // is offered only while the ticket was itself active inside a bounded window. The activity clock EXCLUDES this
+        // message's own intake: intake records the trigger as an input (and bumps `updatedAt`) before the Brain turn is
+        // even scheduled, so the raw timestamps always look fresh. Last activity = the newest previous input/assignment fact.
         const lastActivity = (ticket: Ticket): number => {
             const facts: number[] = [Date.parse(ticket.createdAt)]
             for (const input of ticket.inputs) if (!('triggerId' in input) || input.triggerId !== trigger.id) facts.push(Date.parse(input.at))

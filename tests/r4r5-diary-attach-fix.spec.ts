@@ -2,8 +2,8 @@
  * 2026-11-21 real-run fix integration (UT follow-ups to the R4/R5 real repair round):
  *   1. a canonical owner-private chat turn now feeds the core's deterministic diary/sample ingestion, so a real owner
  *      input produces a reviewable record (the round's item 1 failure);
- *   2. an ordinary owner message on a channel with an old, idle ticket no longer carries its id as `attachTarget`
- *      (the round's item 2 failure), and the stale skip is traced.
+ *   2. an ordinary owner message on a QQ private channel is never an implicit follow-up attach to an existing ticket
+ *      — the restored 2026-11-22 real-run guard traces `attach-target-private-new-intent` and starts a new intent.
  */
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import type { Trigger } from '../src/core/index.ts'
@@ -93,10 +93,10 @@ describe('2026-11-21 R4/R5 real-run fixes', () => {
     h.runtime.afterReceive(next, { action: 'brain', reason: 'ADDRESSED', ticketId: null, needsClarification: false })
     await until(() => traceOf('brain-enqueued').some(entry => entry.triggerId === 'qq-priv-3'))
     expect(traceOf('brain-enqueued').find(entry => entry.triggerId === 'qq-priv-3')).toMatchObject({ attachTarget: null })
-    expect(traceOf('attach-target-stale').some(entry => entry.ticketId === decided.ticketId)).toBe(true)
+    expect(traceOf('attach-target-private-new-intent')).toMatchObject([{ triggerId: 'qq-priv-3', candidateCount: 1 }])
   })
 
-  it('still offers a recently active ticket on the same channel as the attach target', async () => {
+  it('still does not attach a new owner private message even when a recently active ticket is on the same channel — the final private guard wins (2026-11-22 semantics adjustment)', async () => {
     h.runtime.setCoreSource(() => ({ revision: 'stub-core', snapshot: () => snapshot, management: { parse: () => ({ ok: false as const, code: 'NOT_A_COMMAND' }), execute: async () => ({ ok: false as const, code: 'NOT_A_COMMAND' }) } }))
     const trigger = privateChat({ id: 'qq-priv-4', meta: { event_key: 'qq-priv-4' } })
     allowQqOwner()
@@ -108,7 +108,10 @@ describe('2026-11-21 R4/R5 real-run fixes', () => {
     h.runtime.receive(next)
     h.runtime.afterReceive(next, { action: 'brain', reason: 'ADDRESSED', ticketId: null, needsClarification: false })
     await until(() => traceOf('brain-enqueued').some(entry => entry.triggerId === 'qq-priv-5'))
-    expect(traceOf('brain-enqueued').find(entry => entry.triggerId === 'qq-priv-5')).toMatchObject({ attachTarget: decided.ticketId })
+    // 2026-11-22: the restored real-run private guard (`attach-target-private-new-intent`) takes precedence over the
+    // 30-minute activity window for QQ private channels; this is the single test whose semantics this fix adjusts.
+    expect(traceOf('brain-enqueued').find(entry => entry.triggerId === 'qq-priv-5')).toMatchObject({ attachTarget: null })
+    expect(traceOf('attach-target-private-new-intent')).toMatchObject([{ triggerId: 'qq-priv-5', candidateCount: 1 }])
     expect(traceOf('attach-target-stale')).toHaveLength(0)
   })
 })

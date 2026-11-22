@@ -327,8 +327,8 @@ it('does not offer an old idle private QQ task as an implicit attach target for 
     const internal = runtime as unknown as { attachTargetFor(trigger: Trigger): string | undefined }
     expect(internal.attachTargetFor(trigger)).toBeUndefined()
     const trace = runtime.store.keys('myfish:router:trace:').map(key => runtime.store.get<Record<string, unknown>>(key))
-        .find(item => item?.kind === 'attach-target-stale' && item.triggerId === trigger.id)
-    expect(trace).toMatchObject({ kind: 'attach-target-stale', triggerId: trigger.id, ticketId: id })
+        .find(item => item?.kind === 'attach-target-private-new-intent' && item.triggerId === trigger.id)
+    expect(trace).toMatchObject({ kind: 'attach-target-private-new-intent', triggerId: trigger.id, candidateCount: 1 })
 })
 
 it('closes the local direct-send tool surface for both roles — R2 关闭旧直发旁路（§8.2/UT18）', async () => {
