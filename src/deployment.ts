@@ -32,6 +32,7 @@ export const Config = s.object({
     allowedGroups: s.array(s.string()).default([]).description('R1: group ids the channel accepts; empty (with ownerIds) means the policy is not configured and every event is rejected.'),
     transportToken: s.string().default('').description('R1 §7.1: shared secret the QQ bridge authenticates with before any event is accepted; empty means the transport refuses authentication.'),
     hostCapability: s.string().default('').description('R1 §7.1: separate secret that authorizes THIS host to register the router handler and use the bridge send seam; it is not the transport token, and empty leaves the bridge host API fail-closed.'),
+    personaLearningEnabled: s.boolean().default(false).description('R4 P0: explicit deployment opt-in for the fixed, deterministic low-risk owner behavior learner; requires the bound managementOwnerId and never changes from a message/model answer. Default false.'),
     managementOwnerId: s.string().default('').description('R4/R5 §5: the ONE deployment QQ owner allowed to use MyFish management (Web panel and owner DM). It must be set explicitly; an empty binding closes the MyFish family and the owner DM management intake. Other ownerIds stay task participants, never managers.'),
   }).description('R1 host-side ACL and transport authentication for the QQ channel; unset/empty means default-deny.').volatile(),
 })

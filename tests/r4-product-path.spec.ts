@@ -5,6 +5,7 @@
  * persona/diary 状态变化；Jev 在产品路径默认 off（无 endpoint、无调用、Router decide 不依赖 Jev 字段）；
  * 撤源后派生注入即时失效（persona/diary/expression 经 invalidateDerivedSources）。
  */
+import { createHash } from 'node:crypto'
 import { mkdtempSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
@@ -16,6 +17,8 @@ import { createMyFishManagementIntake, validateManagementSurface } from '../src/
 import { Store } from '../src/app/store.ts'
 
 const dirs: string[] = []
+const personaPolicy = { enabled: true, ownerId: 'owner-1', policyEpoch: 0 }
+const policyRevision = createHash('sha256').update(JSON.stringify(['persona-policy-v1', 'owner-1', 0]), 'utf8').digest('hex').slice(0, 24)
 afterEach(() => { for (const dir of dirs.splice(0)) rmSync(dir, { recursive: true, force: true }) })
 
 function productHarness() {
@@ -88,21 +91,25 @@ describe('R4 product path: Jev default-off', () => {
 describe('R4 product path: revocation drops injections immediately', () => {
   it('removes persona rules, diary entries and expression samples from the snapshot in one invalidation', async () => {
     const { core } = productHarness()
+    const persona = core.stores.persona as unknown as {
+      recordEvidence(evidence: unknown, policy: typeof personaPolicy): Promise<{ ok: boolean }>
+      publish(candidate: unknown, expectedRevision: string, policy: typeof personaPolicy): Promise<{ ok: boolean }>
+    }
     const auth: ManagementAuthContext = { actor: 'owner', audience: 'owner_private', sourceEventRef: 'evt-seed', policyEpoch: 0, at: '2026-11-18T00:00:00.000Z' }
     // Seed all three derived stores from one source family.
     for (const [index, at] of [['i1', '2026-11-17T07:00:00.000Z'], ['i2', '2026-11-17T09:00:00.000Z'], ['i3', '2026-11-17T16:30:00.000Z']] as const) {
-      expect((await core.stores.persona.recordEvidence({ ref: { id: `src-${index}`, revision: 'rev-1', generation: 0, audience: 'owner_private', purpose: 'interaction' }, kind: 'interaction', at, day: at === '2026-11-17T16:30:00.000Z' ? '2026-11-18' : '2026-11-17', independent_key: index, owner: 'owner-1' })).ok).toBe(true)
+      expect((await persona.recordEvidence({ ref: { id: `src-${index}`, revision: 'rev-1', generation: 0, audience: 'owner_private', purpose: 'interaction' }, kind: 'interaction', at, day: at === '2026-11-17T16:30:00.000Z' ? '2026-11-18' : '2026-11-17', independent_key: index, owner: 'owner-1', policy_epoch: 0, policy_revision: policyRevision }, personaPolicy)).ok).toBe(true)
     }
     const head = await core.stores.persona.activeRulesRecord()
-    expect((await core.stores.persona.publish({
-      schema_version: 1, candidate_id: 'c-inv', base_revision: head.revision, policy_revision: 'policy-1',
+    expect((await persona.publish({
+      schema_version: 1, candidate_id: 'c-inv', base_revision: head.revision, policy_revision: policyRevision,
       changes: [{ op: 'add', rule: { rule_id: 'rule-inv', category: 'verbosity', instruction: '回复保持简短。', evidence_refs: [
         { id: 'src-i1', revision: 'rev-1', generation: 0, audience: 'owner_private', purpose: 'interaction' },
         { id: 'src-i2', revision: 'rev-1', generation: 0, audience: 'owner_private', purpose: 'interaction' },
         { id: 'src-i3', revision: 'rev-1', generation: 0, audience: 'owner_private', purpose: 'interaction' },
       ] } }],
       proposed_at: '2026-11-18T00:00:00.000Z',
-    }, head.revision, { policyEpoch: 0 })).ok).toBe(true)
+    }, head.revision, personaPolicy)).ok).toBe(true)
     expect((await core.stores.diary.append({
       schema_version: 1, candidate_id: 'd-inv', base_revision: 'diary-empty-v1',
       event_start: '2026-11-16T10:00:00.000Z', event_end: '2026-11-16T11:00:00.000Z',

@@ -470,6 +470,7 @@ Some generic modules still refer directly to GitHub or Feishu:
 | `tests/r4-jev-http.spec.ts` | R4 TokenRhythm HTTP transport against a local `node:http` mock only: route/privacy body and result mapping, confidence bounds, non-2xx and malformed-response outcomes, one request per classify, abortable deadline, and fail-closed missing-config installation |
 | `tests/r4-management-intake.spec.ts` | R4 owner management intake: authority fall-through (non-owner/group/synthetic), structured receipts over the real core port, no Ticket/trigger/decision rows, duplicate replay handling, and the inspect→approve→selector flow |
 | `tests/r4-memory-session.spec.ts` | R4 snapshot projection: Dialogue-only diary with null mood, explicit contract-audience binding, and fail-closed boundary validation of unknown core shapes |
+| `tests/r4-persona-learning.spec.ts` | R4 persona publication path: explicit default-off policy, canonical owner-only intake with cross-day fixed-rule evidence, unchanged Outbox reply, later role revision refresh through the native prompt provider, and source-bound session generations |
 | `tests/r4-jev-runtime.spec.ts` | R4 Jev runtime reachability and local filtering: ids/links/paths removed before any request, the contract length cap, 0 calls while off, exactly one shadow attempt after a transport is installed, and a counted transport failure with no retry |
 | `tests/r4-memory-authority.spec.ts` | R4 memory authority: unbound owner/invalid epoch refusal, only three host scopes mapped, denied source refs, assistant capture allowed only by a durable sent receipt, and canonical inbound/sent capture bindings (exact message id + durable channel receive + audience) |
 | `tests/r4-domain-facility.spec.ts` | R4 real DSH durable facility: target runtime's storage hub + JSON backend + domain form mounted on a real cordis Context, open → durable write → restart → same head, `myFishCore` provided only after the open, and a corrupt stored record fails closed |
@@ -486,7 +487,7 @@ Some generic modules still refer directly to GitHub or Feishu:
 | `tests/prompts.spec.ts` | Prompt validation, assembly and versions |
 | `tests/cards.spec.ts` | The rules the built-in text must state, file by file |
 | `tests/model-surface.spec.ts` | Everything models read: tools, prompts, skills and inputs, checked against the tool schemas, the execution environment and the glossary, within a size budget per role |
-| `tests/deployment.spec.ts`, `tests/environment.spec.ts`, `tests/index.spec.ts` | The plugin configuration and setup, the agent's process environment, the plugin entry |
+| `tests/deployment.spec.ts`, `tests/environment.spec.ts`, `tests/index.spec.ts` | The plugin configuration (including the default-off Persona learning opt-in) and setup, the agent's process environment, the plugin entry |
 | `tests/service-script.spec.ts` | `scripts/dsh-superagent` against fake `ps`, `tmux` and `dsh` |
 | `tests/client.spec.tsx`, `tests/navigation.spec.ts`, `tests/controls.spec.tsx` | The client plugin's registration and polling, Session navigation and route memory, the local controls, and the panel's imports, which have no cycle |
 | `tests/panel-overview.spec.tsx`, `panel-source.spec.tsx`, `panel-trigger.spec.tsx`, `panel-eval.spec.tsx`, `panel-execution.spec.tsx` | Each page of the panel, against a fake management API answered by route |

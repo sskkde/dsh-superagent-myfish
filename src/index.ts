@@ -25,6 +25,12 @@ export async function apply(ctx: Context, config: DeploymentConfig): Promise<voi
       : (config.channelPolicy as unknown as { get(): { managementOwnerId?: string } }).get()
     return configured?.managementOwnerId ?? ''
   }
+  const personaLearningEnabled = (): boolean => {
+    const configured = config.channelPolicy === undefined
+      ? undefined
+      : (config.channelPolicy as unknown as { get(): { personaLearningEnabled?: boolean } }).get()
+    return configured?.personaLearningEnabled === true
+  }
   const currentPolicy = (): ChannelPolicy | undefined => {
     const configured = config.channelPolicy === undefined
       ? undefined
@@ -50,6 +56,7 @@ export async function apply(ctx: Context, config: DeploymentConfig): Promise<voi
   // R4/R5: the full core (bounded owner port) and the explicit single manager binding; both re-read per use.
   runtime.setMyFishCoreSource(() => ctx.get('myFishCore' as never))
   runtime.setManagementOwnerIdSource(currentManagementOwnerId)
+  runtime.setPersonaLearningEnabledSource(personaLearningEnabled)
   // R5 §7.3: the single test-directory SourceKind is installed on every host (with or without a QQ bridge); its instance
   // stays inert until the deployment configures a canonical root, an explicit subscription and its own test-only rule.
   runtime.sources.register(myfishTestDirectoryKind() as never)

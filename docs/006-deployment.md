@@ -99,6 +99,8 @@ After the first start, edit machine limits in **Settings → Deployment** or the
 
 The MyFish management surface has one explicit owner binding inside `channelPolicy`: `managementOwnerId` (default empty). Only that QQ owner may run `myfish …` control commands in an owner DM or use the MyFish panel; the other `ownerIds` stay task participants. With the binding empty, the MyFish routes and the owner-DM management intake fail closed. The panel routes themselves require the host's authenticated browser owner Peer (`ctx.connection.admit`); same-origin headers alone are never identity.
 
+`channelPolicy.personaLearningEnabled` is a separate, explicit deployment opt-in and defaults to `false`. When true, the existing canonical owner-private inbound path may learn only a fixed, exact-match low-risk preference for the currently bound `managementOwnerId`; an absent owner, stale policy epoch, revoked source, or false/unreadable opt-in remains closed. Messages and model output cannot change this setting. This flag does not enable any runtime test, provider call, or profile change.
+
 ## Start and stop
 
 ```sh

@@ -1,4 +1,5 @@
 import { createHash } from 'node:crypto'
+import type { AssembleContext } from '@deepseek-ai/dsh-system-prompt'
 import { cwd } from 'node:process'
 import { installProfile, type ToolHost } from './tool-profile.ts'
 
@@ -14,6 +15,8 @@ export interface RoleSnapshot {
     readonly diary?: readonly { readonly at: string; readonly text: string }[]
     /** R4: mood stays `null` while P1 mood is off; a value would mean the mood engine shipped. */
     readonly moodAsOf?: string | null
+    /** Internal provenance-only dependencies for E03 fencing; never rendered into a prompt section. */
+    readonly personaSources?: readonly { readonly ref: { readonly id: string; readonly revision: string; readonly generation: number; readonly audience: 'group' | 'owner_private' | 'task_private'; readonly purpose: string }; readonly owner: string; readonly policy_epoch: number }[]
 }
 
 export interface RoleOpenInput {
@@ -31,6 +34,7 @@ export interface RoleHandle {
     readonly role: RoleName
     readonly generation: number
     readonly snapshotRevision: string
+    readonly personaRevision: string
     readonly profileHash: string
     readonly agentSessionId: string
     readonly fenced: boolean
@@ -41,6 +45,8 @@ export interface RoleSessionHost {
         create(options: unknown): Promise<{ agent?: unknown; dispose?: () => Promise<void> | void }>
     }
     snapshot(input: { role: RoleName; audience: 'group' | 'private' | 'task'; at: string }): RoleSnapshot
+    /** Bind active Persona provenance to the consumer generation; metadata only, never prompt text. */
+    bindPersonaSources?(logicalSessionId: string, sources: NonNullable<RoleSnapshot['personaSources']>): boolean | void
     /**
      * The tool profile of ONE session, chosen from its trusted purpose (R3 §3.1): a Brain decision turn and a Brain
      * task-execution round share the role but never the surface. `undefined` means the host installs its own (already
@@ -88,12 +94,14 @@ export interface RoleSessionHost {
 
 interface RoleAgentContext extends ToolHost {
     readonly systemPrompt: {
-        section(input: { name: string; order: number; text: string; interpolate?: boolean }): () => void
+        section(input: { name: string; order: number; text: string | ((context: AssembleContext) => string); interpolate?: boolean }): () => void
     }
 }
 
 interface RoleRecord {
     handle: RoleHandle
+    /** Mutable only between serialized outer role turns; the callback reads this fixed persona projection per assembly. */
+    personaPin: { revision: string; text: string; sourceValid: boolean }
     disposeAgent?: () => Promise<void> | void
     disposers: (() => void)[]
     fenceReason?: string
@@ -109,6 +117,15 @@ function digest(value: unknown): string {
  */
 function roleKey(input: RoleOpenInput): string {
     return JSON.stringify([input.logicalSessionId, input.role, input.purpose, input.generation, input.audience, input.taskRef ?? null])
+}
+
+function personaBehaviorText(snapshot: RoleSnapshot): string {
+    return snapshot.sections.find((section) => section.id === 'persona-behavior')?.text ?? ''
+}
+
+function personaBehaviorOrder(snapshot: RoleSnapshot): number {
+    const before = snapshot.sections.findIndex((section) => section.id === 'diary' || section.id === 'expression-samples')
+    return before < 0 ? snapshot.sections.length : Math.max(0, before - 0.5)
 }
 
 function releaseAll(disposers: (() => void)[]): void {
@@ -129,6 +146,7 @@ function releaseAllQuietly(disposers: (() => void)[]): void {
 export class RoleSessions {
     readonly #records = new Map<string, RoleRecord>()
     readonly #opening = new Map<string, Promise<RoleHandle>>()
+    readonly #fenced = new Map<string, string>()
     readonly #host: RoleSessionHost
     readonly #now: () => string
     readonly #idFactory: (input: RoleOpenInput) => string
@@ -144,17 +162,38 @@ export class RoleSessions {
 
     async open(input: RoleOpenInput): Promise<RoleHandle> {
         const key = roleKey(input)
+        if (this.#fenced.has(key)) throw new Error('ROLE_SESSION_FENCED')
+        // Pin a fresh immutable snapshot before every serialized outer turn. Only a published Persona revision refreshes
+        // the scoped dynamic section; Diary/content changes do not fork or replace the existing role transcript.
+        const snapshot = this.#host.snapshot({ role: input.role, audience: input.audience, at: input.at })
+        const hasPersonaText = snapshot.sections.some((section) => section.id === 'persona-behavior')
+        const personaSources = snapshot.personaSources
+        const sourceValid = personaSources === undefined
+            ? !hasPersonaText
+            : (this.#host.bindPersonaSources?.(input.logicalSessionId, personaSources) ?? personaSources.length === 0)
         const existing = this.#records.get(key)
         if (existing) {
-            if (!existing.handle.fenced) return existing.handle
-            throw new Error('ROLE_SESSION_FENCED')
+            if (existing.handle.fenced) throw new Error('ROLE_SESSION_FENCED')
+            if (existing.personaPin.revision !== snapshot.personaRevision || existing.personaPin.sourceValid !== sourceValid) {
+                existing.personaPin.revision = snapshot.personaRevision
+                existing.personaPin.sourceValid = sourceValid
+                existing.personaPin.text = sourceValid ? personaBehaviorText(snapshot) : ''
+                existing.handle = Object.freeze({ ...existing.handle, snapshotRevision: snapshot.revision, personaRevision: snapshot.personaRevision })
+            }
+            return existing.handle
         }
         const pending = this.#opening.get(key)
-        if (pending) return pending
-        const opening = Promise.resolve().then(() => this.#create(input, key))
+        if (pending) {
+            await pending
+            // The first open may have waited for host setup. Recheck both the revision and source policy now.
+            return this.open(input)
+        }
+        const opening = Promise.resolve().then(() => this.#create(input, key, snapshot, sourceValid))
         this.#opening.set(key, opening)
         try {
-            return await opening
+            const opened = await opening
+            if (this.#fenced.has(key)) throw new Error('ROLE_SESSION_FENCED')
+            return opened.personaRevision === snapshot.personaRevision ? opened : this.open(input)
         } finally {
             if (this.#opening.get(key) === opening) this.#opening.delete(key)
         }
@@ -166,6 +205,7 @@ export class RoleSessions {
     }
 
     fence(key: string, reason: string): void {
+        this.#fenced.set(key, reason)
         const record = this.#records.get(key)
         if (!record || record.handle.fenced) return
         record.handle = Object.freeze({ ...record.handle, fenced: true })
@@ -183,9 +223,18 @@ export class RoleSessions {
             let owner: string | undefined
             try { owner = (JSON.parse(key) as [string, ...unknown[]])[0] } catch { continue }
             if (owner !== logicalSessionId) continue
+            this.#fenced.set(key, reason)
             if (!record.handle.fenced) {
                 record.handle = Object.freeze({ ...record.handle, fenced: true })
                 record.fenceReason = reason
+                fenced++
+            }
+        }
+        for (const key of this.#opening.keys()) {
+            let owner: string | undefined
+            try { owner = (JSON.parse(key) as [string, ...unknown[]])[0] } catch { continue }
+            if (owner === logicalSessionId && !this.#fenced.has(key)) {
+                this.#fenced.set(key, reason)
                 fenced++
             }
         }
@@ -195,14 +244,15 @@ export class RoleSessions {
     async dispose(key: string): Promise<void> {
         const pending = this.#opening.get(key)
         if (pending && !this.#records.has(key)) {
-            try { await pending } catch { return }
+            try { await pending } catch { /* The pending create may have been denied by a concurrent fence. */ }
         }
         const record = this.#records.get(key)
-        if (!record) return
+        if (!record) { this.#fenced.delete(key); return }
         this.#records.delete(key)
         let firstError: unknown
         try { releaseAll(record.disposers) } catch (error) { firstError = error }
         try { await record.disposeAgent?.() } catch (error) { firstError ??= error }
+        this.#fenced.delete(key)
         if (firstError !== undefined) throw firstError
     }
 
@@ -210,12 +260,17 @@ export class RoleSessions {
         return Object.freeze([...this.#records.keys()])
     }
 
-    async #create(input: RoleOpenInput, key: string): Promise<RoleHandle> {
-        const snapshot = this.#host.snapshot({ role: input.role, audience: input.audience, at: input.at })
+    async #create(input: RoleOpenInput, key: string, snapshot: RoleSnapshot, sourceValid: boolean): Promise<RoleHandle> {
         const profile = this.#host.profile({ role: input.role, purpose: input.purpose, taskRef: input.taskRef })
         const agentSessionId = this.#idFactory(input)
         if (!agentSessionId) throw new Error('ROLE_AGENT_SESSION_ID_EMPTY')
         const disposers: (() => void)[] = []
+        const personaPin = { revision: snapshot.personaRevision, text: sourceValid ? personaBehaviorText(snapshot) : '', sourceValid }
+        const pinnedBehavior = (): string => {
+            // An active Agent must not assemble another request on a generation fenced by source revocation.
+            if (this.#fenced.has(key)) throw new Error('ROLE_SESSION_FENCED')
+            return personaPin.text
+        }
         let setupReady = false
         const expected = {
             // 没有 Router 提供的"本次操作参数摘录"时，退回会话身份摘要会让每次真实调用都被拒（fail closed 的正确方向），
@@ -227,14 +282,35 @@ export class RoleSessions {
         const setup = async (rawAgentCtx: unknown, rawAgent: unknown) => {
             const agentCtx = rawAgentCtx as RoleAgentContext
             try {
+                let personaSectionRegistered = false
                 snapshot.sections.forEach((section, index) => {
+                    if (section.id === 'persona-behavior') {
+                        personaSectionRegistered = true
+                        disposers.push(agentCtx.systemPrompt.section({
+                            name: `dsh-role-${input.role}-persona-behavior`,
+                            order: index,
+                            text: pinnedBehavior,
+                            interpolate: false,
+                        }))
+                    } else {
+                        disposers.push(agentCtx.systemPrompt.section({
+                            name: `dsh-role-${input.role}-${section.id}`,
+                            order: index,
+                            text: section.text,
+                            interpolate: false,
+                        }))
+                    }
+                })
+                if (!personaSectionRegistered) {
+                    // Register an empty provider too: a first future Persona revision can be projected without replacing
+                    // the role/session, while each open pins the provider to that turn's one immutable snapshot.
                     disposers.push(agentCtx.systemPrompt.section({
-                        name: `dsh-role-${input.role}-${section.id}`,
-                        order: index,
-                        text: section.text,
+                        name: `dsh-role-${input.role}-persona-behavior`,
+                        order: personaBehaviorOrder(snapshot),
+                        text: pinnedBehavior,
                         interpolate: false,
                     }))
-                })
+                }
                 // 宿主自己的产品装修（现有 Prompt/工具面）先装，再由 profile 的 restrict/guard 收窄。
                 if (this.#host.decorate !== undefined) await this.#host.decorate(agentCtx, rawAgent, input)
                 // 每次真实调用都对着这一轮的实时状态重新核（§8.3）；没有实时状态就拒绝，绝不 fail-open。
@@ -276,16 +352,18 @@ export class RoleSessions {
                 setup,
             })
             if (!setupReady) throw new Error('ROLE_SETUP_NOT_COMPLETED')
+            if (this.#fenced.has(key)) throw new Error('ROLE_SESSION_FENCED')
             const handle: RoleHandle = Object.freeze({
                 key,
                 role: input.role,
                 generation: input.generation,
                 snapshotRevision: snapshot.revision,
+                personaRevision: snapshot.personaRevision,
                 profileHash: profile?.hash ?? 'host-surface',
                 agentSessionId,
                 fenced: false,
             })
-            this.#records.set(key, { handle, ...(created.dispose ? { disposeAgent: created.dispose } : {}), disposers })
+            this.#records.set(key, { handle, personaPin, ...(created.dispose ? { disposeAgent: created.dispose } : {}), disposers })
             return handle
         } catch (error) {
             releaseAllQuietly(disposers)

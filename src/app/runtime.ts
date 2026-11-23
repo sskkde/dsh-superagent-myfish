@@ -10,6 +10,7 @@ import type { } from '@deepseek-ai/dsh-system-prompt'
 import type { } from '@deepseek-ai/dsh-tools'
 import type { } from '@deepseek-ai/dsh-skill'
 import type { } from '@deepseek-ai/dsh-subprocess'
+import type { SourceRef } from 'dsh-my-fish'
 import { closeSync, existsSync, fsyncSync, mkdirSync, openSync, readFileSync, renameSync, unlinkSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { lockSync } from 'proper-lockfile'
@@ -19,6 +20,7 @@ import {
 } from '../core/index.ts'
 import { allowedSender, policyVersion, settingsPolicy } from '../policy.ts'
 import { SourceRegistry } from '../sources/registry.ts'
+import { eventKeyOf } from '../contract/schema-v1.ts'
 import { Commands } from '../infra/commands.ts'
 import type { Deployment, Machine } from '../deployment.ts'
 import { environmentOf, ticketEnvironment, type Variable } from './execution-environment.ts'
@@ -148,6 +150,7 @@ export interface RoleSnapshotSource {
         readonly audience: 'group' | 'owner_private' | 'task_private'
         readonly diary: readonly { readonly at: string; readonly text: string }[]
         readonly sections: readonly { readonly id: string; readonly text: string }[]
+        readonly personaSources?: readonly { readonly ref: { readonly id: string; readonly revision: string; readonly generation: number; readonly audience: 'group' | 'owner_private' | 'task_private'; readonly purpose: string }; readonly owner: string; readonly policy_epoch: number }[]
     }
 }
 interface RoleBudget { dispatches: number; startedAt: number; argsDigest: string; epoch: number }
@@ -277,6 +280,8 @@ export class Runtime extends Service implements SourceHost {
     private myFishCoreSource?: () => unknown
     /** R5 §4.2: the single deployment management owner read fresh from the volatile channel policy. */
     private managementOwnerIdSource?: () => string
+    /** Explicit deployment opt-in; absent or unreadable is closed and never inferred from an owner message. */
+    private personaLearningEnabledSource?: () => boolean
     /** R4 §9: the typed Jev shadow port; its transport is absent until an approved endpoint installs one. */
     private jevOptions?: JevAdapterOptions
     private jevAdapter?: JevSignalPort & { readonly auditTrail: () => readonly JevAudit[] }
@@ -646,6 +651,37 @@ export class Runtime extends Service implements SourceHost {
                     },
                 },
                 snapshot: (input: { role: 'brain' | 'dialogue' | 'worker'; audience: 'group' | 'private' | 'task'; at: string }) => this.roleSnapshot(input),
+                bindPersonaSources: (logicalSessionId: string, sources: NonNullable<RoleSnapshot['personaSources']>) => {
+                    try {
+                        if (this.personaLearningEnabledSource?.() !== true || !this.channelPolicyHealthy
+                            || this.admission.state(MYFISH_POLICY_SCOPE).denied) return false
+                        const owner = this.managementOwnerId()
+                        const ownerBinding = this.memoryAuthority?.currentOwner()
+                        if (owner === '' || this.admission.state(`qq:private:${owner}`).denied
+                            || ownerBinding?.ok !== true || ownerBinding.owner_id !== owner
+                            || sources.some(source => source.owner !== owner || source.policy_epoch !== ownerBinding.policy_epoch || source.ref.audience !== 'owner_private')) return false
+                        for (const source of sources) {
+                            const state = this.memoryAuthority?.sourceState(source.ref.id)
+                            if (state?.denied === true || (state !== undefined && state.generation !== source.ref.generation)) return false
+                        }
+                        for (const source of sources) {
+                            const ref = source.ref
+                            this.rememberSourceMeta({
+                                id: ref.id, owner: source.owner, audience: 'private', groupId: source.owner,
+                                revision: ref.revision, generation: ref.generation, at: new Date().toISOString(),
+                            })
+                            this.rememberSourceConsumer(ref.id, logicalSessionId)
+                            this.sourceDependencies.bind(logicalSessionId, {
+                                id: ref.id, revision: ref.revision, generation: ref.generation, audience: 'private', purpose: 'persona-behavior',
+                            })
+                            if (!this.sourceDependencies.isCurrent(logicalSessionId, ref.id, ref.generation)) return false
+                        }
+                        return true
+                    } catch {
+                        // A failed dependency bind suppresses only the learned section; native chat remains unaffected.
+                        return false
+                    }
+                },
                 profile: (input: { role: 'brain' | 'dialogue' | 'worker'; purpose?: string; taskRef?: string }) => this.roleProfile(input),
                 decorate: (agentCtx: unknown, _agent: unknown, input: RoleOpenInput) => this.decorateRole(agentCtx, input),
                 scopeLocal: (input: { role: 'brain' | 'dialogue' | 'worker'; purpose?: string; taskRef?: string }) =>
@@ -1218,6 +1254,9 @@ export class Runtime extends Service implements SourceHost {
     /** R5 §4.2: the volatile single management owner binding (deployment config); empty means unbound. */
     setManagementOwnerIdSource(read: () => string): void { this.managementOwnerIdSource = read }
 
+    /** Explicit static deployment opt-in; missing/failed reads stay disabled. */
+    setPersonaLearningEnabledSource(read: () => boolean): void { this.personaLearningEnabledSource = read }
+
     managementOwnerId(): string { return (this.managementOwnerIdSource?.() ?? '').trim() }
 
     managementEpoch(scope: string): number { return this.admission.epoch(scope) }
@@ -1464,13 +1503,28 @@ export class Runtime extends Service implements SourceHost {
         // unknown/mismatched service fails closed exactly like a missing one.
         if (core === undefined || !validateMyFishCoreShape(core)) throw new Error('ROLE_SNAPSHOT_SOURCE_MISSING')
         if (input.role === 'worker') throw new Error('ROLE_SNAPSHOT_NOT_FOR_WORKER')
-        const snapshot = core.snapshot({ role: input.role, audience: input.audience, at: input.at })
+        const snapshot = (core as RoleSnapshotSource).snapshot({ role: input.role, audience: input.audience, at: input.at })
+        const hasPersonaSection = snapshot.sections.some((section) => section.id === 'persona-behavior')
+        const personaSources = snapshot.personaSources
+        if (personaSources === undefined ? hasPersonaSection : hasPersonaSection !== (personaSources.length > 0)) throw new Error('ROLE_SNAPSHOT_SOURCE_MISSING')
+        if (personaSources !== undefined) {
+            const seen = new Set<string>()
+            for (const source of personaSources) {
+                const ref = source?.ref
+                if (typeof source?.owner !== 'string' || source.owner === '' || !Number.isSafeInteger(source.policy_epoch) || source.policy_epoch < 0
+                    || typeof ref?.id !== 'string' || ref.id === '' || typeof ref.revision !== 'string' || ref.revision === ''
+                    || !Number.isSafeInteger(ref.generation) || ref.generation < 0 || ref.audience !== 'owner_private'
+                    || typeof ref.purpose !== 'string' || ref.purpose === '' || seen.has(ref.id)) throw new Error('ROLE_SNAPSHOT_SOURCE_MISSING')
+                seen.add(ref.id)
+            }
+        }
         return {
             revision: snapshot.revision, personaRevision: snapshot.personaRevision, diaryRevision: snapshot.diaryRevision,
             moodRevision: snapshot.moodRevision, sections: snapshot.sections,
             // R4: the diary projection reaches only the Dialogue role (Worker never loads it); mood stays null in P0.
             moodAsOf: snapshot.moodAsOf,
-            diary: input.role === 'dialogue' ? snapshot.diary : []
+            diary: input.role === 'dialogue' ? snapshot.diary : [],
+            personaSources: snapshot.personaSources ?? [],
         }
     }
     /** Registers the Brain's controlled decision tool inside its role scope, before the profile's guard is installed. */
@@ -1719,11 +1773,9 @@ export class Runtime extends Service implements SourceHost {
     }
 
     /**
-     * 2026-11-21 real-run fix: after a canonical owner-private chat turn is durably bound (inbound capture + Outbox
-     * submit), feed the SAME admitted interaction into the core's deterministic diary/sample ingestion. Nothing here
-     * invents content — the core quotes the verbatim inbound, marks it `qualified` and a pending sample for the owner's
-     * exact-quote review. Every outcome (including each closed refusal code) is traced; a failure never affects the
-     * already-committed send.
+     * After the canonical owner-private inbound is durably bound and the unchanged reply is queued, feed that SAME
+     * inbound to existing Core intake. Diary/sample behavior remains independent; Persona is a separate, default-off,
+     * exact-match branch using only trusted owner/source/policy facts and fixed code-owned rule text.
      */
     private async observeOwnerDiary(job: DialogueJob, inboundMessageId: string | null): Promise<void> {
         try {
@@ -1733,26 +1785,90 @@ export class Runtime extends Service implements SourceHost {
             if (owner === '' || job.trigger.actor.id !== owner) return
             const row = this.inboundCaptureRow(inboundMessageId)
             if (row === null) { this.traceRouter('diary-skipped', { triggerId: job.trigger.id, code: 'INBOUND_UNBOUND' }); return }
-            const core = this.myFishCoreSource?.() as { observeInteraction?: (input: unknown) => Promise<{ ok: boolean; code: string; diary_entry_id: string | null; sample_id: string | null }> } | undefined
+            const core = this.myFishCoreSource?.() as { observeInteraction?: (input: unknown) => Promise<{
+                ok: boolean; code: string; diary_entry_id: string | null; sample_id: string | null
+                persona_code?: string; persona_revision?: string | null
+            }> } | undefined
             if (typeof core?.observeInteraction !== 'function') {
                 this.traceRouter('diary-skipped', { triggerId: job.trigger.id, code: 'MYFISH_CORE_MISSING' }); return
             }
+            const meta = job.trigger.meta as Record<string, unknown> | undefined
+            const sourceRevision = typeof meta?.event_key === 'string' ? meta.event_key : ''
+            const sourceEventId = typeof meta?.source_event_id === 'string' ? meta.source_event_id : ''
+            const botId = meta?.bot_id
+            const address = job.trigger.channel?.address
+            const expectedEventKey = typeof botId === 'number' && Number.isSafeInteger(botId) && botId >= 0
+                && typeof address?.conversation_id === 'string' && address.kind === 'private' && address.conversation_id === owner
+                && sourceEventId !== ''
+                ? eventKeyOf({ botId, channel: 'private', conversationId: address.conversation_id, sourceEventId })
+                : ''
+            const sourceState = this.memoryAuthority?.sourceState(row.inbound_id)
+            const ownerBinding = this.memoryAuthority?.currentOwner()
+            const canonical = this.memoryAuthority?.canonicalInbound({ data: { id: inboundMessageId } })
+            const receive = this.store.channelReceive.get(row.inbound_id)
+            const receivedAt = new Date(receive?.received_at_ms ?? NaN)
+            const ownerPrivate = (audience: unknown): boolean => typeof audience === 'object' && audience !== null
+                && (audience as { kind?: unknown }).kind === 'owner_private'
+            const metaAudience = typeof meta?.audience === 'object' && meta.audience !== null
+                ? (meta.audience as { kind?: unknown }).kind
+                : undefined
+            let learningEnabled = false
+            try { learningEnabled = this.personaLearningEnabledSource?.() === true } catch { learningEnabled = false }
+            const exactBoundEvent = expectedEventKey !== '' && sourceRevision === expectedEventKey
+                && job.trigger.id === expectedEventKey && row.inbound_id === expectedEventKey
+                && receive?.event_key === expectedEventKey && receive.trigger_id === expectedEventKey
+                && row.source_event_id === sourceEventId && row.audience === 'owner_private'
+                && ownerPrivate(receive.audience) && metaAudience === 'owner_private'
+                && Number.isFinite(receivedAt.getTime())
+                && meta?.injected === false && meta.replayed === false && meta.reply_to === null
+            const personaPolicy = exactBoundEvent && canonical?.ok === true && canonical.inbound_id === expectedEventKey
+                && canonical.audience === 'owner_private' && canonical.text === row.text
+                && sourceState?.denied === false && sourceState.generation >= 0
+                && ownerBinding?.ok === true && ownerBinding.owner_id === owner
+                ? {
+                    enabled: learningEnabled,
+                    owner_id: ownerBinding.owner_id,
+                    policy_epoch: ownerBinding.policy_epoch,
+                    received_at: receivedAt.toISOString(),
+                    // Same-process read-only guards, never accepted from the channel payload or persisted as evidence.
+                    is_current: (): boolean => {
+                        try {
+                            const current = this.memoryAuthority?.currentOwner()
+                            return this.personaLearningEnabledSource?.() === true && this.channelPolicyHealthy
+                                && !this.admission.state(MYFISH_POLICY_SCOPE).denied && !this.admission.state(job.scope).denied
+                                && current?.ok === true && current.owner_id === owner && current.policy_epoch === ownerBinding.policy_epoch
+                        } catch { return false }
+                    },
+                    is_source_current: (ref: SourceRef): boolean => {
+                        try {
+                            const state = this.memoryAuthority?.sourceState(ref.id)
+                            const receipt = this.store.channelReceive.get(ref.id)
+                            return state?.denied === false && state.generation === ref.generation
+                                && (state.revision === null || state.revision === ref.revision)
+                                && receipt?.trigger_id === ref.id && receipt.event_key === ref.revision && ownerPrivate(receipt.audience)
+                        } catch { return false }
+                    },
+                }
+                : undefined
             const result = await core.observeInteraction({
                 inbound_id: row.inbound_id,
                 source_event_id: row.source_event_id,
                 text: row.text,
                 audience: row.audience,
                 at: job.trigger.at,
-                source_revision: typeof job.trigger.meta.event_key === 'string' && job.trigger.meta.event_key !== '' ? job.trigger.meta.event_key : 'qq',
-                source_generation: this.memoryAuthority?.sourceState(row.inbound_id).generation ?? 0,
+                source_revision: sourceRevision === '' ? 'qq' : sourceRevision,
+                source_generation: sourceState?.generation ?? 0,
+                ...(personaPolicy === undefined ? {} : { persona_learning: personaPolicy }),
             })
-            if (result.ok) this.traceRouter('diary-observed', {
+            const details = {
                 triggerId: job.trigger.id, code: result.code,
-                diaryEntryId: result.diary_entry_id, sampleId: result.sample_id
-            })
-            else this.traceRouter('diary-skipped', { triggerId: job.trigger.id, code: result.code })
+                diaryEntryId: result.diary_entry_id, sampleId: result.sample_id,
+                ...(result.persona_code === undefined ? {} : { personaCode: result.persona_code, personaRevision: result.persona_revision ?? null }),
+            }
+            if (result.ok) this.traceRouter('diary-observed', details)
+            else this.traceRouter('diary-skipped', details)
         } catch (error) {
-            // The send already committed: an ingestion failure must stay explainable, never rethrow into the turn.
+            // The send is already queued/committed; ingestion errors never rethrow into or revise the reply.
             this.traceRouter('diary-failed', { triggerId: job.trigger.id, error: String(error) })
         }
     }

@@ -51,6 +51,16 @@ describe('configuration schema', () => {
     expect(() => Config(minimal({ stateDir: 'relative/dir' }))).toThrow()
     expect(() => Config(minimal({ stateDir: '~/dir' }))).toThrow()
   })
+  it('keeps owner Persona learning behind an explicit false-by-default deployment opt-in', () => {
+    const defaults = Config(minimal({ channelPolicy: { ownerIds: ['owner-1'] } }))
+    const defaultPolicy = (defaults.channelPolicy as unknown as { get(): { personaLearningEnabled: boolean; managementOwnerId: string } }).get()
+    expect(defaultPolicy.personaLearningEnabled).toBe(false)
+    expect(defaultPolicy.managementOwnerId).toBe('')
+
+    const optedIn = Config(minimal({ channelPolicy: { ownerIds: ['owner-1'], managementOwnerId: 'owner-1', personaLearningEnabled: true } }))
+    const enabledPolicy = (optedIn.channelPolicy as unknown as { get(): { personaLearningEnabled: boolean; managementOwnerId: string } }).get()
+    expect(enabledPolicy).toMatchObject({ personaLearningEnabled: true, managementOwnerId: 'owner-1' })
+  })
   it('names keys the configuration does not define, and where the values of older keys live now', () => {
     const raw = minimal({ repository: 'acme/widgets', repositoryPath: '/srv/widgets', blockedCommands: [], author: { name: 'Alice' }, extra: 1 })
     expect(() => machineOf(Config(raw))).toThrow('keys it does not use: repository (now on the GitHub Source), repositoryPath (now in the prepare command of the Execution settings), blockedCommands (now in the Execution settings), author (now prompt text), extra;')
