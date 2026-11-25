@@ -202,7 +202,7 @@ describe('R4 pinned Persona prompt section', () => {
     expect(next.personaRevision).toBe((await core.stores.persona.activeRulesRecord()).revision)
     expect(next.agentSessionId).toBe(first.agentSessionId)
     expect(createCount).toBe(1)
-    expect(personaProvider()).toBe('以下是当前已发布的行为偏好（共 1 条规则，仅限语气/格式/详略/互动偏好）：\n· 回答尽量简洁。')
+    expect(personaProvider()).toBe('我在与你的交流中会遵循这些已发布的表达偏好（共 1 条）：\n· 回答尽量简洁。')
     expect(personaProvider()).not.toContain('我偏好简洁的回答。')
     expect(personaProvider()).not.toContain('prompt-1')
 

@@ -1,4 +1,5 @@
 import { expect, it } from 'vitest'
+import type { PromptSection } from '@deepseek-ai/dsh-system-prompt'
 import { decide, type DecideInput } from '../src/router/decide.ts'
 import { RoleSessions, type RoleOpenInput, type RoleSessionHost } from '../src/router/role-sessions.ts'
 import type { ToolHost } from '../src/router/tool-profile.ts'
@@ -21,15 +22,15 @@ function parseCreateOptions(value: unknown): CreateOptions {
 
 function fakeHost(options: { failPrompt?: boolean } = {}) {
   const events: string[] = []
-  const promptTexts: string[] = []
+  const promptSections: PromptSection[] = []
   const created: CreateOptions[] = []
   const disposed: string[] = []
   let createCount = 0
-  const agentCtx: ToolHost & { systemPrompt: { section(section: { name: string; order: number; text: string; interpolate?: boolean }): () => void } } = {
+  const agentCtx: ToolHost & { systemPrompt: { section(section: PromptSection): () => void } } = {
     systemPrompt: {
       section: section => {
         events.push(`prompt:${section.name}`)
-        promptTexts.push(section.text)
+        promptSections.push(section)
         if (options.failPrompt) throw new Error('setup prompt failure')
         return () => events.push(`dispose-prompt:${section.name}`)
       },
@@ -75,7 +76,7 @@ function fakeHost(options: { failPrompt?: boolean } = {}) {
   return {
     host,
     events,
-    promptTexts,
+    promptSections,
     created,
     disposed,
     get createCount() { return createCount },
@@ -109,7 +110,14 @@ it('[UT07-POS-02] creates and configures a role before publication without eleva
   expect(restrict).toBeGreaterThan(firstPrompt)
   expect(guard).toBeGreaterThan(restrict)
   expect(published).toBeGreaterThan(guard)
-  expect(fake.promptTexts).toEqual(['You are the private role identity.', 'Audience: group'])
+  expect(fake.promptSections).toEqual([
+    { name: 'dsh-role-brain-identity', order: 0, text: 'You are the private role identity.', interpolate: false },
+    { name: 'dsh-role-brain-audience', order: 1, text: 'Audience: group', interpolate: false },
+    { name: 'dsh-role-brain-persona-behavior', order: 2, text: expect.any(Function), interpolate: false },
+  ])
+  const behavior = fake.promptSections[2]?.text
+  if (typeof behavior !== 'function') throw new Error('Persona behavior must be a dynamic section')
+  expect(behavior({})).toBe('')
   expect(handle).toMatchObject({
     snapshotRevision: 'snapshot-brain-group',
     profileHash: 'profile-brain-abc123',
