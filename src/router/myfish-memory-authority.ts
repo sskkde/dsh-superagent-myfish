@@ -35,6 +35,16 @@ export interface AuthoritySentReceipt {
  */
 export type AuthorityReceiptStatus = 'sent' | 'pending' | 'dropped' | 'missing'
 
+/**
+ * Trusted memory scope of one opened role Session. `scoped` is the exact
+ * self/peer view the plugin may hand to OV; `none` means the Session has no
+ * memory at all (Worker/task). `null` means unregistered and the plugin keeps
+ * its upstream workspace-peer behavior.
+ */
+export type AuthorityMemoryScope =
+  | { readonly kind: 'scoped'; readonly allow_self: boolean; readonly peer_ids: readonly string[] }
+  | { readonly kind: 'none' }
+
 /** One durable binding: a Dialogue-session user message the Router created from a real, already-received inbound. */
 export interface AuthorityInboundCapture {
   readonly inbound_id: string
@@ -51,12 +61,67 @@ export interface AuthorityInboundReceipt {
   readonly audience: string | null
 }
 
+export type MaintenancePhase = 'extract' | 'merge'
+
+/** Caller-supplied source identifiers are references only; scope and owner come from the trusted source callback. */
+export interface MaintenanceSourceRef {
+  readonly id: string
+  readonly revision: string
+  readonly generation: number
+}
+
+/** Canonical source facts returned only by the trusted controller callback. */
+export interface AuthorityMaintenanceSource {
+  readonly id: string
+  readonly scopeId: string
+  readonly ownerId: string
+  readonly revision: string
+  readonly generation: number
+}
+
+/** One exact policy decision view. scopeId is supplied from trusted target/source facts, never caller Audience fields. */
+export interface MaintenanceView {
+  readonly ownerId: string
+  readonly policyEpoch: number
+  readonly targetScopeId: string
+  readonly scopeId: string
+  readonly sourceId: string | null
+  readonly revision: string | null
+  readonly generation: number | null
+  readonly purpose: 'memory_maintenance'
+  readonly phase: MaintenancePhase
+}
+
+export interface AuthorizeMaintenanceSourcesInput {
+  readonly ownerId: string
+  readonly policyEpoch: number
+  readonly targetScopeId: string
+  readonly purpose: 'memory_maintenance'
+  readonly phase: MaintenancePhase
+  readonly sources: readonly MaintenanceSourceRef[]
+}
+
+export interface MaintenancePermit {
+  readonly ownerId: string
+  readonly policyEpoch: number
+  readonly targetScopeId: string
+  readonly purpose: 'memory_maintenance'
+  readonly phase: MaintenancePhase
+  readonly sources: readonly MaintenanceSourceRef[]
+}
+
+export type MaintenanceAuthorization =
+  | { readonly ok: true; readonly permit: MaintenancePermit }
+  | { readonly ok: false; readonly code: 'MAINTENANCE_INPUT_INVALID' | 'MAINTENANCE_AUTHORITY_UNAVAILABLE' | 'MAINTENANCE_OWNER_MISMATCH' | 'MAINTENANCE_POLICY_EPOCH_STALE' | 'MAINTENANCE_SCOPE_DENIED' | 'MAINTENANCE_SOURCE_UNKNOWN' | 'MAINTENANCE_SOURCE_REVOKED' | 'MAINTENANCE_SOURCE_STALE' }
+
 export interface MyFishMemoryAuthoritySource {
   /** The single explicit deployment management owner (empty string when unbound). */
   ownerId(): string
   policyEpoch(): number
   /** Audience of a trusted host scope (`qq:private:<id>`, `qq:group:<id>`, `task:<id>`); null when unknown. */
   audienceOf(scope: string): ContractAudience | null
+  /** Trusted self/peer memory scope of one opened role Session; null when unregistered. */
+  memoryScopeOfSession?(sessionId: string): AuthorityMemoryScope | null
   /** Durable tombstone/generation for one source id; an unknown source is not denied but carries generation 0. */
   sourceState(sourceId: string): AuthoritySourceState
   /** The Outbox receipt for one intent; only a durable `sent` receipt may authorize assistant capture. */
@@ -74,6 +139,10 @@ export interface MyFishMemoryAuthoritySource {
   sentCapture(messageId: string): string | null
   /** Whether this DSH session is a Dialogue role session (the only place an assistant final may be captured). */
   dialogueSession(sessionId: string): boolean
+  /** Canonical durable source facts. Missing/unknown sources are refused by maintenance authorization. */
+  maintenanceSource?(sourceId: string): AuthorityMaintenanceSource | null
+  /** Current policy decision for the target scope or one source scope. Missing/throwing callbacks deny. */
+  maintenanceViewAllowed?(view: MaintenanceView): boolean
 }
 
 export interface MyFishMemoryAuthority {
@@ -87,6 +156,8 @@ export interface MyFishMemoryAuthority {
   receiptStatus(intentId: string): AuthorityReceiptStatus
   /** Reference for a confirmed capture; the broker re-checks the current audience/deny state on every use. */
   sourceRef(input: { id: string; revision: string; audience: ContractAudience; purpose: string }): SourceRef | null
+  /** Scoped, read-only authorization for one extraction/merge candidate set; denied results never include source IDs. */
+  authorizeMaintenanceSources(input: AuthorizeMaintenanceSourcesInput): MaintenanceAuthorization
   /**
    * Canonical inbound for one session event: the verbatim user text plus its durable inbound/audience provenance, or a
    * closed refusal code. Both the message binding AND the channel-receive row must still exist.
@@ -102,6 +173,8 @@ export interface MyFishMemoryAuthority {
   /** Boolean convenience for the upstream capture gate (same checks, no payload). */
   isTrustedInbound(event: unknown): boolean
   isConfirmedSent(event: unknown): boolean
+  /** Trusted self/peer memory scope of one opened role Session; null when unregistered. */
+  memoryScopeOfSession(sessionId: string): AuthorityMemoryScope | null
   /**
    * The payload the provider may store for a canonical inbound: raw text only, never the Router instruction. `null`
    * when the event is not a canonical inbound.
@@ -135,6 +208,41 @@ function messageIdOf(event: unknown): string | null {
     if (typeof candidate === 'string' && candidate !== '') return candidate
   }
   return null
+}
+
+const MAX_MAINTENANCE_SOURCES = 64
+const MAX_MAINTENANCE_TOKEN_LENGTH = 256
+
+function isPlainRecord(value: unknown): value is Record<string, unknown> {
+  if (typeof value !== 'object' || value === null || Array.isArray(value)) return false
+  const prototype = Object.getPrototypeOf(value)
+  return prototype === Object.prototype || prototype === null
+}
+
+function hasExactKeys(value: unknown, keys: readonly string[]): value is Record<string, unknown> {
+  if (!isPlainRecord(value)) return false
+  const actual = Reflect.ownKeys(value)
+  return actual.length === keys.length && keys.every(key => Object.hasOwn(value, key))
+    && actual.every(key => typeof key === 'string' && keys.includes(key))
+}
+
+function isBoundedToken(value: unknown): value is string {
+  return typeof value === 'string'
+    && value.length > 0
+    && value.length <= MAX_MAINTENANCE_TOKEN_LENGTH
+    && value === value.trim()
+    && !/\s/u.test(value)
+}
+
+function maintenanceScopeKind(scopeId: string): 'private' | 'group' | null {
+  const match = /^qq:(private|group):([^:]+)$/u.exec(scopeId)
+  return match && isBoundedToken(match[2]) ? match[1] as 'private' | 'group' : null
+}
+
+function maintenanceDenial(
+  code: Extract<MaintenanceAuthorization, { readonly ok: false }>['code'],
+): MaintenanceAuthorization {
+  return { ok: false, code }
 }
 
 export function createMyFishMemoryAuthority(source: MyFishMemoryAuthoritySource): MyFishMemoryAuthority {
@@ -193,6 +301,21 @@ export function createMyFishMemoryAuthority(source: MyFishMemoryAuthoritySource)
       return { ok: true as const, owner_id: owner, policy_epoch: epoch }
     },
     audienceOf: (scope: string) => parseAudience(scope),
+    memoryScopeOfSession(sessionId: string): AuthorityMemoryScope | null {
+      if (typeof sessionId !== 'string' || sessionId === '') return null
+      try {
+        const scope = source.memoryScopeOfSession?.(sessionId) ?? null
+        if (scope === null) return null
+        if (scope.kind === 'none') return Object.freeze({ kind: 'none' as const })
+        if (scope.kind !== 'scoped' || typeof scope.allow_self !== 'boolean' || !Array.isArray(scope.peer_ids)) return null
+        const peerIds = scope.peer_ids.filter((peerId): peerId is string => typeof peerId === 'string' && /^[A-Za-z0-9_.@-]{1,128}$/u.test(peerId))
+        if (peerIds.length !== scope.peer_ids.length) return null
+        if (!scope.allow_self && peerIds.length === 0) return null
+        return Object.freeze({ kind: 'scoped' as const, allow_self: scope.allow_self, peer_ids: Object.freeze(peerIds) })
+      } catch {
+        return null
+      }
+    },
     sourceState: (sourceId: string) => source.sourceState(sourceId),
     sentReceipt(intentId: string) {
       const receipt = source.sentReceipt(intentId)
@@ -211,6 +334,161 @@ export function createMyFishMemoryAuthority(source: MyFishMemoryAuthoritySource)
         audience: input.audience,
         purpose: input.purpose,
       })
+    },
+    authorizeMaintenanceSources(input: unknown): MaintenanceAuthorization {
+      try {
+        if (!hasExactKeys(input, ['ownerId', 'policyEpoch', 'targetScopeId', 'purpose', 'phase', 'sources'])) {
+          return maintenanceDenial('MAINTENANCE_INPUT_INVALID')
+        }
+        const ownerId = input.ownerId
+        const policyEpoch = input.policyEpoch
+        const targetScopeId = input.targetScopeId
+        const purpose = input.purpose
+        const phase = input.phase
+        const sourceRefs = input.sources
+        if (!isBoundedToken(ownerId) || !Number.isSafeInteger(policyEpoch) || (policyEpoch as number) < 0
+          || !isBoundedToken(targetScopeId) || purpose !== 'memory_maintenance'
+          || (phase !== 'extract' && phase !== 'merge') || !Array.isArray(sourceRefs)
+          || sourceRefs.length === 0 || sourceRefs.length > MAX_MAINTENANCE_SOURCES) {
+          return maintenanceDenial('MAINTENANCE_INPUT_INVALID')
+        }
+        const arrayKeys = Reflect.ownKeys(sourceRefs)
+        if (arrayKeys.length !== sourceRefs.length + 1 || !arrayKeys.includes('length')) {
+          return maintenanceDenial('MAINTENANCE_INPUT_INVALID')
+        }
+        for (let index = 0; index < sourceRefs.length; index++) {
+          if (!Object.hasOwn(sourceRefs, index)) return maintenanceDenial('MAINTENANCE_INPUT_INVALID')
+        }
+        const targetKind = maintenanceScopeKind(targetScopeId)
+        if (targetKind === null) return maintenanceDenial('MAINTENANCE_INPUT_INVALID')
+        if (source.maintenanceSource === undefined || source.maintenanceViewAllowed === undefined) {
+          return maintenanceDenial('MAINTENANCE_AUTHORITY_UNAVAILABLE')
+        }
+
+        const currentOwner = source.ownerId().trim()
+        const currentEpoch = source.policyEpoch()
+        if (!isBoundedToken(currentOwner) || !Number.isSafeInteger(currentEpoch) || currentEpoch < 0) {
+          return maintenanceDenial('MAINTENANCE_AUTHORITY_UNAVAILABLE')
+        }
+        if (ownerId !== currentOwner) return maintenanceDenial('MAINTENANCE_OWNER_MISMATCH')
+        if (policyEpoch !== currentEpoch) return maintenanceDenial('MAINTENANCE_POLICY_EPOCH_STALE')
+        if (targetKind === 'private' && targetScopeId !== `qq:private:${currentOwner}`) {
+          return maintenanceDenial('MAINTENANCE_SCOPE_DENIED')
+        }
+
+        const refs: MaintenanceSourceRef[] = []
+        const seen = new Set<string>()
+        for (const rawRef of sourceRefs) {
+          if (!hasExactKeys(rawRef, ['id', 'revision', 'generation'])
+            || !isBoundedToken(rawRef.id) || !isBoundedToken(rawRef.revision)
+            || !Number.isSafeInteger(rawRef.generation) || (rawRef.generation as number) <= 0
+            || seen.has(rawRef.id)) {
+            return maintenanceDenial('MAINTENANCE_INPUT_INVALID')
+          }
+          seen.add(rawRef.id)
+          refs.push(Object.freeze({ id: rawRef.id, revision: rawRef.revision, generation: rawRef.generation as number }))
+        }
+
+        const viewAllowed = (scopeId: string, sourceFact: AuthorityMaintenanceSource | null): boolean => {
+          const view: MaintenanceView = Object.freeze({
+            ownerId: currentOwner,
+            policyEpoch: currentEpoch as number,
+            targetScopeId,
+            scopeId,
+            sourceId: sourceFact?.id ?? null,
+            revision: sourceFact?.revision ?? null,
+            generation: sourceFact?.generation ?? null,
+            purpose,
+            phase,
+          })
+          return source.maintenanceViewAllowed?.(view) === true
+        }
+        if (!viewAllowed(targetScopeId, null)) return maintenanceDenial('MAINTENANCE_SCOPE_DENIED')
+
+        const canonicalSources: AuthorityMaintenanceSource[] = []
+        for (const ref of refs) {
+          const canonical = source.maintenanceSource(ref.id)
+          if (!hasExactKeys(canonical, ['id', 'scopeId', 'ownerId', 'revision', 'generation'])
+            || canonical.id !== ref.id || !isBoundedToken(canonical.scopeId)
+            || !isBoundedToken(canonical.ownerId) || !isBoundedToken(canonical.revision)
+            || !Number.isSafeInteger(canonical.generation) || (canonical.generation as number) <= 0) {
+            return maintenanceDenial('MAINTENANCE_SOURCE_UNKNOWN')
+          }
+          const sourceKind = maintenanceScopeKind(canonical.scopeId)
+          if (sourceKind === null || canonical.ownerId !== currentOwner) {
+            return maintenanceDenial('MAINTENANCE_SOURCE_UNKNOWN')
+          }
+          if (targetKind === 'group'
+            && (sourceKind !== 'group' || canonical.scopeId !== targetScopeId)) {
+            return maintenanceDenial('MAINTENANCE_SCOPE_DENIED')
+          }
+          if (targetKind === 'private' && sourceKind === 'private' && canonical.scopeId !== targetScopeId) {
+            return maintenanceDenial('MAINTENANCE_SCOPE_DENIED')
+          }
+          if (canonical.revision !== ref.revision || canonical.generation !== ref.generation) {
+            return maintenanceDenial('MAINTENANCE_SOURCE_STALE')
+          }
+          const state = source.sourceState(ref.id)
+          if (!hasExactKeys(state, ['denied', 'generation', 'revision'])
+            || typeof state.denied !== 'boolean' || !Number.isSafeInteger(state.generation)
+            || (state.generation as number) < 0 || !(state.revision === null || isBoundedToken(state.revision))) {
+            return maintenanceDenial('MAINTENANCE_AUTHORITY_UNAVAILABLE')
+          }
+          if (state.denied) return maintenanceDenial('MAINTENANCE_SOURCE_REVOKED')
+          if (state.generation <= 0 || state.revision === null) return maintenanceDenial('MAINTENANCE_SOURCE_UNKNOWN')
+          if (state.generation !== ref.generation || state.revision !== ref.revision) {
+            return maintenanceDenial('MAINTENANCE_SOURCE_STALE')
+          }
+          if (!viewAllowed(canonical.scopeId, canonical)) return maintenanceDenial('MAINTENANCE_SCOPE_DENIED')
+          canonicalSources.push(Object.freeze({
+            id: canonical.id,
+            scopeId: canonical.scopeId,
+            ownerId: canonical.ownerId,
+            revision: canonical.revision,
+            generation: canonical.generation,
+          }))
+        }
+
+        // Do not return a permit if revocation or policy changed during the evaluation.
+        const finalOwner = source.ownerId().trim()
+        const finalEpoch = source.policyEpoch()
+        if (finalOwner !== currentOwner) return maintenanceDenial('MAINTENANCE_OWNER_MISMATCH')
+        if (finalEpoch !== currentEpoch) return maintenanceDenial('MAINTENANCE_POLICY_EPOCH_STALE')
+        for (const canonical of canonicalSources) {
+          const latest = source.maintenanceSource?.(canonical.id)
+          if (!hasExactKeys(latest, ['id', 'scopeId', 'ownerId', 'revision', 'generation'])
+            || latest.id !== canonical.id || latest.scopeId !== canonical.scopeId
+            || latest.ownerId !== canonical.ownerId || latest.revision !== canonical.revision
+            || latest.generation !== canonical.generation) {
+            return maintenanceDenial('MAINTENANCE_SOURCE_STALE')
+          }
+          const state = source.sourceState(canonical.id)
+          if (!hasExactKeys(state, ['denied', 'generation', 'revision'])
+            || typeof state.denied !== 'boolean' || !Number.isSafeInteger(state.generation)
+            || (state.generation as number) < 0 || !(state.revision === null || isBoundedToken(state.revision))) {
+            return maintenanceDenial('MAINTENANCE_AUTHORITY_UNAVAILABLE')
+          }
+          if (state.denied) return maintenanceDenial('MAINTENANCE_SOURCE_REVOKED')
+          if (state.generation <= 0 || state.revision === null) return maintenanceDenial('MAINTENANCE_SOURCE_UNKNOWN')
+          if (state.generation !== canonical.generation || state.revision !== canonical.revision) {
+            return maintenanceDenial('MAINTENANCE_SOURCE_STALE')
+          }
+        }
+
+        return {
+          ok: true,
+          permit: Object.freeze({
+            ownerId: currentOwner,
+            policyEpoch: currentEpoch as number,
+            targetScopeId,
+            purpose,
+            phase,
+            sources: Object.freeze(refs),
+          }),
+        }
+      } catch {
+        return maintenanceDenial('MAINTENANCE_AUTHORITY_UNAVAILABLE')
+      }
     },
     canonicalInbound,
     canonicalSent,

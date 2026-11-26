@@ -400,6 +400,44 @@ it('ends a direct ticket when its round idles with the budget spent and still no
     agentsFake.create.mockImplementation(realCreate)
 })
 
+it('records a closed per-session memory scope before a role agent opens', () => {
+    const internals = runtime as unknown as {
+        recordMemoryScope(sessionId: string, input: { logicalSessionId: string; audience: 'group' | 'private' | 'task'; groupId?: string | null }): void
+        memoryAuthority: { memoryScopeOfSession(sessionId: string): unknown }
+    }
+    internals.recordMemoryScope('scope-group', { logicalSessionId: 'brain:group:20001', audience: 'group', groupId: '20001' })
+    internals.recordMemoryScope('scope-private', { logicalSessionId: 'dialogue:private:10001', audience: 'private' })
+    internals.recordMemoryScope('scope-task', { logicalSessionId: 'task:t-1', audience: 'task' })
+    internals.recordMemoryScope('scope-bad', { logicalSessionId: 'brain:group:bad/id', audience: 'group', groupId: 'bad/id' })
+    expect(internals.memoryAuthority.memoryScopeOfSession('scope-group')).toEqual({ kind: 'scoped', allow_self: false, peer_ids: ['qq-group-20001'] })
+    expect(internals.memoryAuthority.memoryScopeOfSession('scope-private')).toEqual({ kind: 'scoped', allow_self: true, peer_ids: [] })
+    expect(internals.memoryAuthority.memoryScopeOfSession('scope-task')).toEqual({ kind: 'none' })
+    expect(internals.memoryAuthority.memoryScopeOfSession('scope-bad')).toEqual({ kind: 'none' })
+    expect(internals.memoryAuthority.memoryScopeOfSession('scope-unknown')).toBeNull()
+})
+
+it('persists a group memory scope across a Runtime restart', async () => {
+    const internals = runtime as unknown as {
+        recordMemoryScope(sessionId: string, input: { logicalSessionId: string; audience: 'group'; groupId: string }): void
+    }
+    internals.recordMemoryScope('scope-restart', { logicalSessionId: 'brain:group:28888', audience: 'group', groupId: '28888' })
+    const next = await restart()
+    const authority = (next as unknown as { memoryAuthority: { memoryScopeOfSession(sessionId: string): unknown } }).memoryAuthority
+    expect(authority.memoryScopeOfSession('scope-restart')).toEqual({ kind: 'scoped', allow_self: false, peer_ids: ['qq-group-28888'] })
+})
+
+it('turns a revoked group memory scope into none without resurrecting it', () => {
+    const internals = runtime as unknown as {
+        recordMemoryScope(sessionId: string, input: { logicalSessionId: string; audience: 'group'; groupId: string }): void
+        memoryAuthority: { memoryScopeOfSession(sessionId: string): unknown }
+        admission: { deny(scope: string, reason: string): unknown }
+    }
+    internals.recordMemoryScope('scope-revoked', { logicalSessionId: 'brain:group:29999', audience: 'group', groupId: '29999' })
+    expect(internals.memoryAuthority.memoryScopeOfSession('scope-revoked')).toEqual({ kind: 'scoped', allow_self: false, peer_ids: ['qq-group-29999'] })
+    internals.admission.deny('qq:group:29999', 'revoked in test')
+    expect(internals.memoryAuthority.memoryScopeOfSession('scope-revoked')).toEqual({ kind: 'none' })
+})
+
 it('resumes an existing role session after a restart instead of failing on SessionAlreadyExistsError', async () => {
     const logical = 'brain:restart-resume'
     runtime.setCoreSource(() => ({

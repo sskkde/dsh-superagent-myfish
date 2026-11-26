@@ -73,7 +73,7 @@ import { createJevAdapter, jevRequestFields, type JevAdapterOptions } from '../r
 import { JEV_DEADLINE_MS_DEFAULT, type JevAudit, type JevSignalPort, type JevTransport } from '../router/jev-port.ts'
 import { JEVAUDIT_MAX_ENTRIES, JevPersistedAudit, type JevAuditRecord } from '../router/jev-persisted-audit.ts'
 import { createConfiguredJevNeoHorseTransport } from '../router/jev-neohorse.ts'
-import { createMyFishMemoryAuthority, MYFISH_POLICY_SCOPE, type MyFishMemoryAuthority } from '../router/myfish-memory-authority.ts'
+import { createMyFishMemoryAuthority, MYFISH_POLICY_SCOPE, type AuthorityMaintenanceSource, type AuthorityMemoryScope, type MaintenanceSourceRef, type MaintenanceView, type MyFishMemoryAuthority } from '../router/myfish-memory-authority.ts'
 import type { EnvironmentRuleView } from './views/myfish.ts'
 import {
     MYFISH_TEST_DIRECTORY,
@@ -115,6 +115,42 @@ export const DIALOGUE_FALLBACK = '（这条消息我暂时没能组织好回复�
 function parseRevocationScope(scope: string): { kind: 'group' | 'private'; thread: string } | undefined {
     const match = /^qq:(group|private):(.+)$/u.exec(scope)
     return match === null ? undefined : { kind: match[1] as 'group' | 'private', thread: match[2]! }
+}
+
+function isBoundedIdentity(value: unknown, maxLength = 256): value is string {
+    return typeof value === 'string' && value.length > 0 && value.length <= maxLength
+        && value === value.trim() && !/[\s\p{Cc}]/u.test(value)
+}
+
+function isPlainObject(value: unknown): value is Record<string, unknown> {
+    if (typeof value !== 'object' || value === null || Array.isArray(value)) return false
+    const prototype = Object.getPrototypeOf(value)
+    return prototype === Object.prototype || prototype === null
+}
+
+function hasExactObjectKeys(value: unknown, keys: readonly string[]): value is Record<string, unknown> {
+    if (!isPlainObject(value)) return false
+    const actual = Reflect.ownKeys(value)
+    return actual.length === keys.length && keys.every(key => Object.hasOwn(value, key))
+        && actual.every(key => typeof key === 'string' && keys.includes(key))
+}
+
+function isRuntimeSourceMeta(value: unknown, id: string): value is RuntimeSourceMeta {
+    if (!hasExactObjectKeys(value, ['id', 'owner', 'audience', 'groupId', 'revision', 'generation', 'at'])) return false
+    return value.id === id && isBoundedIdentity(value.owner, 128)
+        && (value.audience === 'group' || value.audience === 'private' || value.audience === 'self')
+        && (value.groupId === null || isBoundedIdentity(value.groupId, 256))
+        && isBoundedIdentity(value.revision, 256)
+        && Number.isSafeInteger(value.generation) && (value.generation as number) >= 1
+        && isBoundedIdentity(value.at, 64)
+}
+
+function exactAudience(value: unknown, kind: 'private' | 'group', conversationId: string): boolean {
+    if (!isPlainObject(value)) return false
+    const keys = Reflect.ownKeys(value)
+    if (kind === 'private') return keys.length === 1 && keys[0] === 'kind' && value.kind === 'owner_private'
+    return keys.length === 2 && keys.includes('kind') && keys.includes('id')
+        && value.kind === 'group' && value.id === conversationId
 }
 
 /**
@@ -213,9 +249,31 @@ interface InboundCaptureRow {
 }
 interface SentCaptureRow { readonly schema_version: 1; readonly intent_id: string; readonly at: string }
 interface DialogueSessionRow { readonly schema_version: 1; readonly audience: 'group' | 'owner_private' | 'task_private'; readonly opened_at: string }
+interface MemoryScopeRow {
+    readonly schema_version: 1
+    readonly kind: 'scoped' | 'none'
+    readonly allow_self: boolean
+    readonly peer_ids: readonly string[]
+    /** Trusted audience scope used for a current revocation check; null for owner-private. */
+    readonly scope_id: string | null
+    readonly opened_at: string
+}
+interface RuntimeSourceMeta {
+    readonly id: string
+    readonly owner: string
+    readonly audience: 'group' | 'private' | 'self'
+    readonly groupId: string | null
+    readonly revision: string
+    readonly generation: number
+    readonly at: string
+}
 const CAPTURE_INBOUND_PREFIX = 'myfish:capture:inbound:'
 const CAPTURE_SENT_PREFIX = 'myfish:capture:sent:'
 const CAPTURE_DIALOGUE_PREFIX = 'myfish:capture:dialogue:'
+const MEMORY_SCOPE_PREFIX = 'myfish:memory:scope:'
+const CANONICAL_INBOUND_SOURCE_PREFIX = 'myfish:inbound:'
+const CANONICAL_SENT_SOURCE_PREFIX = 'myfish:sent:'
+const CANONICAL_SOURCE_ID_MAX_LENGTH = 256
 /** Bounded retention: capture bindings are small, but they must not grow without limit in the one KV authority. */
 const CAPTURE_BINDING_LIMIT = 512
 // Source plugins interact with dsh-superagent exclusively through the `SourceHost` service interface.
@@ -269,7 +327,7 @@ export class Runtime extends Service implements SourceHost {
     /** Durable source tombstones/watermarks loaded BEFORE any role opens (E03 restart recovery). */
     private readonly sourceTombstones = new Map<string, { generation: number; revision: string | null }>()
     /** Minimal durable source metadata loaded at startup; the slice text is NOT rehydrated. */
-    private readonly sourceMeta = new Map<string, { id: string; owner: string; audience: 'group' | 'private' | 'self'; groupId: string | null; revision: string; generation: number; at: string }>()
+    private readonly sourceMeta = new Map<string, RuntimeSourceMeta>()
     private channelPolicyHealthy = true
     private policyFenced = false
     private policyFenceUnpersisted = false
@@ -565,14 +623,25 @@ export class Runtime extends Service implements SourceHost {
                 audienceOf: scope => /^qq:private:[^:]+$/u.test(scope) ? 'owner_private'
                     : /^qq:group:[^:]+$/u.test(scope) ? 'group' : /^task:[^:]+$/u.test(scope) ? 'task_private' : null,
                 sourceState: sourceId => {
-                    const tombstone = this.sourceTombstones.get(sourceId)
-                    const meta = this.sourceMeta.get(sourceId)
+                    const tombstone = this.sourceTombstones.get(sourceId) ?? this.store.get(KV.router.sourceTombstone(sourceId))
+                    if (tombstone !== undefined) return {
+                        denied: true, generation: tombstone.generation, revision: tombstone.revision ?? null,
+                    }
+                    if (this.isCanonicalMaintenanceSourceId(sourceId)) {
+                        const canonical = this.canonicalMaintenanceSource(sourceId)
+                        return canonical === null
+                            ? { denied: false, generation: 0, revision: null }
+                            : { denied: false, generation: canonical.generation, revision: canonical.revision }
+                    }
+                    const meta = this.sourceMeta.get(sourceId) ?? this.store.get(KV.router.sourceMeta(sourceId))
                     return {
-                        denied: tombstone !== undefined,
-                        generation: tombstone?.generation ?? meta?.generation ?? 0,
-                        revision: tombstone?.revision ?? meta?.revision ?? null,
+                        denied: false,
+                        generation: meta?.generation ?? 0,
+                        revision: meta?.revision ?? null,
                     }
                 },
+                maintenanceSource: sourceId => this.canonicalMaintenanceSource(sourceId),
+                maintenanceViewAllowed: view => this.maintenanceViewAllowed(view),
                 sentReceipt: intentId => {
                     const receipt = this.store.receipts.get(intentId)
                     if (receipt === undefined || receipt.status !== 'sent') return null
@@ -607,6 +676,7 @@ export class Runtime extends Service implements SourceHost {
                 },
                 sentCapture: messageId => this.sentCaptureRow(messageId),
                 dialogueSession: sessionId => this.dialogueSessionRow(sessionId) !== null,
+                memoryScopeOfSession: sessionId => this.memoryScopeRow(sessionId),
             })
             // R4 §9: the adapter is a REAL composition-root object; the default is OFF (0 calls). A transport is installed
             // only from complete volatile config and a non-empty process env key; diagnostics never include the key/input.
@@ -631,6 +701,16 @@ export class Runtime extends Service implements SourceHost {
             // The OV plugin reads this service per operation; providing it later would make broker reads fail closed until then.
             try { ctx.provide('myFishMemoryAuthority', this.memoryAuthority) }
             catch (error) { ctx.logger.warn('dsh-superagent: myFishMemoryAuthority already provided: %s', String(error)) }
+            // Internal trusted lookup for the later capture adapter. It returns source refs only after the durable
+            // canonical binding and, for assistant finals, the unique Outbox receipt are currently verified.
+            try {
+                ctx.provide('myFishMemorySourceReferences', Object.freeze({
+                    inbound: (messageId: string) => this.canonicalMaintenanceSourceRef('inbound', messageId),
+                    sent: (messageId: string) => this.canonicalMaintenanceSourceRef('sent', messageId),
+                }))
+            } catch (error) {
+                ctx.logger.warn('dsh-superagent: myFishMemorySourceReferences already provided: %s', String(error))
+            }
             this.sessionIndex = new SessionIndex(entry => this.isEntryAuthorized(entry))
             this.sourceDependencies = new SourceDependencies()
             const roleHost = {
@@ -683,6 +763,8 @@ export class Runtime extends Service implements SourceHost {
                     }
                 },
                 profile: (input: { role: 'brain' | 'dialogue' | 'worker'; purpose?: string; taskRef?: string }) => this.roleProfile(input),
+                beforeOpen: (sessionId: string, input: { logicalSessionId: string; audience: 'group' | 'private' | 'task'; groupId?: string | null }) =>
+                    this.recordMemoryScope(sessionId, input),
                 decorate: (agentCtx: unknown, _agent: unknown, input: RoleOpenInput) => this.decorateRole(agentCtx, input),
                 scopeLocal: (input: { role: 'brain' | 'dialogue' | 'worker'; purpose?: string; taskRef?: string }) =>
                     input.role === 'brain' ? (input.purpose === 'task-execution' ? [...TASK_TOOLS] : ['brain_decide']) : [],
@@ -884,8 +966,272 @@ export class Runtime extends Service implements SourceHost {
         }
     }
 
+    private currentTrustedMaintenancePolicy(): ChannelPolicy | null {
+        try {
+            if (this.channelPolicySource === undefined || !this.channelPolicyHealthy || this.policyFenced
+                || this.policyFenceUnpersisted || this.channelPolicy === undefined) return null
+            const live = this.channelPolicySource()
+            if (live === undefined) return null
+            const normalize = (ids: unknown): string[] | null => Array.isArray(ids) && ids.every(id => isBoundedIdentity(id, 256))
+                ? [...new Set(ids as string[])].sort()
+                : null
+            const ownerIds = normalize(live.owner_ids)
+            const allowedGroups = normalize(live.allowed_groups)
+            const cachedOwnerIds = normalize(this.channelPolicy.owner_ids)
+            const cachedGroups = normalize(this.channelPolicy.allowed_groups)
+            if (ownerIds === null || allowedGroups === null || cachedOwnerIds === null || cachedGroups === null) return null
+            const observed: ChannelPolicy = { owner_ids: ownerIds, allowed_groups: allowedGroups }
+            if (JSON.stringify(ownerIds) !== JSON.stringify(cachedOwnerIds)
+                || JSON.stringify(allowedGroups) !== JSON.stringify(cachedGroups)) {
+                // Apply this exact live snapshot through the existing deny/tombstone chain before denying this call.
+                // A later apparent regrant then observes the persisted revocations instead of reviving old refs.
+                const result = this.observeChannelPolicy(() => observed)
+                if (!result.durable) this.channelPolicyHealthy = false
+                return null
+            }
+            return observed
+        } catch {
+            return null
+        }
+    }
+
+    private maintenanceScopeAllowed(scope: string, owner: string, policy: ChannelPolicy): boolean {
+        const parsed = parseRevocationScope(scope)
+        if (parsed === undefined || this.admission.state(MYFISH_POLICY_SCOPE).denied || this.admission.state(scope).denied) return false
+        if (parsed.kind === 'private') return parsed.thread === owner && policy.owner_ids.includes(owner)
+        return policy.owner_ids.includes(owner) && policy.allowed_groups.includes(parsed.thread)
+    }
+
+    /** Current trusted policy/owner/barrier check used by both the source facts and the maintenance view callback. */
+    private maintenanceViewAllowed(view: MaintenanceView): boolean {
+        try {
+            if (view.purpose !== 'memory_maintenance' || (view.phase !== 'extract' && view.phase !== 'merge')
+                || !isBoundedIdentity(view.ownerId, 128) || !isBoundedIdentity(view.targetScopeId)
+                || !isBoundedIdentity(view.scopeId) || !Number.isSafeInteger(view.policyEpoch) || view.policyEpoch < 0) return false
+            const owner = this.managementOwnerId()
+            const policy = this.currentTrustedMaintenancePolicy()
+            if (owner === '' || owner !== view.ownerId || policy === null || !policy.owner_ids.includes(owner)
+                || this.admission.state(MYFISH_POLICY_SCOPE).denied
+                || this.admission.epoch(MYFISH_POLICY_SCOPE) !== view.policyEpoch) return false
+            const target = parseRevocationScope(view.targetScopeId)
+            const sourceScope = parseRevocationScope(view.scopeId)
+            if (target === undefined || sourceScope === undefined
+                || (target.kind === 'private' && target.thread !== owner)
+                || !this.maintenanceScopeAllowed(view.targetScopeId, owner, policy)
+                || !this.maintenanceScopeAllowed(view.scopeId, owner, policy)) return false
+            if (target.kind === 'group' && (sourceScope.kind !== 'group' || view.scopeId !== view.targetScopeId)) return false
+            if (target.kind === 'private' && sourceScope.kind === 'private' && view.scopeId !== view.targetScopeId) return false
+            if (view.sourceId === null) return view.scopeId === view.targetScopeId && view.revision === null && view.generation === null
+            if (!isBoundedIdentity(view.sourceId) || !isBoundedIdentity(view.revision)
+                || !Number.isSafeInteger(view.generation) || (view.generation as number) <= 0) return false
+            const source = this.canonicalMaintenanceSource(view.sourceId)
+            return source !== null && source.ownerId === owner && source.scopeId === view.scopeId
+                && source.revision === view.revision && source.generation === view.generation
+        } catch {
+            return false
+        }
+    }
+
+    private isCanonicalMaintenanceSourceId(sourceId: string): boolean {
+        if (!isBoundedIdentity(sourceId, CANONICAL_SOURCE_ID_MAX_LENGTH)) return false
+        const inbound = sourceId.startsWith(CANONICAL_INBOUND_SOURCE_PREFIX)
+        const sent = sourceId.startsWith(CANONICAL_SENT_SOURCE_PREFIX)
+        if (inbound === sent) return false
+        const prefix = inbound ? CANONICAL_INBOUND_SOURCE_PREFIX : CANONICAL_SENT_SOURCE_PREFIX
+        return isBoundedIdentity(sourceId.slice(prefix.length), CANONICAL_SOURCE_ID_MAX_LENGTH - prefix.length)
+    }
+
+    private uniqueInboundCapture(inboundId: string): InboundCaptureRow | null {
+        let found: InboundCaptureRow | null = null
+        for (const key of this.store.keys(CAPTURE_INBOUND_PREFIX)) {
+            const row = this.store.get<InboundCaptureRow>(key)
+            if (row?.schema_version !== 1 || row.inbound_id !== inboundId) continue
+            if (found !== null) return null
+            found = row
+        }
+        return found
+    }
+
+    private uniqueSentCapture(intentId: string): SentCaptureRow | null {
+        let found: SentCaptureRow | null = null
+        for (const key of this.store.keys(CAPTURE_SENT_PREFIX)) {
+            const row = this.store.get<SentCaptureRow>(key)
+            if (row?.schema_version !== 1 || row.intent_id !== intentId) continue
+            if (found !== null) return null
+            found = row
+        }
+        return found
+    }
+
+    private otherInboundCaptureExists(inboundId: string, messageId: string): boolean {
+        const currentKey = `${CAPTURE_INBOUND_PREFIX}${messageId}`
+        return this.store.keys(CAPTURE_INBOUND_PREFIX).some(key => {
+            if (key === currentKey) return false
+            const row = this.store.get<InboundCaptureRow>(key)
+            return row?.schema_version === 1 && row.inbound_id === inboundId
+        })
+    }
+
+    private otherSentCaptureExists(intentId: string, messageId: string): boolean {
+        const currentKey = `${CAPTURE_SENT_PREFIX}${messageId}`
+        return this.store.keys(CAPTURE_SENT_PREFIX).some(key => {
+            if (key === currentKey) return false
+            const row = this.store.get<SentCaptureRow>(key)
+            return row?.schema_version === 1 && row.intent_id === intentId
+        })
+    }
+
+    private revokeAmbiguousCanonicalSource(sourceId: string, revisionHint: string | null, reason: string): void {
+        if (!this.isCanonicalMaintenanceSourceId(sourceId)) return
+        const tombstone = this.sourceTombstones.get(sourceId) ?? this.store.get(KV.router.sourceTombstone(sourceId))
+        const meta = this.sourceMeta.get(sourceId) ?? this.store.get(KV.router.sourceMeta(sourceId))
+        const generations = [1, tombstone?.generation ?? 0, meta?.generation ?? 0]
+        const generation = Math.max(...generations.filter(value => Number.isSafeInteger(value) && value >= 0))
+        const revision = meta?.revision ?? tombstone?.revision ?? revisionHint ?? undefined
+        this.revokeSources([{ id: sourceId, revision, generation }], reason)
+    }
+
+    /**
+     * Builds only metadata for the exact durable QQ receive bound to the Router's canonical inbound row. No request/body
+     * labels, ticket projections or model-authored fields supply the scope or source revision.
+     */
+    private canonicalInboundSourceMeta(sourceId: string, trigger: Trigger, row: InboundCaptureRow,
+        receive: ReturnType<Store['channelReceive']['get']>): RuntimeSourceMeta | null {
+        const owner = this.managementOwnerId()
+        const meta = trigger.meta
+        const channel = trigger.channel
+        const uniqueBinding = this.uniqueInboundCapture(trigger.id)
+        if (owner === '' || uniqueBinding === null || uniqueBinding.inbound_id !== row.inbound_id
+            || uniqueBinding.source_event_id !== row.source_event_id || uniqueBinding.audience !== row.audience
+            || receive === undefined || !isPlainObject(meta) || channel === undefined
+            || sourceId !== `${CANONICAL_INBOUND_SOURCE_PREFIX}${trigger.id}`
+            || !this.isCanonicalMaintenanceSourceId(sourceId)
+            || trigger.id !== receive.event_key || receive.trigger_id !== trigger.id
+            || trigger.source !== QQ_SOURCE || trigger.human !== true || meta.event_key !== trigger.id
+            || meta.control === true || meta.injected !== false || meta.replayed !== false
+            || channel.source !== QQ_SOURCE || trigger.actor.source !== QQ_SOURCE
+            || !isBoundedIdentity(trigger.actor.id, 128)) return null
+        const addressKind = channel.address.kind
+        const conversationId = channel.address.conversation_id
+        const sourceEventId = meta.source_event_id
+        const botId = meta.bot_id
+        if ((addressKind !== 'private' && addressKind !== 'group') || !isBoundedIdentity(conversationId, 256)
+            || channel.thread !== conversationId || trigger.threads[0]?.source !== QQ_SOURCE
+            || trigger.threads[0]?.id !== conversationId || !isBoundedIdentity(sourceEventId, 256)
+            || typeof botId !== 'number' || !Number.isSafeInteger(botId) || botId < 0
+            || typeof receive.payload_sha256 !== 'string' || !/^[0-9a-f]{64}$/u.test(receive.payload_sha256)) return null
+        if (eventKeyOf({ botId, channel: addressKind, conversationId, sourceEventId }) !== trigger.id) return null
+        if (!exactAudience(receive.audience, addressKind, conversationId)
+            || !exactAudience(meta.audience, addressKind, conversationId)
+            || row.inbound_id !== trigger.id || row.source_event_id !== sourceEventId
+            || row.audience !== (addressKind === 'private' ? 'owner_private' : 'group')) return null
+        if (addressKind === 'private' && (conversationId !== owner || trigger.actor.id !== owner)) return null
+        const policy = this.currentTrustedMaintenancePolicy()
+        const scopeId = `qq:${addressKind}:${conversationId}`
+        if (policy === null || !this.maintenanceScopeAllowed(scopeId, owner, policy)) return null
+        return {
+            id: sourceId, owner,
+            audience: addressKind === 'private' ? 'private' : 'group',
+            groupId: conversationId,
+            revision: receive.payload_sha256,
+            generation: 1,
+            at: row.delivered_at,
+        }
+    }
+
+    /** A source is canonical only when one durable capture binding still resolves to a sent QQ `reply` receipt. */
+    private canonicalSentSourceMetaForChannel(sourceId: string, intentId: string, channel: ChannelRef,
+        messageKind: DialogueJob['kind']): RuntimeSourceMeta | null {
+        const owner = this.managementOwnerId()
+        if (owner === '' || messageKind !== 'reply' || sourceId !== `${CANONICAL_SENT_SOURCE_PREFIX}${intentId}`
+            || !this.isCanonicalMaintenanceSourceId(sourceId) || this.uniqueSentCapture(intentId) === null) return null
+        const kind = channel.address?.kind
+        const conversationId = channel.address?.conversation_id
+        if (channel.source !== QQ_SOURCE || (kind !== 'private' && kind !== 'group')
+            || !isBoundedIdentity(conversationId, 256) || channel.thread !== conversationId) return null
+        if (kind === 'private' && conversationId !== owner) return null
+        const policy = this.currentTrustedMaintenancePolicy()
+        const scopeId = `qq:${kind}:${conversationId}`
+        if (policy === null || !this.maintenanceScopeAllowed(scopeId, owner, policy)) return null
+        return {
+            id: sourceId, owner, audience: kind === 'private' ? 'private' : 'group',
+            groupId: conversationId, revision: intentId, generation: 1, at: new Date().toISOString(),
+        }
+    }
+
+    private canonicalMaintenanceSource(sourceId: string): AuthorityMaintenanceSource | null {
+        try {
+            if (!this.isCanonicalMaintenanceSourceId(sourceId)) return null
+            const tombstone = this.sourceTombstones.get(sourceId) ?? this.store.get(KV.router.sourceTombstone(sourceId))
+            if (tombstone !== undefined) return null
+            const stored = this.sourceMeta.get(sourceId) ?? this.store.get(KV.router.sourceMeta(sourceId))
+            if (!isRuntimeSourceMeta(stored, sourceId) || stored.generation !== 1) return null
+            const owner = this.managementOwnerId()
+            if (owner === '') return null // unavailable owner is not evidence of revocation
+            if (stored.owner !== owner) {
+                // A trusted positive owner change is a revocation signal; run the same durable metadata/tombstone chain
+                // before returning, so switching back cannot make this old source current again.
+                const policy = this.currentTrustedMaintenancePolicy()
+                if (policy !== null) this.observeChannelPolicy(() => policy)
+                return null
+            }
+            let current: RuntimeSourceMeta | null = null
+            if (sourceId.startsWith(CANONICAL_INBOUND_SOURCE_PREFIX)) {
+                const inboundId = sourceId.slice(CANONICAL_INBOUND_SOURCE_PREFIX.length)
+                const row = this.uniqueInboundCapture(inboundId)
+                const trigger = this.store.triggers.get(inboundId)
+                const receive = this.store.channelReceive.get(inboundId)
+                if (row === null || trigger === undefined) return null
+                current = this.canonicalInboundSourceMeta(sourceId, trigger, row, receive)
+            } else {
+                const intentId = sourceId.slice(CANONICAL_SENT_SOURCE_PREFIX.length)
+                const receipt = this.store.receipts.get(intentId)
+                if (receipt === undefined || receipt.id !== intentId || receipt.status !== 'sent'
+                    || receipt.delivery?.state !== 'sent'
+                    || receipt.delivery.channel_confirmation?.level !== 'transport-echo') return null
+                current = this.canonicalSentSourceMetaForChannel(sourceId, intentId, receipt.channel, 'reply')
+            }
+            if (current === null || current.owner !== stored.owner || current.audience !== stored.audience
+                || current.groupId !== stored.groupId || current.revision !== stored.revision
+                || current.generation !== stored.generation) return null
+            const scopeId = `qq:${current.audience === 'private' ? 'private' : 'group'}:${current.groupId}`
+            return { id: sourceId, scopeId, ownerId: current.owner, revision: current.revision, generation: current.generation }
+        } catch {
+            return null
+        }
+    }
+
+    private canonicalMaintenanceSourceRef(kind: 'inbound' | 'sent', messageId: string): MaintenanceSourceRef | null {
+        try {
+            if (!isBoundedIdentity(messageId, CANONICAL_SOURCE_ID_MAX_LENGTH)) return null
+            const sourceId = kind === 'inbound'
+                ? (() => { const row = this.inboundCaptureRow(messageId); return row === null ? '' : `${CANONICAL_INBOUND_SOURCE_PREFIX}${row.inbound_id}` })()
+                : (() => { const intentId = this.sentCaptureRow(messageId); return intentId === null ? '' : `${CANONICAL_SENT_SOURCE_PREFIX}${intentId}` })()
+            if (sourceId === '') return null
+            const source = this.canonicalMaintenanceSource(sourceId)
+            if (source === null) return null
+            const state = this.memoryAuthority?.sourceState(sourceId)
+            if (state === undefined || state.denied || state.generation !== source.generation || state.revision !== source.revision) return null
+            return Object.freeze({ id: source.id, revision: source.revision, generation: source.generation })
+        } catch {
+            return null
+        }
+    }
+
+    private rememberCanonicalSourceMeta(entry: RuntimeSourceMeta): boolean {
+        if (!this.isCanonicalMaintenanceSourceId(entry.id) || entry.generation !== 1) return false
+        if (this.sourceTombstones.has(entry.id) || this.store.get(KV.router.sourceTombstone(entry.id)) !== undefined) return false
+        const existing = this.sourceMeta.get(entry.id) ?? this.store.get(KV.router.sourceMeta(entry.id))
+        if (existing !== undefined) {
+            return isRuntimeSourceMeta(existing, entry.id) && existing.owner === entry.owner
+                && existing.audience === entry.audience && existing.groupId === entry.groupId
+                && existing.revision === entry.revision && existing.generation === entry.generation
+        }
+        try { this.rememberSourceMeta(entry); return true } catch { return false }
+    }
+
     /** Persist minimal source metadata (no text) so a post-restart end still names the exact revision. */
-    private rememberSourceMeta(entry: { id: string; owner: string; audience: 'group' | 'private' | 'self'; groupId: string | null; revision: string; generation: number; at: string }): void {
+    private rememberSourceMeta(entry: RuntimeSourceMeta): void {
         // Persist first: a failed write rolls back the ticket transaction and must not leave a phantom meta.
         this.store.set(KV.router.sourceMeta(entry.id), entry)
         this.sourceMeta.set(entry.id, entry)
@@ -1012,15 +1358,26 @@ export class Runtime extends Service implements SourceHost {
         this.policyFenced = false
         const prior = this.channelPolicy
         this.channelPolicy = normalized
+        const revoked: string[] = []
+        let durable = true
+        let currentOwner = ''
+        try { currentOwner = this.managementOwnerId() } catch { /* the maintenance authority stays closed until it is readable */ }
+        if (currentOwner !== '') for (const meta of [...this.sourceMeta.values()]) {
+            if (!this.isCanonicalMaintenanceSourceId(meta.id)
+                || (meta.owner === currentOwner && normalized.owner_ids.includes(meta.owner))) continue
+            // A canonical source owned by a prior manager is tombstoned before a later policy re-grant can revive it.
+            const result = this.revokeSources([{ id: meta.id, revision: meta.revision, generation: meta.generation }],
+                'canonical source owner binding changed')
+            durable &&= result.durable
+        }
         if (prior === undefined) {
             try { this.store.set(KV.router.channelPolicy, normalized) }
-            catch (error) { this.ctx.logger.warn('dsh-superagent: channel policy persist failed: %s', String(error)); return { revoked: [], durable: false } }
-            return { revoked: [], durable: true }
+            catch (error) { this.channelPolicyHealthy = false; this.ctx.logger.warn('dsh-superagent: channel policy persist failed: %s', String(error)); return { revoked, durable: false } }
+            if (!durable) this.channelPolicyHealthy = false
+            return { revoked, durable }
         }
         const removedGroups = prior.allowed_groups.filter(id => !normalized.allowed_groups.includes(id))
         const removedOwners = prior.owner_ids.filter(id => !normalized.owner_ids.includes(id))
-        const revoked: string[] = []
-        let durable = true
         for (const group of removedGroups) {
             const result = this.revokeSourceScope(`qq:group:${group}`, 'group removed from the trusted channel policy')
             revoked.push(`qq:group:${group}`)
@@ -1038,6 +1395,7 @@ export class Runtime extends Service implements SourceHost {
         }
         try { this.store.set(KV.router.channelPolicy, normalized) }
         catch (error) { durable = false; this.ctx.logger.warn('dsh-superagent: channel policy persist failed: %s', String(error)) }
+        if (!durable) this.channelPolicyHealthy = false
         return { revoked, durable }
     }
     /** E03 restart recovery: persisted Session generations load before any role session can open (deny-before-reuse). */
@@ -1987,7 +2345,9 @@ export class Runtime extends Service implements SourceHost {
         this.traceRouter('brain-open-start', { logicalSessionId: job.logicalSessionId, generation: this.sessionGeneration(job.logicalSessionId) })
         const handle = await this.roleSessions.open({
             logicalSessionId: job.logicalSessionId, role: 'brain', purpose: 'decision', generation: this.sessionGeneration(job.logicalSessionId),
-            audience: job.trigger.channel?.address?.kind === 'private' ? 'private' : 'group', at: new Date().toISOString()
+            audience: job.trigger.channel?.address?.kind === 'private' ? 'private' : 'group',
+            groupId: job.trigger.channel?.address?.kind === 'group' ? job.trigger.channel.thread : null,
+            at: new Date().toISOString()
         })
         this.traceRouter('brain-open-done', { logicalSessionId: job.logicalSessionId, agentSessionId: handle.agentSessionId })
         const agent = this.ctx.agents.get(handle.agentSessionId as SessionId)
@@ -2112,16 +2472,47 @@ export class Runtime extends Service implements SourceHost {
             source_event_id: typeof sourceEventId === 'string' ? sourceEventId : null,
             delivered_at: new Date().toISOString(),
         }
+        const ambiguous = this.otherInboundCaptureExists(trigger.id, messageId)
         this.store.set(`${CAPTURE_INBOUND_PREFIX}${messageId}`, row)
+        if (ambiguous) {
+            this.revokeAmbiguousCanonicalSource(`${CANONICAL_INBOUND_SOURCE_PREFIX}${trigger.id}`, null,
+                'ambiguous canonical inbound binding')
+            return
+        }
         this.pruneCaptureBindings(CAPTURE_INBOUND_PREFIX)
+        // Reuse the durable minimal source-meta ledger only after the receive, exact scope, and capture binding agree.
+        // A failed/unknown lineage write leaves ordinary capture behavior unchanged but maintenance remains denied.
+        try {
+            const sourceMeta = this.canonicalInboundSourceMeta(`${CANONICAL_INBOUND_SOURCE_PREFIX}${trigger.id}`, trigger, row,
+                this.store.channelReceive.get(trigger.id))
+            if (sourceMeta !== null) this.rememberCanonicalSourceMeta(sourceMeta)
+        } catch {
+            // Existing capture remains unchanged; missing source metadata means maintenance authorization denies.
+        }
     }
 
     /** R4 §6.2: durable binding from an assistant final message id to the Outbox intent that carries it. */
-    private recordSentCapture(messageId: string, intentId: string): void {
+    private recordSentCapture(messageId: string, intentId: string, channel: ChannelRef, kind: DialogueJob['kind']): void {
         if (messageId === '' || intentId === '') return
+        const ambiguous = kind === 'reply' && (this.otherSentCaptureExists(intentId, messageId)
+            || this.store.receipts.get(intentId) !== undefined)
         const row: SentCaptureRow = { schema_version: 1, intent_id: intentId, at: new Date().toISOString() }
         this.store.set(`${CAPTURE_SENT_PREFIX}${messageId}`, row)
+        if (ambiguous) {
+            this.revokeAmbiguousCanonicalSource(`${CANONICAL_SENT_SOURCE_PREFIX}${intentId}`, intentId,
+                'ambiguous canonical sent binding')
+            return
+        }
         this.pruneCaptureBindings(CAPTURE_SENT_PREFIX)
+        // Register only trusted reply-channel metadata for policy revocation. The source resolver will not expose a
+        // positive generation until this unique Outbox intent is durably confirmed sent.
+        try {
+            const sourceId = `${CANONICAL_SENT_SOURCE_PREFIX}${intentId}`
+            const sourceMeta = this.canonicalSentSourceMetaForChannel(sourceId, intentId, channel, kind)
+            if (sourceMeta !== null) this.rememberCanonicalSourceMeta(sourceMeta)
+        } catch {
+            // No source meta means a later maintenance lookup fails closed; the already-valid Outbox send is unaffected.
+        }
     }
 
     /**
@@ -2147,6 +2538,66 @@ export class Runtime extends Service implements SourceHost {
         const row = this.store.get<DialogueSessionRow>(`${CAPTURE_DIALOGUE_PREFIX}${sessionId}`)
         return row === undefined || row.schema_version !== 1 ? null : row
     }
+    /**
+     * The trusted memory scope of one role session. Group sessions get exactly
+     * one peer (`qq-group-<id>`) and no self root; private sessions get self and
+     * no peer; task sessions are marked `none` so the memory plugin stays out.
+     */
+    private recordMemoryScope(
+        sessionId: string,
+        input: {
+            readonly logicalSessionId: string
+            readonly audience: 'group' | 'private' | 'task'
+            readonly groupId?: string | null
+        },
+    ): void {
+        let scope: AuthorityMemoryScope
+        let groupScope: string | null = null
+        if (input.audience === 'task') {
+            scope = { kind: 'none' }
+        } else if (input.audience === 'private') {
+            scope = { kind: 'scoped', allow_self: true, peer_ids: [] }
+        } else {
+            const parts = input.logicalSessionId.split(':')
+            const groupId = (input.groupId ?? parts.at(-1) ?? '').trim()
+            if (!/^[A-Za-z0-9_.@-]{1,128}$/u.test(groupId)) {
+                scope = { kind: 'none' }
+            } else {
+                scope = { kind: 'scoped', allow_self: false, peer_ids: [`qq-group-${groupId}`] }
+                groupScope = `qq:group:${groupId}`
+            }
+        }
+        const row: MemoryScopeRow = {
+            schema_version: 1,
+            kind: scope.kind,
+            allow_self: scope.kind === 'scoped' ? scope.allow_self : false,
+            peer_ids: scope.kind === 'scoped' ? [...scope.peer_ids] : [],
+            scope_id: groupScope,
+            opened_at: new Date().toISOString(),
+        }
+        this.store.set(`${MEMORY_SCOPE_PREFIX}${sessionId}`, row)
+        this.pruneCaptureBindings(MEMORY_SCOPE_PREFIX)
+    }
+    private memoryScopeRow(sessionId: string): AuthorityMemoryScope | null {
+        const row = this.store.get<MemoryScopeRow>(`${MEMORY_SCOPE_PREFIX}${sessionId}`)
+        if (row === undefined || row.schema_version !== 1) return null
+        if (row.kind === 'none') return Object.freeze({ kind: 'none' as const })
+        if (row.kind !== 'scoped' || typeof row.allow_self !== 'boolean' || !Array.isArray(row.peer_ids)) return null
+        // A global policy deny closes every live memory view, including private.
+        if (this.admission.state(MYFISH_POLICY_SCOPE).denied) {
+            return Object.freeze({ kind: 'none' as const })
+        }
+        // A revoked group must not keep a live memory view, even if its old
+        // Agent Session/plugin state is still resident in this process.
+        if (typeof row.scope_id === 'string' && this.admission.state(row.scope_id).denied) {
+            return Object.freeze({ kind: 'none' as const })
+        }
+        return Object.freeze({
+            kind: 'scoped' as const,
+            allow_self: row.allow_self,
+            peer_ids: Object.freeze([...row.peer_ids]),
+        })
+    }
 
     private sentCaptureRow(messageId: string): string | null {
         const row = this.store.get<SentCaptureRow>(`${CAPTURE_SENT_PREFIX}${messageId}`)
@@ -2165,7 +2616,9 @@ export class Runtime extends Service implements SourceHost {
         this.assertSourcesCurrent(job.logicalSessionId, job.generation)
         const handle = await this.roleSessions.open({
             logicalSessionId: job.logicalSessionId, role: 'dialogue', purpose: job.purpose ?? 'chat', generation: this.sessionGeneration(job.logicalSessionId),
-            audience: job.audience, ...(job.ticketId === undefined ? {} : { taskRef: job.ticketId }), at: new Date().toISOString()
+            audience: job.audience,
+            groupId: job.channel?.address?.kind === 'group' ? job.channel.thread : null,
+            ...(job.ticketId === undefined ? {} : { taskRef: job.ticketId }), at: new Date().toISOString()
         })
         this.traceRouter('dialogue-open-done', { logicalSessionId: job.logicalSessionId, agentSessionId: handle.agentSessionId })
         const agent = this.ctx.agents.get(handle.agentSessionId as SessionId)
@@ -2211,9 +2664,10 @@ export class Runtime extends Service implements SourceHost {
         // before the Outbox submit.
         this.admission.assert(job.scope)
         this.assertSourcesCurrent(job.logicalSessionId, job.generation)
-        if (sentMessageId !== null) this.recordSentCapture(sentMessageId, job.receiptId)
+        const sentChannel = job.channel ?? job.trigger.channel!
+        if (sentMessageId !== null) this.recordSentCapture(sentMessageId, job.receiptId, sentChannel, job.kind)
         this.outbox.send({
-            id: job.receiptId, channel: job.channel ?? job.trigger.channel!, text, kind: job.kind,
+            id: job.receiptId, channel: sentChannel, text, kind: job.kind,
             ...(job.ticketId === undefined ? {} : { ticketId: job.ticketId }), ...(job.execution === undefined ? {} : { execution: job.execution })
         })
         this.traceRouter('dialogue-sent', { logicalSessionId: job.logicalSessionId, receiptId: job.receiptId, captureBound: sentMessageId !== null })

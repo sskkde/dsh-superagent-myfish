@@ -13,7 +13,7 @@ import { fileURLToPath } from 'node:url'
 const RUN_RE = /^r4r5-\d{8}T\d{6}Z-[0-9a-f]{8}$/
 const PHASES = Object.freeze(['preflight', 'contract', 'isolate', 'r4-real', 'r5-real', 'reconcile', 'cleanup'])
 const IMPLEMENTATION_PHASES = new Set(['contract', 'isolate'])
-const EXIT = Object.freeze({ ok: 0, usage: 2, realResourceMissing: 3, stopped: 4, integrity: 5 })
+const EXIT = Object.freeze({ ok: 0, usage: 2, realResourceMissing: 3, stopped: 4, integrity: 5, realExecutorUnavailable: 6 })
 const CAPS = Object.freeze({
   download_bytes: 2_147_483_648,
   remote_volume: 8_589_934_592,
@@ -518,8 +518,13 @@ export function runPhase({ phase, run, manifestPath, root: rootOverride, execute
       appendStep(root, record)
       return { ...record, exitCode: EXIT.realResourceMissing }
     }
-    // The controller has no real-service executor. Authorization gates a NOT_RUN record only; it never opens network/SSH.
-    record = stepRecord(run, phase, 'NOT_RUN_EXTERNAL_EXECUTOR_UNAVAILABLE', { real_resources_configured: resources.length, authorization_verified: true })
+    // A recorded authorization is not a real run. Return nonzero so shell callers cannot mistake it for success.
+    const exitCode = EXIT.realExecutorUnavailable
+    record = stepRecord(run, phase, 'NOT_RUN_EXTERNAL_EXECUTOR_UNAVAILABLE', {
+      real_resources_configured: resources.length, authorization_verified: true, exit_code: exitCode,
+    })
+    appendStep(root, record)
+    return { ...record, exitCode }
   } else if (phase === 'reconcile') {
     record = stepRecord(run, phase, 'RECONCILED', { ledger: ledger.reconcile() })
   } else {

@@ -25,6 +25,8 @@ export interface RoleOpenInput {
     readonly purpose: string
     readonly generation: number
     readonly audience: 'group' | 'private' | 'task'
+    /** Trusted group/thread id for a group session; never a model- or prompt-supplied value. */
+    readonly groupId?: string | null
     readonly taskRef?: string
     readonly at: string
 }
@@ -59,6 +61,8 @@ export interface RoleSessionHost {
     scopeLocal?(input: Pick<RoleOpenInput, 'role' | 'purpose' | 'taskRef'>): readonly string[]
     /** The session id the host needs for this role (defaults to a deterministic role id). */
     sessionId?(input: RoleOpenInput): string
+    /** Register trusted per-session facts before the Agent is created; throwing aborts the open. */
+    beforeOpen?(agentSessionId: string, input: RoleOpenInput): void
     /** Model route for a role (a fake route in the batch harness); omitted means the host's default route. */
     agentOptions?(role: RoleName): Record<string, unknown>
     /**
@@ -345,6 +349,7 @@ export class RoleSessions {
         }
         let created: Awaited<ReturnType<RoleSessionHost['agents']['create']>> | undefined
         try {
+            this.#host.beforeOpen?.(agentSessionId, input)
             created = await this.#host.agents.create({
                 sessionId: agentSessionId,
                 meta: { cwd: cwd() },

@@ -95,6 +95,21 @@ function openInput(overrides: Partial<RoleOpenInput> = {}): RoleOpenInput {
   }
 }
 
+it('[MYFISH-SCOPE] registers trusted session facts before the role Agent is created', async () => {
+  const fake = fakeHost()
+  const seen: { id: string; audience: string; groupId?: string | null }[] = []
+  ;(fake.host as unknown as { beforeOpen?: (id: string, input: RoleOpenInput) => void }).beforeOpen = (id, input) => {
+    seen.push({ id, audience: input.audience, ...(input.groupId === undefined ? {} : { groupId: input.groupId ?? null }) })
+    fake.events.push('before-open')
+  }
+  const sessions = new RoleSessions(fake.host, { now: () => '2026-11-11T09:00:00.000Z' })
+  await sessions.open(openInput({ logicalSessionId: 'brain:group:20001', groupId: '20001' }))
+  expect(seen).toHaveLength(1)
+  expect(seen[0]?.audience).toBe('group')
+  expect(seen[0]?.groupId).toBe('20001')
+  expect(fake.events.indexOf('before-open')).toBeLessThan(fake.events.indexOf('create'))
+})
+
 it('[UT07-POS-02] creates and configures a role before publication without elevated permissions', async () => {
   const fake = fakeHost()
   const sessions = new RoleSessions(fake.host, { now: () => '2026-11-11T09:00:00.000Z' })

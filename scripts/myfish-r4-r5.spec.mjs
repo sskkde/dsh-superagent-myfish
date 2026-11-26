@@ -116,6 +116,21 @@ test('real phase without configured resources records refusal and returns code 3
   assert.equal(steps.at(-1).status, 'REAL_RESOURCE_NOT_CONFIGURED')
 })
 
+for (const phase of ['r4-real', 'r5-real']) {
+  test(`${phase} with a scoped authorization is still nonzero when there is no executor`, t => {
+    const f = fixture(t, { real_resources: [{ name: 'fixture' }] })
+    const authorizationPath = join(f.temp, 'authorization.json')
+    writeFileSync(authorizationPath, JSON.stringify({ run_id: RUN, scope: phase }), { mode: 0o600 })
+    const result = runPhase({ phase, run: RUN, manifestPath: f.manifestPath, authorizationPath, sample: HEALTHY })
+    assert.equal(result.exitCode, 6)
+    assert.equal(result.status, 'NOT_RUN_EXTERNAL_EXECUTOR_UNAVAILABLE')
+    const steps = readFileSync(join(f.isolatedRoot, 'steps.jsonl'), 'utf8').trim().split('\n').map(JSON.parse)
+    assert.equal(steps.length, 1)
+    assert.equal(steps[0].exit_code, 6)
+    assert.equal(steps[0].status, result.status)
+  })
+}
+
 test('cleanup path escapes and paths without the run id are refused', t => {
   const f = fixture(t)
   expectControllerError(() => validateCleanupPaths([join(f.temp, 'outside')], f.isolatedRoot, RUN), 'CLEANUP_PATH_OUTSIDE', 5)
