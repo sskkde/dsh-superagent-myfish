@@ -438,6 +438,27 @@ it('turns a revoked group memory scope into none without resurrecting it', () =>
     expect(internals.memoryAuthority.memoryScopeOfSession('scope-revoked')).toEqual({ kind: 'none' })
 })
 
+it('turns a revoked private memory scope into none after the owner leaves the trusted policy', () => {
+    const internals = runtime as unknown as {
+        recordMemoryScope(sessionId: string, input: { logicalSessionId: string; audience: 'private' }): void
+        memoryAuthority: { memoryScopeOfSession(sessionId: string): unknown }
+        admission: { deny(scope: string, reason: string): unknown }
+    }
+    runtime.setChannelPolicySource(() => ({ owner_ids: ['10001'], allowed_groups: ['20001'] }))
+    runtime.observeChannelPolicy()
+    internals.recordMemoryScope('scope-private-revoked', { logicalSessionId: 'dialogue:private:10001', audience: 'private' })
+    expect(internals.memoryAuthority.memoryScopeOfSession('scope-private-revoked')).toEqual({ kind: 'scoped', allow_self: true, peer_ids: [] })
+    // Brain private sessions use the same parser/scope id, so the same admission deny closes them too.
+    internals.recordMemoryScope('scope-brain-private', { logicalSessionId: 'brain:private:10002', audience: 'private' })
+    expect(internals.memoryAuthority.memoryScopeOfSession('scope-brain-private')).toEqual({ kind: 'scoped', allow_self: true, peer_ids: [] })
+    internals.admission.deny('qq:private:10002', 'revoked in test')
+    expect(internals.memoryAuthority.memoryScopeOfSession('scope-brain-private')).toEqual({ kind: 'none' })
+    runtime.setChannelPolicySource(() => ({ owner_ids: [], allowed_groups: ['20001'] }))
+    const result = runtime.observeChannelPolicy()
+    expect(result.revoked).toContain('qq:private:10001')
+    expect(internals.memoryAuthority.memoryScopeOfSession('scope-private-revoked')).toEqual({ kind: 'none' })
+})
+
 it('resumes an existing role session after a restart instead of failing on SessionAlreadyExistsError', async () => {
     const logical = 'brain:restart-resume'
     runtime.setCoreSource(() => ({

@@ -2556,10 +2556,17 @@ export class Runtime extends Service implements SourceHost {
     ): void {
         let scope: AuthorityMemoryScope
         let groupScope: string | null = null
+        let privateScope: string | null = null
         if (input.audience === 'task') {
             scope = { kind: 'none' }
         } else if (input.audience === 'private') {
             scope = { kind: 'scoped', allow_self: true, peer_ids: [] }
+            // Private memory views must be revocable through the same durable admission
+            // barrier as groups: owner removal revokes `qq:private:<thread>`, so the row
+            // records that scope id and memoryScopeRow re-checks it on every read.
+            const parts = input.logicalSessionId.split(':')
+            const thread = parts.length >= 3 && parts[1] === 'private' ? parts.slice(2).join(':') : ''
+            if (/^[A-Za-z0-9_.@-]{1,128}$/u.test(thread)) privateScope = `qq:private:${thread}`
         } else {
             const parts = input.logicalSessionId.split(':')
             const groupId = (input.groupId ?? parts.at(-1) ?? '').trim()
@@ -2575,7 +2582,7 @@ export class Runtime extends Service implements SourceHost {
             kind: scope.kind,
             allow_self: scope.kind === 'scoped' ? scope.allow_self : false,
             peer_ids: scope.kind === 'scoped' ? [...scope.peer_ids] : [],
-            scope_id: groupScope,
+            scope_id: groupScope ?? privateScope,
             opened_at: new Date().toISOString(),
         }
         this.store.set(`${MEMORY_SCOPE_PREFIX}${sessionId}`, row)
