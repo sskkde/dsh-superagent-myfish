@@ -52,6 +52,8 @@ export interface AuthorityInboundCapture {
   readonly audience: ContractAudience
   readonly source_event_id: string | null
   readonly delivered_at: string
+  /** Trusted stable member id for group attribution; null when the source did not provide one. */
+  readonly member_id?: string | null
 }
 
 /** The durable channel-receive row that must still exist for an inbound capture to stay canonical. */
@@ -179,7 +181,7 @@ export interface MyFishMemoryAuthority {
    * The payload the provider may store for a canonical inbound: raw text only, never the Router instruction. `null`
    * when the event is not a canonical inbound.
    */
-  capturePayload(event: unknown): { readonly role: 'user'; readonly text: string; readonly inbound_id: string; readonly audience: ContractAudience } | null
+  capturePayload(event: unknown): { readonly role: 'user'; readonly text: string; readonly inbound_id: string; readonly audience: ContractAudience; readonly member_id?: string | null } | null
 }
 
 function parseAudience(scope: string): ContractAudience | null {
@@ -497,7 +499,7 @@ export function createMyFishMemoryAuthority(source: MyFishMemoryAuthoritySource)
     capturePayload(event: unknown) {
       const inbound = canonicalInbound(event)
       if (!inbound.ok) return null
-      return Object.freeze({ role: 'user' as const, text: inbound.text, inbound_id: inbound.inbound_id, audience: inbound.audience })
+      return Object.freeze({ role: 'user' as const, text: inbound.text, inbound_id: inbound.inbound_id, audience: inbound.audience, member_id: inbound.member_id })
     },
   })
 }

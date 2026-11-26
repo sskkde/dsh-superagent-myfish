@@ -258,6 +258,18 @@ describe('R4 memory authority: canonical capture bindings (R4 §6.2)', () => {
     expect(authority.capturePayload(event)).toEqual({ role: 'user', text: '你好，今天怎么样？', inbound_id: INBOUND, audience: 'owner_private' })
   })
 
+  it('passes only the trusted member id alongside the canonical inbound payload', () => {
+    const withMember = createMyFishMemoryAuthority(bound({
+      inboundCapture: (id) => id === 'msg-in'
+        ? { inbound_id: INBOUND, text: '群消息', audience: 'group', source_event_id: 'evt-1', delivered_at: '2026-11-19T02:00:00.000Z', member_id: '123456789' }
+        : null,
+      inboundReceipt: () => ({ trigger_id: INBOUND, audience: 'group' }),
+    }))
+    const event = { type: 'user/message', data: { id: 'msg-in', role: 'user' } }
+    expect(withMember.canonicalInbound(event)).toMatchObject({ ok: true, member_id: '123456789', audience: 'group' })
+    expect(withMember.capturePayload(event)).toMatchObject({ role: 'user', text: '群消息', member_id: '123456789' })
+  })
+
   it('refuses unbound messages, a deleted channel receive, an audience mismatch and blank text', () => {
     const unbound = createMyFishMemoryAuthority(bound({ inboundCapture: () => null }))
     expect(unbound.canonicalInbound({ data: { id: 'msg-in' } })).toEqual({ ok: false, code: 'INBOUND_UNBOUND' })

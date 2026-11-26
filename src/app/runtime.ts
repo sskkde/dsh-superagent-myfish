@@ -246,6 +246,8 @@ interface InboundCaptureRow {
     readonly audience: 'group' | 'owner_private' | 'task_private'
     readonly source_event_id: string | null
     readonly delivered_at: string
+    /** QQ/member id from the trusted trigger actor; content attribution only, never a peer/authorization value. */
+    readonly member_id: string | null
 }
 interface SentCaptureRow { readonly schema_version: 1; readonly intent_id: string; readonly at: string }
 interface DialogueSessionRow { readonly schema_version: 1; readonly audience: 'group' | 'owner_private' | 'task_private'; readonly opened_at: string }
@@ -2471,6 +2473,7 @@ export class Runtime extends Service implements SourceHost {
             audience: audience === 'private' ? 'owner_private' : 'group',
             source_event_id: typeof sourceEventId === 'string' ? sourceEventId : null,
             delivered_at: new Date().toISOString(),
+            member_id: /^[A-Za-z0-9_.@-]{1,128}$/u.test(trigger.actor.id) ? trigger.actor.id : null,
         }
         const ambiguous = this.otherInboundCaptureExists(trigger.id, messageId)
         this.store.set(`${CAPTURE_INBOUND_PREFIX}${messageId}`, row)
