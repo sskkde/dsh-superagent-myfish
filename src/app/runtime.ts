@@ -15,7 +15,7 @@ import { closeSync, existsSync, fsyncSync, mkdirSync, openSync, readFileSync, re
 import { join } from 'node:path'
 import { lockSync } from 'proper-lockfile'
 import {
-    executionRefOf, Engine, key, liveTicket, runningAssignment, latestAssignment, reasonText, threadKey, DIRECT_MAX_DISPATCHES, DIRECT_MAX_TOOL_MS,
+    executionRefOf, Engine, key, liveTicket, runningAssignment, latestAssignment, latestReport, reasonText, threadKey, DIRECT_MAX_DISPATCHES, DIRECT_MAX_TOOL_MS,
     type ChannelRef, type EngineForSettings, type OutboundMessage, type ReceiveResult, type RoutePlan, type Ticket, type Trigger, UserError
 } from '../core/index.ts'
 import { allowedSender, policyVersion, settingsPolicy } from '../policy.ts'
@@ -28,6 +28,7 @@ import type { SetupProblem } from '../setup.ts'
 import { DshExecutor, sourceTrigger, ticketOfSession, triggerMessage } from '../executor/dsh.ts'
 import { ticketCard } from './cards.ts'
 import { MasterAssessor } from './assessment.ts'
+import { adjustBrainDecision, shouldDeliverReportAsText } from './intent.ts'
 import { KV } from '../kv.ts'
 import { Store } from './store.ts'
 import { evalsHealth } from './views/overview.ts'
@@ -201,6 +202,8 @@ interface BrainJob {
     ticketId?: string
     /** The decision kind the model recorded via brain_decide; `ignore` of a human chat hands expression to Dialogue. */
     decisionKind?: 'accept' | 'attach' | 'stop' | 'ignore'
+    /** A group task with no verified private target is refused without a group-visible explanation. */
+    suppressDialogue?: boolean
     /** The Session generation this job was admitted under; a revocation bump invalidates it (E03). */
     readonly generation: number
 }
@@ -1981,7 +1984,22 @@ export class Runtime extends Service implements SourceHost {
         let decision = ''
         let ticketId: string | undefined
         let reason = ''
-        if (args.kind === 'accept') {
+        // Two chat/task confusions are safety-relevant and must not depend on a sampled model answer: a chat-only
+        // confirmation request must not open a task, and a group execution request must default to the owner's private
+        // conversation. Ordinary messages keep the model's decision.
+        let effectiveKind: 'accept' | 'attach' | 'stop' | 'ignore' = args.kind
+        let adjustedReason: string | undefined
+        if (args.kind === 'accept' || args.kind === 'ignore') {
+            const adjusted = adjustBrainDecision({
+                kind: args.kind, text: job.trigger.text,
+                group: job.trigger.channel?.address?.kind === 'group',
+                hasPrivateChannel: job.trigger.privateChannel !== undefined
+            })
+            effectiveKind = adjusted.kind
+            adjustedReason = adjusted.reason
+            if (adjusted.suppressDialogue === true) job.suppressDialogue = true
+        }
+        if (effectiveKind === 'accept') {
             const decided = this.engine.decide(job.trigger.id, {
                 kind: 'accept', title: args.title ?? job.trigger.text.slice(0, 60),
                 scope: args.scope ?? args.title ?? job.trigger.text.slice(0, 120), reason: { code: 'explicitRouted' },
@@ -2007,11 +2025,11 @@ export class Runtime extends Service implements SourceHost {
             const decided = this.engine.decide(job.trigger.id, { kind: 'stop', ticketId: job.controlTarget, reason: { code: 'humanStop' } })
             decision = decided.kind; ticketId = decided.ticketId; reason = reasonText(decided.reason)
         } else {
-            const decided = this.engine.decide(job.trigger.id, { kind: 'ignore', reason: args.reason ?? 'No work needed' })
+            const decided = this.engine.decide(job.trigger.id, { kind: 'ignore', reason: adjustedReason ?? args.reason ?? 'No work needed' })
             decision = decided.kind; reason = reasonText(decided.reason)
         }
         job.decided = true
-        job.decisionKind = args.kind
+        job.decisionKind = effectiveKind
         if (ticketId !== undefined) job.ticketId = ticketId
         if (ticketId !== undefined) {
             const consumer = `ticket:${ticketId}`
@@ -2373,13 +2391,17 @@ export class Runtime extends Service implements SourceHost {
         // The round ended without brain_decide (model answered without the tool, or the turn died mid-round): record it —
         // otherwise the trigger stays a routed `none` with no ticket, no outbox and no explanation anywhere.
         if (!job.decided) this.traceRouter('brain-undecided', { logicalSessionId: job.logicalSessionId, triggerId: job.trigger.id })
-        else if (job.decisionKind === 'ignore' && job.trigger.human === true && !job.control) {
+        else if (job.decisionKind === 'ignore' && job.trigger.human === true && !job.control && job.suppressDialogue !== true) {
             // An `ignore` of an ordinary human chat message must not end the conversation in silence (the R4 real run's
             // 19:33 greeting swallowed by a decision turn with no trace and no reply). The Brain decided no task exists;
             // chat expression is the Dialogue role's job — the Router hands the SAME admitted trigger to it once. Control
             // messages and non-human (injected/system) events keep the task semantics of ignore (deliberately silent).
             this.traceRouter('brain-ignore-handoff', { logicalSessionId: job.logicalSessionId, triggerId: job.trigger.id })
             this.enqueueDialogue(job.trigger, false)
+        }
+        else if (job.decisionKind === 'ignore' && job.suppressDialogue === true) {
+            // A group task from a sender with no verified owner-private target is refused without a group explanation.
+            this.traceRouter('brain-ignore-suppressed', { logicalSessionId: job.logicalSessionId, triggerId: job.trigger.id })
         }
         // R3 §3.1: after the decision transaction committed, the Router opens the ticket's direct execution round — a NEW
         // purpose-isolated session whose task tool profile is bound before its first assembly, never grafted onto this
@@ -2729,6 +2751,8 @@ export class Runtime extends Service implements SourceHost {
         if (ticket === undefined || origin === undefined) return
         for (const message of messages) {
             if (message.kind !== 'notice') continue
+            // A short group-origin task was already delivered as text; its sealed artifact is not sent as a second file notice.
+            if (this.store.get(`myfish:text-delivery:${ticket.id}`) !== undefined) continue
             const audience: 'group' | 'private' = message.channel.address.kind === 'private' ? 'private' : 'group'
             const logical = `dialogue:${audience}:${message.channel.thread}`
             // A3: a terminal PR notice carries the same closed contract projection (D15 `terminal` + the ledger state);
@@ -2884,6 +2908,27 @@ export class Runtime extends Service implements SourceHost {
         const channel = ticket.taskChannel ?? origin?.channel
         if (channel === undefined) return
         const assignment = runningAssignment(ticket) ?? latestAssignment(ticket)
+        // Owner decision (2026-11-28): a short task result is delivered as text, not as a file. This is limited to a
+        // group-origin task's verified private task channel; ordinary private tickets and long results keep the artifact
+        // path. The text is the task report body; no file intent is created and the terminal file notice is suppressed for
+        // this ticket (see `enqueueTicketTerminal`), so no owner/group file is attempted.
+        const report = latestReport(ticket)
+        const reportBody = report?.document?.body?.trim() ?? ''
+        const reportArtifacts = report?.document?.artifacts ?? []
+        if (shouldDeliverReportAsText({
+          channelKind: channel.address.kind,
+          reportBody,
+          artifactCount: reportArtifacts.length,
+        })) {
+            const textIntentId = key('text-delivery', ticket.id, report?.at ?? '', String(report?.revision ?? ''))
+            this.outbox.send({
+                id: textIntentId, channel, text: reportBody, kind: 'notice', ticketId: ticket.id,
+                ...(assignment === undefined ? {} : { execution: { ticketId: ticket.id, assignmentId: assignment.id, ownerEpoch: ticket.assignments.length } })
+            })
+            this.store.set(`myfish:text-delivery:${ticket.id}`, { intentId: textIntentId, at: report?.at ?? new Date().toISOString() })
+            this.traceRouter('task-text-delivery', { ticketId: ticket.id, intentId: textIntentId, chars: reportBody.length })
+            return
+        }
         const intentId = key('artifact-delivery', this.artifactDeliveryKey(ticket, info.manifestRevision, info.packageSha256))
         // M34 单任务许可：封存完成后机器一次绑定交付义务事实（与 Outbox intent/delivery ledger 对账），
         // 再记唯一 intent；绑定任务本批不排 task_notice 自然通知轮（详案 §5.3）。
