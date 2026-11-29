@@ -1,6 +1,20 @@
 import { randomUUID } from 'node:crypto'
 import { KV } from '../kv.ts'
 
+export interface FileDeliveryApprovalV1 {
+  /** The one Outbox intent id; using the same id makes an approval unable to mint a second upload. */
+  readonly intentId: string
+  readonly channel: { readonly source: string; readonly thread: string; readonly address: { readonly conversation_id: string; readonly kind: 'private' } }
+  readonly manifestId: string
+  readonly manifestRevision: number
+  readonly packageArtifactId: string
+  readonly bytes: number
+  readonly packageSha256: string
+  readonly filename: string
+  readonly deliveryKey: string
+  readonly noticeKind: 'terminal'
+}
+
 export interface ApprovalRequest {
   readonly id: string
   readonly ticketId: string
@@ -22,6 +36,8 @@ export interface ApprovalRequest {
   readonly expiresAt: string
   readonly consumedAt: string | null
   readonly revokedAt: string | null
+  /** R4/R5 sealed-file upload facts; kept in this same approval authority, not a parallel authorization ledger. */
+  readonly fileDelivery?: FileDeliveryApprovalV1
 }
 
 export type ApprovalFailure =
@@ -58,6 +74,7 @@ export interface StoredApproval {
   expiresAt: string
   consumedAt: string | null
   revokedAt: string | null
+  fileDelivery?: FileDeliveryApprovalV1
 }
 
 /**
@@ -71,6 +88,7 @@ export interface ApprovalAuthority {
   keys(prefix: string): string[]
 }
 
+export const MYFISH_FILE_UPLOAD_ACTION = 'myfish.file.upload' as const
 const DEFAULT_TTL_MS = 5 * 60 * 1000
 
 /** Every binding of an approval is required: an empty one would make the approval cover "anything". */
@@ -117,12 +135,16 @@ export class Approvals {
     recipient: string
     manifestDigest: string
     id?: string
+    fileDelivery?: FileDeliveryApprovalV1
   }): ApprovalRequest {
     const createdAt = this.#now()
     const createdAtMs = Date.parse(createdAt)
     if (!Number.isFinite(createdAtMs)) throw new RangeError('now must return a valid ISO date-time')
     if (!Number.isInteger(input.ownerEpoch) || input.ownerEpoch < 1) throw new RangeError('approval ownerEpoch must be a positive integer')
     const id = input.id ?? randomUUID()
+    if (input.fileDelivery !== undefined && (input.action !== MYFISH_FILE_UPLOAD_ACTION || input.fileDelivery.intentId !== id)) {
+      throw new RangeError('file-delivery approval must name its exact Outbox intent')
+    }
     if (this.#read(id) !== undefined) throw new Error(`Approval id already exists: ${id}`)
     const record: StoredApproval = {
       id,
@@ -140,6 +162,8 @@ export class Approvals {
       expiresAt: new Date(createdAtMs + this.#ttlMs).toISOString(),
       consumedAt: null,
       revokedAt: null,
+      ...(input.fileDelivery === undefined ? {} : { fileDelivery: Object.freeze({ ...input.fileDelivery,
+        channel: Object.freeze({ ...input.fileDelivery.channel, address: Object.freeze({ ...input.fileDelivery.channel.address }) }) }) }),
     }
     this.#write(record)
     return this.#public(record)

@@ -43,7 +43,7 @@ it('refuses a file intent once the four-attempt batch budget is spent: reason ke
     const clock = { nowMs: 1_700_000_000_000 }
     const effects = new Effects(store, { claim: () => ({ set() { }, release() { }, get: () => ({ state: 'ready' as const, detail: '' }) }) }, () => clock.nowMs)
     store.tickets.save(ticketOf())
-    const gate = createMyFishFileGate(store)
+    const gate = createMyFishFileGate(store, { ownerId: () => '10001' })
     // The batch's real usage: all four attempts already occupied (failed and unknown outcomes each held a slot).
     store.set('myfish.file-attempts', MYFISH_FILE_ATTEMPT_LIMIT)
     const sends: OutboundMessage[] = []

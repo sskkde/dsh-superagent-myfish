@@ -16,7 +16,7 @@ import { join } from 'node:path'
 import { lockSync } from 'proper-lockfile'
 import {
     executionRefOf, Engine, key, liveTicket, runningAssignment, latestAssignment, latestReport, reasonText, threadKey, DIRECT_MAX_DISPATCHES, DIRECT_MAX_TOOL_MS,
-    type ChannelRef, type EngineForSettings, type OutboundMessage, type ReceiveResult, type RoutePlan, type Ticket, type Trigger, UserError
+    type ChannelRef, type DialogueRoleDeliveryBinding, type EngineForSettings, type OutboundMessage, type ReceiveResult, type RoutePlan, type Ticket, type Trigger, UserError
 } from '../core/index.ts'
 import { allowedSender, policyVersion, settingsPolicy } from '../policy.ts'
 import { SourceRegistry } from '../sources/registry.ts'
@@ -44,7 +44,7 @@ import { HealthBoard } from '../infra/health.ts'
 import { Outbox } from './outbox.ts'
 import { QQ_SOURCE } from '../channel/qq-channel.ts'
 import { Artifacts } from './artifacts.ts'
-import { createMyFishFileGate } from './myfish-file-gate.ts'
+import { consumeMyFishFileApproval, createMyFishFileGate, MYFISH_FILE_MAX_BYTES, myFishFileManifestExecutionCode, myFishFileOriginScopeCode, requestMyFishFileApproval } from './myfish-file-gate.ts'
 import { m34PermitActive } from './m34-run-permit.ts'
 import { bindM34Artifact, bindM34Ticket, createM34Gates, deliveryTargetDigest, parseM34RunPermit } from './m34-run-permit.ts'
 import { Passes } from './passes.ts'
@@ -61,10 +61,10 @@ import { createUserMessage } from '@deepseek-ai/dsh-llm'
 import { z } from 'zod'
 import { validateDialogueFinal, executionStateProjection } from '../core/replies.ts'
 import { AdmissionBarrier, type AdmissionRecord, type AdmissionStore } from '../router/admission.ts'
-import { Approvals } from '../router/approval.ts'
+import { Approvals, MYFISH_FILE_UPLOAD_ACTION, type FileDeliveryApprovalV1 } from '../router/approval.ts'
 import { decide, acceptApproval, type Decision } from '../router/decide.ts'
 import { RoleQueues } from '../router/role-queues.ts'
-import { RoleSessions, type RoleOpenInput, type RoleSnapshot } from '../router/role-sessions.ts'
+import { isRolePromptMaterialManifest, RoleSessions, type RoleOpenInput, type RolePromptMaterialManifest, type RoleSnapshot } from '../router/role-sessions.ts'
 import { computeProfile, digestOf, type ToolProfile } from '../router/tool-profile.ts'
 import { SessionIndex, type IndexEntry } from '../router/session-index.ts'
 import { SourceDependencies } from '../router/source-dependencies.ts'
@@ -185,7 +185,8 @@ export interface RoleSnapshotSource {
         readonly moodRevision: string
         readonly moodAsOf: string | null
         readonly audience: 'group' | 'owner_private' | 'task_private'
-        readonly diary: readonly { readonly at: string; readonly text: string }[]
+        readonly diary: readonly { readonly entry_id: string; readonly at: string; readonly text: string }[]
+        readonly expressionSamples?: readonly { readonly sample_id: string; readonly text: string }[]
         readonly sections: readonly { readonly id: string; readonly text: string }[]
         readonly personaSources?: readonly { readonly ref: { readonly id: string; readonly revision: string; readonly generation: number; readonly audience: 'group' | 'owner_private' | 'task_private'; readonly purpose: string }; readonly owner: string; readonly policy_epoch: number }[]
     }
@@ -449,7 +450,9 @@ export class Runtime extends Service implements SourceHost {
                 settings: () => store.settings(), paused: () => this.paused(), threadContext: trigger => sources.threadContext(trigger),
                 deliver: (id, text) => sessions.prompt(masterId, id, text, 'steer'), candidateCard: candidate => candidateCard(links, candidate)
             })
-            const fileGate = createMyFishFileGate(store)
+            const fileGate = createMyFishFileGate(store, {
+                ownerId: () => runtime.managementOwnerId(), policy: () => runtime.channelPolicySource?.(),
+            })
             const outbox = this.outbox = new Outbox({
                 store, effects, sources, commands, paused: () => this.paused(), m34Gate: m34.outboxGate,
                 // R4/R5: the batch's own bounded owner-private file budget governs artifact delivery. A live M34 permit (the R3
@@ -461,6 +464,7 @@ export class Runtime extends Service implements SourceHost {
                         : fileGate.verifyIntent(intentId, receipt),
                     close: (reason, detail) => m34.outboxGate.close(reason, detail),
                 },
+                validateDialogueDelivery: (binding, message) => this.validateDialogueDelivery(binding, message),
                 artifacts: {
                     prepareDelivery: (manifestId, attemptId, intentId) => {
                         const sealed = this.artifacts
@@ -718,24 +722,35 @@ export class Runtime extends Service implements SourceHost {
             }
             this.sessionIndex = new SessionIndex(entry => this.isEntryAuthorized(entry))
             this.sourceDependencies = new SourceDependencies()
+            const roleInputsBySessionId = new Map<string, RoleOpenInput>()
             const roleHost = {
                 agents: {
                     create: async (options: unknown) => {
                         const input = options as { sessionId: string; agentOptions?: unknown; setup?: unknown }
                         try { return await ctx.agents.create(input as never) as never }
                         catch (error) {
-                            // Role session ids are deterministic (logical session + role + purpose + generation), so they survive a
-                            // host restart: the persisted Session already exists and the registry refuses a second `create` for the
-                            // same identity. Without the resume fallback every recurring logical role session (brain/dialogue of the
-                            // owner's private chat, a group) fails forever after the first restart — the R4 real run's silent `none`
-                            // route. Resume keeps the SAME setup composition (snapshot sections, decorate/profile/guard), and the
-                            // RoleSessions fence/generation keying still isolates revoked scopes by building a NEW id for them.
+                            // A restored transcript is resumable only when a durable item-fingerprint manifest proves
+                            // none of its previously exposed Diary/Expression material was withdrawn.
                             if ((error as { name?: unknown }).name !== 'SessionAlreadyExistsError' && !String(error).includes('already exists')) throw error
+                            const manifest = this.store.get(KV.router.rolePromptMaterials(input.sessionId))
+                            if (!isRolePromptMaterialManifest(manifest)) {
+                                const roleInput = roleInputsBySessionId.get(input.sessionId)
+                                if (roleInput !== undefined) this.fenceRolePromptSession(roleInput.logicalSessionId,
+                                    input.sessionId, 'restored role transcript has no prompt-material manifest')
+                                throw new Error('ROLE_SESSION_PROMPT_MANIFEST_MISSING')
+                            }
                             return await ctx.agents.resume({ resumeSessionId: input.sessionId, agentOptions: input.agentOptions, setup: input.setup } as never) as never
+                        } finally {
+                            roleInputsBySessionId.delete(input.sessionId)
                         }
                     },
                 },
                 snapshot: (input: { role: 'brain' | 'dialogue' | 'worker'; audience: 'group' | 'private' | 'task'; at: string }) => this.roleSnapshot(input),
+                loadPromptMaterialManifest: (agentSessionId: string) => this.store.get(KV.router.rolePromptMaterials(agentSessionId)),
+                savePromptMaterialManifest: (agentSessionId: string, manifest: RolePromptMaterialManifest) =>
+                    this.store.set(KV.router.rolePromptMaterials(agentSessionId), manifest),
+                onPromptMaterialWithdrawal: (logicalSessionId: string, agentSessionId: string, reason: string) =>
+                    this.fenceRolePromptSession(logicalSessionId, agentSessionId, reason),
                 bindPersonaSources: (logicalSessionId: string, sources: NonNullable<RoleSnapshot['personaSources']>) => {
                     try {
                         if (this.personaLearningEnabledSource?.() !== true || !this.channelPolicyHealthy
@@ -768,8 +783,10 @@ export class Runtime extends Service implements SourceHost {
                     }
                 },
                 profile: (input: { role: 'brain' | 'dialogue' | 'worker'; purpose?: string; taskRef?: string }) => this.roleProfile(input),
-                beforeOpen: (sessionId: string, input: { logicalSessionId: string; audience: 'group' | 'private' | 'task'; groupId?: string | null }) =>
-                    this.recordMemoryScope(sessionId, input),
+                beforeOpen: (sessionId: string, input: RoleOpenInput) => {
+                    this.recordMemoryScope(sessionId, input)
+                    roleInputsBySessionId.set(sessionId, input)
+                },
                 decorate: (agentCtx: unknown, _agent: unknown, input: RoleOpenInput) => this.decorateRole(agentCtx, input),
                 scopeLocal: (input: { role: 'brain' | 'dialogue' | 'worker'; purpose?: string; taskRef?: string }) =>
                     input.role === 'brain' ? (input.purpose === 'task-execution' ? [...TASK_TOOLS] : ['brain_decide']) : [],
@@ -1319,8 +1336,56 @@ export class Runtime extends Service implements SourceHost {
         if (entry.audience === 'private') return policy.owner_ids.includes(entry.owner)
         return true
     }
+    /** Outbox submit-time check for a queued Dialogue receipt; only the bound prompt generation may still deliver it. */
+    private validateDialogueDelivery(binding: DialogueRoleDeliveryBinding, message: OutboundMessage): boolean {
+        try {
+            const scope = scopeOfLogical(binding.logicalSessionId)
+            const parsed = scope === undefined ? undefined : parseRevocationScope(scope)
+            if (binding.role !== 'dialogue' || scope === undefined || parsed === undefined
+                || binding.audience !== (parsed.kind === 'group' ? 'group' : 'private')
+                || message.ticketId !== binding.taskRef || message.channel.source !== 'qq'
+                || message.channel.thread !== parsed.thread || message.channel.address.conversation_id !== parsed.thread
+                || message.channel.address.kind !== parsed.kind
+                || this.sessionGeneration(binding.logicalSessionId) !== binding.generation) return false
+            this.admission.assert(scope)
+            this.assertSourcesCurrent(binding.logicalSessionId, binding.generation)
+            const input: RoleOpenInput = {
+                logicalSessionId: binding.logicalSessionId, role: 'dialogue', purpose: binding.purpose,
+                generation: binding.generation, audience: binding.audience,
+                ...(binding.taskRef === undefined ? {} : { taskRef: binding.taskRef }), at: new Date().toISOString(),
+            }
+            return this.roleSessions.validateDelivery(input, binding.agentSessionId)
+        } catch {
+            return false
+        }
+    }
+    /** Persist the generation fence before a Dialogue transcript that saw withdrawn Diary/Expression material can be reused. */
+    private fenceRolePromptSession(logical: string, _agentSessionId: string, reason: string): void {
+        const generation = this.sessionGeneration(logical) + 1
+        try {
+            this.store.set(KV.router.sessionGeneration(logical), generation)
+            try { this.store.delete(KV.router.policyFence(logical)) } catch { /* a successful generation write is authoritative */ }
+        } catch (error) {
+            // Match the existing E03 fail-closed recovery chain: a marker or filesystem sentinel retries the bump on restart.
+            this.roleGenerations.set(logical, generation)
+            this.ctx.logger.warn('dsh-superagent: prompt withdrawal generation persist failed for %s: %s', logical, String(error))
+            try { this.store.set(KV.router.policyFence(logical), { at: new Date().toISOString() }) }
+            catch {
+                try { this.rememberPolicyFenceOnDisk(logical) }
+                catch (sentinelError) {
+                    this.policyFenceUnpersisted = true
+                    this.ctx.logger.warn('dsh-superagent: prompt withdrawal fence sentinel failed for %s: %s', logical, String(sentinelError))
+                    throw new Error(`E03 prompt withdrawal fence could not be persisted for ${logical}; refusing to continue healthy`)
+                }
+            }
+        }
+        this.roleGenerations.set(logical, generation)
+        this.roleSessions.fenceLogicalSession(logical, reason)
+        this.withdrawDraftsFor(logical)
+    }
     /** Refuse a role turn whose consumed sources were revoked while it was composing (tool-call/model-round/send points). */
     private assertSourcesCurrent(logical: string, admittedGeneration: number): void {
+        if (this.policyFenceUnpersisted) throw new Error('ROLE_GENERATION_FENCE_UNPERSISTED')
         if (this.channelPolicySource !== undefined && !this.channelPolicyHealthy) throw new Error('CHANNEL_POLICY_UNAVAILABLE')
         // A revocation always bumps the consumer's durable generation. Comparing the job's admitted generation
         // catches it even after the in-memory dependency refs were cleared; the ref check catches a source that
@@ -1867,6 +1932,10 @@ export class Runtime extends Service implements SourceHost {
         if (core === undefined || !validateMyFishCoreShape(core)) throw new Error('ROLE_SNAPSHOT_SOURCE_MISSING')
         if (input.role === 'worker') throw new Error('ROLE_SNAPSHOT_NOT_FOR_WORKER')
         const snapshot = (core as RoleSnapshotSource).snapshot({ role: input.role, audience: input.audience, at: input.at })
+        const expectedAudience = input.audience === 'group' ? 'group' : input.audience === 'private' ? 'owner_private' : 'task_private'
+        if (snapshot.audience !== expectedAudience) throw new Error('ROLE_SNAPSHOT_AUDIENCE_MISMATCH')
+        if (input.role === 'dialogue' && snapshot.sections.some(section => section.id === 'expression-samples')
+            && !Array.isArray(snapshot.expressionSamples)) throw new Error('ROLE_SNAPSHOT_SOURCE_MISSING')
         const hasPersonaSection = snapshot.sections.some((section) => section.id === 'persona-behavior')
         const personaSources = snapshot.personaSources
         if (personaSources === undefined ? hasPersonaSection : hasPersonaSection !== (personaSources.length > 0)) throw new Error('ROLE_SNAPSHOT_SOURCE_MISSING')
@@ -1887,6 +1956,7 @@ export class Runtime extends Service implements SourceHost {
             // R4: the diary projection reaches only the Dialogue role (Worker never loads it); mood stays null in P0.
             moodAsOf: snapshot.moodAsOf,
             diary: input.role === 'dialogue' ? snapshot.diary : [],
+            expressionSamples: input.role === 'dialogue' ? snapshot.expressionSamples ?? [] : [],
             personaSources: snapshot.personaSources ?? [],
         }
     }
@@ -2267,7 +2337,15 @@ export class Runtime extends Service implements SourceHost {
         if (channel === undefined) return
         const request = this.approvals.get(approval.id)
         let status: 'approved' | 'rejected' | 'invalid' = 'invalid'
-        if (request !== undefined && approval.decision === 'reject') {
+        if (request?.action === MYFISH_FILE_UPLOAD_ACTION) {
+            const fileDecision = this.channelPolicyHealthy ? consumeMyFishFileApproval({
+                store: this.store, approvals: this.approvals, outbox: this.outbox, trigger, approvalId: request.id,
+                decision: approval.decision === 'reject' ? 'reject' : 'approve', ownerId: this.managementOwnerId(),
+                policy: () => this.channelPolicySource?.(),
+            }) : { ok: false as const, code: 'CHANNEL_POLICY_UNAVAILABLE' }
+            status = fileDecision.ok ? fileDecision.status : 'invalid'
+            if (!fileDecision.ok) this.ctx.logger.warn('dsh-superagent: file approval %s not consumed: %s', request.id, fileDecision.code)
+        } else if (request !== undefined && approval.decision === 'reject') {
             this.approvals.revoke(request.id)
             status = 'rejected'
         } else if (request !== undefined) {
@@ -2646,12 +2724,13 @@ export class Runtime extends Service implements SourceHost {
         // Prepare point of the four-barrier (E03): a denied scope or a revoked consumed source never opens a turn.
         this.admission.assert(job.scope)
         this.assertSourcesCurrent(job.logicalSessionId, job.generation)
-        const handle = await this.roleSessions.open({
-            logicalSessionId: job.logicalSessionId, role: 'dialogue', purpose: job.purpose ?? 'chat', generation: this.sessionGeneration(job.logicalSessionId),
+        const roleInput: RoleOpenInput = {
+            logicalSessionId: job.logicalSessionId, role: 'dialogue', purpose: job.purpose ?? 'chat', generation: job.generation,
             audience: job.audience,
             groupId: job.channel?.address?.kind === 'group' ? job.channel.thread : null,
             ...(job.ticketId === undefined ? {} : { taskRef: job.ticketId }), at: new Date().toISOString()
-        })
+        }
+        const handle = await this.roleSessions.open(roleInput)
         this.traceRouter('dialogue-open-done', { logicalSessionId: job.logicalSessionId, agentSessionId: handle.agentSessionId })
         const agent = this.ctx.agents.get(handle.agentSessionId as SessionId)
         if (agent === undefined) throw new Error('DIALOGUE_AGENT_MISSING')
@@ -2679,6 +2758,10 @@ export class Runtime extends Service implements SourceHost {
         // model round, not only at send.
         this.admission.assert(job.scope)
         this.assertSourcesCurrent(job.logicalSessionId, job.generation)
+        // Validate, but do not adopt additions midway through this outer Dialogue turn.
+        this.roleSessions.validateCurrent(roleInput)
+        this.admission.assert(job.scope)
+        this.assertSourcesCurrent(job.logicalSessionId, job.generation)
         if (!checked.ok) {
             reply = await ask('Your previous answer was not acceptable. Reply with one short natural sentence only, no task facts, numbers or commands.', false)
             text = reply.text
@@ -2692,15 +2775,22 @@ export class Runtime extends Service implements SourceHost {
         // The sent text must equal the assistant message exactly: a fallback/template is not an assistant final, so it
         // never becomes an assistant capture binding.
         if (sentMessageId !== null && text !== reply.text) sentMessageId = null
-        // Send point (E03): the barrier and the source watermark are re-checked after composition, immediately
-        // before the Outbox submit.
+        // Send point (E03): revalidate current Diary/Expression authority immediately before Outbox submit without
+        // refreshing this turn's pinned content; a withdrawal fences and drops the already-composed draft.
+        this.admission.assert(job.scope)
+        this.roleSessions.validateCurrent(roleInput)
         this.admission.assert(job.scope)
         this.assertSourcesCurrent(job.logicalSessionId, job.generation)
         const sentChannel = job.channel ?? job.trigger.channel!
         if (sentMessageId !== null) this.recordSentCapture(sentMessageId, job.receiptId, sentChannel, job.kind)
         this.outbox.send({
             id: job.receiptId, channel: sentChannel, text, kind: job.kind,
-            ...(job.ticketId === undefined ? {} : { ticketId: job.ticketId }), ...(job.execution === undefined ? {} : { execution: job.execution })
+            ...(job.ticketId === undefined ? {} : { ticketId: job.ticketId }), ...(job.execution === undefined ? {} : { execution: job.execution }),
+            roleSession: {
+                role: 'dialogue', logicalSessionId: roleInput.logicalSessionId, purpose: roleInput.purpose,
+                generation: roleInput.generation, audience: roleInput.audience,
+                ...(roleInput.taskRef === undefined ? {} : { taskRef: roleInput.taskRef }), agentSessionId: handle.agentSessionId,
+            },
         })
         this.traceRouter('dialogue-sent', { logicalSessionId: job.logicalSessionId, receiptId: job.receiptId, captureBound: sentMessageId !== null })
         // 2026-11-21 real-run fix: the committed canonical owner interaction feeds the bounded diary/sample aggregates.
@@ -2930,18 +3020,83 @@ export class Runtime extends Service implements SourceHost {
             return
         }
         const intentId = key('artifact-delivery', this.artifactDeliveryKey(ticket, info.manifestRevision, info.packageSha256))
-        // M34 单任务许可：封存完成后机器一次绑定交付义务事实（与 Outbox intent/delivery ledger 对账），
-        // 再记唯一 intent；绑定任务本批不排 task_notice 自然通知轮（详案 §5.3）。
+        // Historical M34 remains an isolated branch. A non-M34 R4/R5 file is not placed on the Outbox until a precise
+        // owner-private approval has been consumed; the approval transaction creates this one stable file intent.
         const m34Bound = this.m34BindArtifact(intentId, info, channel)
-        this.outbox.send({
-            id: intentId, channel, text: '', kind: 'notice', ticketId: ticket.id,
-            ...(assignment !== undefined ? { execution: { ticketId: ticket.id, assignmentId: assignment.id, ownerEpoch: ticket.assignments.length } } : {}),
-            artifact: {
-                manifestId: info.manifestId, manifestRevision: info.manifestRevision, packageArtifactId: key('artifact-package', info.manifestId),
-                bytes: info.bytes, packageSha256: info.packageSha256, filename: info.filename, deliveryKey: intentId, noticeKind: 'terminal'
+        if (m34Bound || m34PermitActive(this.store)) {
+            this.outbox.send({
+                id: intentId, channel, text: '', kind: 'notice', ticketId: ticket.id,
+                ...(assignment !== undefined ? { execution: { ticketId: ticket.id, assignmentId: assignment.id, ownerEpoch: ticket.assignments.length } } : {}),
+                artifact: {
+                    manifestId: info.manifestId, manifestRevision: info.manifestRevision, packageArtifactId: key('artifact-package', info.manifestId),
+                    bytes: info.bytes, packageSha256: info.packageSha256, filename: info.filename, deliveryKey: intentId, noticeKind: 'terminal'
+                }
+            })
+            if (!m34Bound) this.enqueueTaskNotice(ticket, channel, info.filename, intentId)
+            return
+        }
+        this.requestArtifactFileApproval(ticket, channel, info, intentId)
+    }
+    /**
+     * R4/R5: show the sealed package metadata in a deterministic owner-private control notice, then wait for the exact
+     * authenticated owner command. The approval and this notice share the existing Store/Outbox; the file itself is not
+     * queued until the approval consumer atomically commits its one Outbox intent.
+     */
+    private requestArtifactFileApproval(ticket: Ticket, channel: ChannelRef, info: {
+        ticketId: string; manifestId: string; manifestRevision: number; filename: string; bytes: number; packageSha256: string
+    }, intentId: string): void {
+        const ownerId = this.managementOwnerId()
+        const policy = this.channelPolicySource?.()
+        const execution = executionRefOf(ticket)
+        const manifest = this.store.get(KV.artifacts.manifest(info.manifestId))
+        const publication = this.store.get(KV.artifacts.publication(info.manifestId))
+        const pkg = this.store.get(KV.artifacts.package(info.manifestId))
+        if (ownerId === '' || !this.channelPolicyHealthy || policy === undefined || !policy.owner_ids.includes(ownerId)
+            || channel.source !== 'qq' || channel.address.kind !== 'private' || channel.thread !== ownerId
+            || channel.address.conversation_id !== ownerId || execution === undefined || myFishFileOriginScopeCode(this.store, ticket.id, policy) !== undefined
+            || this.store.receipts.get(intentId) !== undefined || manifest === undefined || publication?.state !== 'ready' || pkg === undefined
+            || manifest.ticket_id !== ticket.id || manifest.manifest_revision !== info.manifestRevision
+            || myFishFileManifestExecutionCode(this.store, manifest, execution) !== undefined
+            || manifest.manifest_sha256 === '' || (manifest.audience !== 'owner_private' && manifest.audience !== 'task_private')
+            || pkg.package_artifact_id !== key('artifact-package', info.manifestId) || pkg.bytes !== info.bytes || pkg.sha256 !== info.packageSha256
+            || pkg.filename !== info.filename || pkg.bytes <= 0 || pkg.bytes > MYFISH_FILE_MAX_BYTES || !pkg.filename.toLowerCase().endsWith('.md')) {
+            this.traceRouter('file-approval-not-issued', { ticketId: ticket.id, intentId, code: 'FILE_APPROVAL_PRECONDITION_FAILED' })
+            return
+        }
+        const fileDelivery: FileDeliveryApprovalV1 = {
+            intentId, channel: { source: channel.source, thread: channel.thread,
+                address: { conversation_id: channel.address.conversation_id, kind: 'private' } },
+            manifestId: info.manifestId, manifestRevision: info.manifestRevision, packageArtifactId: pkg.package_artifact_id,
+            bytes: pkg.bytes, packageSha256: pkg.sha256, filename: pkg.filename, deliveryKey: intentId, noticeKind: 'terminal',
+        }
+        this.store.atomic(() => {
+            const issued = requestMyFishFileApproval(this.approvals, {
+                ticketId: ticket.id, execution, recipient: ownerId, manifestDigest: manifest.manifest_sha256, fileDelivery,
+            })
+            if (!issued.ok) {
+                this.traceRouter('file-approval-not-issued', { ticketId: ticket.id, intentId, code: issued.code })
+                return
             }
+            const request = issued.request
+            const expiresAtMs = Date.parse(request.expiresAt)
+            if (request.consumedAt !== null || request.revokedAt !== null || !Number.isFinite(expiresAtMs) || expiresAtMs <= Date.now()) return
+            const prompt = [
+                '封存文件待一次性发送批准。批准只作用于以下精确文件、目标、任务所有者和清单；回复“批准 <审批ID>”批准，或“拒绝 <审批ID>”拒绝。',
+                `审批 ID: ${request.id}`,
+                `动作: ${request.action}`,
+                `目标: QQ 私聊 ${ownerId}（owner_private）`,
+                `Ticket: ${ticket.id}`,
+                `ExecutionRef: ${execution.ticketId}/${execution.assignmentId}/${execution.ownerEpoch}`,
+                `文件: ${fileDelivery.filename}`,
+                `字节数: ${fileDelivery.bytes}`,
+                `SHA-256: ${fileDelivery.packageSha256}`,
+                `Manifest: ${fileDelivery.manifestId}@r${fileDelivery.manifestRevision} sha256=${request.manifestDigest}`,
+                `Delivery key: ${fileDelivery.deliveryKey}`,
+                `有效至: ${request.expiresAt}`,
+            ].join('\n')
+            this.outbox.send({ id: key('artifact-file-approval-prompt', intentId), channel: fileDelivery.channel, text: prompt,
+                kind: 'notice', ticketId: ticket.id, execution })
         })
-        if (!m34Bound) this.enqueueTaskNotice(ticket, channel, info.filename, intentId)
     }
     /**
      * M34（详案 §5.3）：许可已认领且该票是绑定票时，原子绑定 trigger→ticket（一次）。返回是否发生了

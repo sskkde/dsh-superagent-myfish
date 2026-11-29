@@ -1,6 +1,6 @@
 /** Reliable outbound message delivery backed by persistent receipts and retried reply effects. */
 import { createHash } from 'node:crypto'
-import { latestAssignment, runningAssignment, type OutboundMessage, type Outbox as OutboxPort, type ReplyStatus } from '../core/index.ts'
+import { latestAssignment, runningAssignment, type DialogueRoleDeliveryBinding, type OutboundMessage, type Outbox as OutboxPort, type ReplyStatus } from '../core/index.ts'
 import type { Commands } from '../infra/commands.ts'
 import { checkedImText } from '../infra/text.ts'
 import type { SourceRegistry } from '../sources/registry.ts'
@@ -12,6 +12,16 @@ import type { Store } from './store.ts'
 
 const addressKey = (channel: OutboundMessage['channel']): string => `${channel.source}:${channel.address.kind}:${channel.address.conversation_id}`
 const toTaskChannel = (channel: OutboundMessage['channel'], task: OutboundMessage['channel']): boolean => addressKey(channel) === addressKey(task)
+
+function isDialogueRoleBinding(value: unknown): value is DialogueRoleDeliveryBinding {
+  if (typeof value !== 'object' || value === null) return false
+  const binding = value as Partial<DialogueRoleDeliveryBinding>
+  return binding.role === 'dialogue' && typeof binding.logicalSessionId === 'string' && binding.logicalSessionId !== ''
+    && typeof binding.purpose === 'string' && binding.purpose !== '' && Number.isSafeInteger(binding.generation) && binding.generation! >= 1
+    && (binding.audience === 'group' || binding.audience === 'private' || binding.audience === 'task')
+    && typeof binding.agentSessionId === 'string' && binding.agentSessionId !== ''
+    && (binding.taskRef === undefined || (typeof binding.taskRef === 'string' && binding.taskRef !== ''))
+}
 /** The initial bounded retry total for one artifact intent (R3 §3.4): only provably-not-submitted attempts consume it. */
 export const MAX_ARTIFACT_ATTEMPTS = 2
 
@@ -40,6 +50,8 @@ export interface OutboxHost {
   readonly m34Gate?: M34OutboxGate
   /** R4/R5 文件门：本批 owner-private 文件预算（≤4 次 attempt、单个 ≤64 KiB Markdown、单 intent 单次）。 */
   readonly artifactGate?: M34OutboxGate
+  /** Live gate for newly bound Dialogue receipts, re-read immediately before transport; unflagged legacy intents bypass it. */
+  readonly validateDialogueDelivery?: (binding: DialogueRoleDeliveryBinding, message: OutboundMessage) => boolean
   readonly commands: Commands
   paused(): boolean
 }
@@ -191,6 +203,21 @@ export class Outbox implements OutboxPort {
     // attention message may not.
     return ticket.ended !== undefined && receipt.kind !== 'reply' && receipt.kind !== 'notice'
   }
+  private dialogueDeliveryAllowed(receipt: OutboundMessage): boolean {
+    if (receipt.roleSession === undefined) return true
+    if (!isDialogueRoleBinding(receipt.roleSession)) return false
+    try { return this.host.validateDialogueDelivery?.(receipt.roleSession, receipt) === true } catch { return false }
+  }
+  private dropDialogueReceipt(receipt: import('./store.ts').Receipt, attemptId?: string, staged?: SealedDeliveryRefV1): void {
+    if (staged !== undefined) this.host.artifacts?.releaseStage(staged.stagingId)
+    this.host.store.atomic(() => {
+      if (attemptId !== undefined) {
+        this.host.store.deliveries.resolveAttempt(receipt.id, attemptId, 'not_submitted', undefined, 'DIALOGUE_MATERIAL_WITHDRAWN')
+        this.host.store.deliveries.settle(receipt.id, 'failed', false)
+      }
+      this.host.store.receipts.settle(receipt, 'channelIgnored')
+    })
+  }
   private async deliver(id: string): Promise<void> {
     const { store, sources, commands } = this.host
     const receipt = store.receipts.get(id)
@@ -283,11 +310,30 @@ export class Outbox implements OutboxPort {
           if (m34 !== undefined) { m34.close('attempt_consumed', `STAGE_FAILED: ${String(error).slice(0, 150)}`); return }
           throw new Later(`Staging failed; retrying: ${String(error).slice(0, 200)}`)
         }
+        // Do not let an ArtifactPort substitution or stale stage cross the approval boundary. The concrete ArtifactPort
+        // re-hashes sealed bytes; this equality check also binds its returned ref to the already-approved Outbox receipt.
+        if (this.host.artifactGate !== undefined && (staged.manifestId !== payload.manifestId
+          || staged.packageArtifactId !== payload.packageArtifactId || staged.bytes !== payload.bytes
+          || staged.packageSha256 !== payload.packageSha256 || staged.filename !== payload.filename || payload.deliveryKey !== id)) {
+          const reason = 'STAGED_FILE_BINDING_MISMATCH'
+          store.atomic(() => {
+            store.deliveries.resolveAttempt(id, attemptId!, 'not_submitted', undefined, reason)
+            store.deliveries.settle(id, 'failed', false)
+          })
+          artifacts.releaseStage(staged.stagingId)
+          if (m34 !== undefined) m34.close('gate_refused', reason)
+          return
+        }
       }
       let sent: 'waiting' | 'sent' | 'gone' | 'unknown' | { status: 'sent' | 'gone' | 'unknown'; confirmation?: { level: string; channel_message_id?: string }; file_id?: string }
       try {
         // R3 §3.4: the durable `may_have_submitted` write happens immediately before the external submit — from here on
         // a crash or timeout conservatively means unknown, whatever the local code believes it "had time to do".
+        if (receipt.roleSession !== undefined && (!this.dialogueDeliveryAllowed(receipt)
+          || store.receipts.get(id)?.status !== 'pending')) {
+          this.dropDialogueReceipt(receipt, attemptId, staged)
+          return
+        }
         store.atomic(() => store.deliveries.maySubmit(id, attemptId!))
         sent = await sources.send(receipt, commands, staged === undefined ? undefined : { path: staged.stagingPath, bytes: staged.bytes, sha256: staged.packageSha256 })
       } catch (error) {
@@ -353,6 +399,11 @@ export class Outbox implements OutboxPort {
       // R3 §3.4: a file never rides a legacy fire-and-forget path — without the durable attempt ledger it is refused
       // before any submit, and the artifact stays sealed.
       store.atomic(() => store.deliveries.settle(id, 'failed', false))
+      return
+    }
+    if (receipt.roleSession !== undefined && (!this.dialogueDeliveryAllowed(receipt)
+      || store.receipts.get(id)?.status !== 'pending')) {
+      this.dropDialogueReceipt(receipt)
       return
     }
     const sent = await sources.send(receipt, commands)

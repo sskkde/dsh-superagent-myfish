@@ -6,6 +6,7 @@ import type { PromptVersion } from './app/prompts.ts'
 import type { SettingsVersion } from './app/store.ts'
 import type { SettingsSave } from './policy.ts'
 import type { Retry } from './sources/github.ts'
+import type { RolePromptMaterialManifest } from './router/role-sessions.ts'
 
 /** Key of a KV record whose value has type `V`; a plain string represents an untyped key. */
 export type Key<V> = string & { readonly __value?: V }
@@ -58,6 +59,8 @@ export const KV = {
   router: { admission: family<import('./router/admission.ts').AdmissionRecord, [scope: string]>('router-admission:'),
     /** E03 revocation chain: the persisted Session generation per logical role session; a swap is written BEFORE the next open so a restart never reuses a polluted transcript. */
     sessionGeneration: family<number, [logicalSession: string]>('router-session-generation:'),
+    /** Content-free Diary/Expression fingerprints ever exposed to one exact role transcript; used to fence stale restores. */
+    rolePromptMaterials: family<RolePromptMaterialManifest, [agentSession: string]>('router-role-prompt-materials:'),
     /** E03: the last trusted channel-policy snapshot (owner/group grants) observed from the host accessor; a removal revokes by diff. */
     channelPolicy: record<{ owner_ids: string[]; allowed_groups: string[] }>('router-channel-policy'),
     /** E03: durable source tombstone/watermark. A slice at or below this generation is never served, indexed or re-added, including after restart. */

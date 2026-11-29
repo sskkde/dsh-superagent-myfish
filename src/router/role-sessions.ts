@@ -12,11 +12,19 @@ export interface RoleSnapshot {
     readonly moodRevision: string
     readonly sections: readonly { readonly id: string; readonly text: string }[]
     /** R4: Dialogue-only diary projection (Worker/Brain never carry it); absent until the core provides one. */
-    readonly diary?: readonly { readonly at: string; readonly text: string }[]
+    readonly diary?: readonly { readonly entry_id: string; readonly at: string; readonly text: string }[]
+    /** Item-level Dialogue projection used for fresh pinning and withdrawal checks; never rendered as metadata. */
+    readonly expressionSamples?: readonly { readonly sample_id: string; readonly text: string }[]
     /** R4: mood stays `null` while P1 mood is off; a value would mean the mood engine shipped. */
     readonly moodAsOf?: string | null
     /** Internal provenance-only dependencies for E03 fencing; never rendered into a prompt section. */
     readonly personaSources?: readonly { readonly ref: { readonly id: string; readonly revision: string; readonly generation: number; readonly audience: 'group' | 'owner_private' | 'task_private'; readonly purpose: string }; readonly owner: string; readonly policy_epoch: number }[]
+}
+
+export interface RolePromptMaterialManifest {
+    readonly schema_version: 1
+    /** SHA-256 fingerprints only; prompt text and source identifiers are deliberately not persisted here. */
+    readonly fingerprints: readonly string[]
 }
 
 export interface RoleOpenInput {
@@ -49,6 +57,11 @@ export interface RoleSessionHost {
     snapshot(input: { role: RoleName; audience: 'group' | 'private' | 'task'; at: string }): RoleSnapshot
     /** Bind active Persona provenance to the consumer generation; metadata only, never prompt text. */
     bindPersonaSources?(logicalSessionId: string, sources: NonNullable<RoleSnapshot['personaSources']>): boolean | void
+    /** Durable, content-free record of Diary/Expression items ever exposed to this transcript. */
+    loadPromptMaterialManifest?(agentSessionId: string): RolePromptMaterialManifest | undefined
+    savePromptMaterialManifest?(agentSessionId: string, manifest: RolePromptMaterialManifest): void
+    /** Persist a generation bump before refusing a transcript whose previously exposed material disappeared. */
+    onPromptMaterialWithdrawal?(logicalSessionId: string, agentSessionId: string, reason: string): void
     /**
      * The tool profile of ONE session, chosen from its trusted purpose (R3 §3.1): a Brain decision turn and a Brain
      * task-execution round share the role but never the surface. `undefined` means the host installs its own (already
@@ -106,6 +119,10 @@ interface RoleRecord {
     handle: RoleHandle
     /** Mutable only between serialized outer role turns; the callback reads this fixed persona projection per assembly. */
     personaPin: { revision: string; text: string; sourceValid: boolean }
+    diaryPin: { text: string }
+    expressionPin: { text: string }
+    /** Union of all item fingerprints exposed in this generation, including before process restart. */
+    promptMaterialFingerprints: string[]
     disposeAgent?: () => Promise<void> | void
     disposers: (() => void)[]
     fenceReason?: string
@@ -130,6 +147,64 @@ function personaBehaviorText(snapshot: RoleSnapshot): string {
 function personaBehaviorOrder(snapshot: RoleSnapshot): number {
     const before = snapshot.sections.findIndex((section) => section.id === 'diary' || section.id === 'expression-samples')
     return before < 0 ? snapshot.sections.length : Math.max(0, before - 0.5)
+}
+
+export function isRolePromptMaterialManifest(value: unknown): value is RolePromptMaterialManifest {
+    if (typeof value !== 'object' || value === null) return false
+    const manifest = value as Partial<RolePromptMaterialManifest>
+    return manifest.schema_version === 1 && Array.isArray(manifest.fingerprints)
+        && manifest.fingerprints.length <= 712 && manifest.fingerprints.every(item => typeof item === 'string' && /^[0-9a-f]{64}$/u.test(item))
+}
+
+function promptMaterialFingerprints(snapshot: RoleSnapshot): readonly string[] {
+    const diary = snapshot.diary ?? []
+    const expressions = snapshot.expressionSamples ?? []
+    if (!Array.isArray(diary) || diary.some(item => typeof item?.entry_id !== 'string' || item.entry_id === ''
+        || typeof item?.at !== 'string' || typeof item?.text !== 'string')) throw new Error('ROLE_SNAPSHOT_DIARY_INVALID')
+    if (!Array.isArray(expressions) || expressions.some(item => typeof item?.sample_id !== 'string' || item.sample_id === ''
+        || typeof item?.text !== 'string')) throw new Error('ROLE_SNAPSHOT_EXPRESSION_INVALID')
+    if (snapshot.sections.some(section => section.id === 'diary') && snapshot.diary === undefined) {
+        throw new Error('ROLE_SNAPSHOT_DIARY_PROJECTION_MISSING')
+    }
+    if (snapshot.sections.some(section => section.id === 'expression-samples') && snapshot.expressionSamples === undefined) {
+        throw new Error('ROLE_SNAPSHOT_EXPRESSION_PROJECTION_MISSING')
+    }
+    return Object.freeze([...new Set([
+        ...diary.map(item => digest(['diary-entry', item.entry_id])),
+        ...expressions.map(item => digest(['expression-sample', item.sample_id])),
+    ])].sort())
+}
+
+function unionFingerprints(...sets: readonly (readonly string[])[]): readonly string[] {
+    const fingerprints = [...new Set(sets.flatMap(set => [...set]))].sort()
+    if (fingerprints.length > 712) throw new Error('ROLE_PROMPT_MATERIAL_LIMIT')
+    return Object.freeze(fingerprints)
+}
+
+function hasWithdrawnMaterial(previous: readonly string[], current: readonly string[]): boolean {
+    const visible = new Set(current)
+    return previous.some(fingerprint => !visible.has(fingerprint))
+}
+
+function sectionText(snapshot: RoleSnapshot, id: 'diary' | 'expression-samples', items: readonly string[]): string {
+    if (items.length === 0) return ''
+    const section = snapshot.sections.find(candidate => candidate.id === id)
+    if (section === undefined) throw new Error(`ROLE_SNAPSHOT_${id === 'diary' ? 'DIARY' : 'EXPRESSION'}_SECTION_MISSING`)
+    const heading = section.text.split('\n· ')[0]
+    const rendered = id === 'diary'
+        ? (snapshot.diary ?? []).map(entry => `· [${entry.at}] ${entry.text}`)
+        : (snapshot.expressionSamples ?? []).map(sample => `· ${sample.text}`)
+    if (rendered.length !== items.length) throw new Error('ROLE_SNAPSHOT_PROMPT_PROJECTION_MISMATCH')
+    return `${heading}\n${rendered.join('\n')}`
+}
+
+function dynamicSectionOrder(snapshot: RoleSnapshot, id: 'diary' | 'expression-samples'): number {
+    const section = snapshot.sections.findIndex(candidate => candidate.id === id)
+    if (section >= 0) return section
+    const diaryState = snapshot.sections.findIndex(candidate => candidate.id === 'diary-state')
+    if (id === 'diary') return diaryState >= 0 ? diaryState + 1 : snapshot.sections.length
+    const diary = snapshot.sections.findIndex(candidate => candidate.id === 'diary')
+    return diary >= 0 ? diary + 1 : (diaryState >= 0 ? diaryState + 2 : snapshot.sections.length + 1)
 }
 
 function releaseAll(disposers: (() => void)[]): void {
@@ -167,9 +242,10 @@ export class RoleSessions {
     async open(input: RoleOpenInput): Promise<RoleHandle> {
         const key = roleKey(input)
         if (this.#fenced.has(key)) throw new Error('ROLE_SESSION_FENCED')
-        // Pin a fresh immutable snapshot before every serialized outer turn. Only a published Persona revision refreshes
-        // the scoped dynamic section; Diary/content changes do not fork or replace the existing role transcript.
+        // A new immutable snapshot is selected before every serialized outer turn. Diary and Expression stay in the same
+        // generation on additions, but removing any previously exposed item fences the transcript before it can be reused.
         const snapshot = this.#host.snapshot({ role: input.role, audience: input.audience, at: input.at })
+        const currentFingerprints = promptMaterialFingerprints(snapshot)
         const hasPersonaText = snapshot.sections.some((section) => section.id === 'persona-behavior')
         const personaSources = snapshot.personaSources
         const sourceValid = personaSources === undefined
@@ -178,10 +254,18 @@ export class RoleSessions {
         const existing = this.#records.get(key)
         if (existing) {
             if (existing.handle.fenced) throw new Error('ROLE_SESSION_FENCED')
-            if (existing.personaPin.revision !== snapshot.personaRevision || existing.personaPin.sourceValid !== sourceValid) {
-                existing.personaPin.revision = snapshot.personaRevision
-                existing.personaPin.sourceValid = sourceValid
-                existing.personaPin.text = sourceValid ? personaBehaviorText(snapshot) : ''
+            if (hasWithdrawnMaterial(existing.promptMaterialFingerprints, currentFingerprints)) {
+                this.#withdrawPromptMaterial(input, existing.handle.agentSessionId, key)
+            }
+            const fingerprints = unionFingerprints(existing.promptMaterialFingerprints, currentFingerprints)
+            this.#persistPromptMaterialManifest(existing.handle.agentSessionId, fingerprints)
+            existing.promptMaterialFingerprints = [...fingerprints]
+            existing.diaryPin.text = sectionText(snapshot, 'diary', (snapshot.diary ?? []).map(entry => entry.text))
+            existing.expressionPin.text = sectionText(snapshot, 'expression-samples', (snapshot.expressionSamples ?? []).map(sample => sample.text))
+            existing.personaPin.revision = snapshot.personaRevision
+            existing.personaPin.sourceValid = sourceValid
+            existing.personaPin.text = sourceValid ? personaBehaviorText(snapshot) : ''
+            if (existing.handle.snapshotRevision !== snapshot.revision || existing.handle.personaRevision !== snapshot.personaRevision) {
                 existing.handle = Object.freeze({ ...existing.handle, snapshotRevision: snapshot.revision, personaRevision: snapshot.personaRevision })
             }
             return existing.handle
@@ -189,18 +273,75 @@ export class RoleSessions {
         const pending = this.#opening.get(key)
         if (pending) {
             await pending
-            // The first open may have waited for host setup. Recheck both the revision and source policy now.
+            // The first open may have waited for host setup. Recheck the snapshot and its withdrawal fence now.
             return this.open(input)
         }
-        const opening = Promise.resolve().then(() => this.#create(input, key, snapshot, sourceValid))
+        const agentSessionId = this.#idFactory(input)
+        if (!agentSessionId) throw new Error('ROLE_AGENT_SESSION_ID_EMPTY')
+        const manifest = this.#host.loadPromptMaterialManifest?.(agentSessionId)
+        if (manifest !== undefined && !isRolePromptMaterialManifest(manifest)) {
+            this.#withdrawPromptMaterial(input, agentSessionId, key, 'invalid prompt-material manifest')
+        }
+        const priorFingerprints = manifest?.fingerprints ?? Object.freeze([])
+        if (hasWithdrawnMaterial(priorFingerprints, currentFingerprints)) {
+            this.#withdrawPromptMaterial(input, agentSessionId, key)
+        }
+        const fingerprints = unionFingerprints(priorFingerprints, currentFingerprints)
+        const opening = Promise.resolve().then(() => this.#create(input, key, snapshot, sourceValid, agentSessionId, fingerprints))
         this.#opening.set(key, opening)
         try {
             const opened = await opening
             if (this.#fenced.has(key)) throw new Error('ROLE_SESSION_FENCED')
-            return opened.personaRevision === snapshot.personaRevision ? opened : this.open(input)
+            return opened.snapshotRevision === snapshot.revision ? opened : this.open(input)
         } finally {
             if (this.#opening.get(key) === opening) this.#opening.delete(key)
         }
+    }
+
+    /** Validate the current in-flight outer turn without adopting additions or mutating its prompt pins. */
+    validateCurrent(input: RoleOpenInput): void {
+        const key = roleKey(input)
+        if (this.#fenced.has(key)) throw new Error('ROLE_SESSION_FENCED')
+        const record = this.#records.get(key)
+        if (record === undefined || record.handle.fenced) throw new Error('ROLE_SESSION_FENCED')
+        const snapshot = this.#host.snapshot({ role: input.role, audience: input.audience, at: this.#now() })
+        const currentFingerprints = promptMaterialFingerprints(snapshot)
+        if (hasWithdrawnMaterial(record.promptMaterialFingerprints, currentFingerprints)) {
+            this.#withdrawPromptMaterial(input, record.handle.agentSessionId, key)
+        }
+    }
+
+    /** Dispatch-time check for a queued Dialogue receipt; restores use the durable manifest without resuming old history. */
+    validateDelivery(input: RoleOpenInput, agentSessionId: string): boolean {
+        if (input.role !== 'dialogue' || !agentSessionId || this.#idFactory(input) !== agentSessionId) return false
+        const key = roleKey(input)
+        if (this.#fenced.has(key)) return false
+        const record = this.#records.get(key)
+        let exposedFingerprints: readonly string[]
+        if (record !== undefined) {
+            if (record.handle.fenced || record.handle.agentSessionId !== agentSessionId) return false
+            exposedFingerprints = record.promptMaterialFingerprints
+        } else {
+            const manifest = this.#host.loadPromptMaterialManifest?.(agentSessionId)
+            if (!isRolePromptMaterialManifest(manifest)) return false
+            exposedFingerprints = manifest.fingerprints
+        }
+        const snapshot = this.#host.snapshot({ role: input.role, audience: input.audience, at: this.#now() })
+        if (hasWithdrawnMaterial(exposedFingerprints, promptMaterialFingerprints(snapshot))) {
+            this.#withdrawPromptMaterial(input, agentSessionId, key)
+        }
+        return true
+    }
+
+    #persistPromptMaterialManifest(agentSessionId: string, fingerprints: readonly string[]): void {
+        this.#host.savePromptMaterialManifest?.(agentSessionId, Object.freeze({ schema_version: 1, fingerprints: Object.freeze([...fingerprints]) }))
+    }
+
+    #withdrawPromptMaterial(input: RoleOpenInput, agentSessionId: string, key: string, reason = 'Diary/Expression prompt material withdrawn'): never {
+        this.#fenced.set(key, reason)
+        this.fenceLogicalSession(input.logicalSessionId, reason)
+        this.#host.onPromptMaterialWithdrawal?.(input.logicalSessionId, agentSessionId, reason)
+        throw new Error('ROLE_PROMPT_MATERIAL_WITHDRAWN')
     }
 
     current(key: string): RoleHandle | undefined {
@@ -264,17 +405,35 @@ export class RoleSessions {
         return Object.freeze([...this.#records.keys()])
     }
 
-    async #create(input: RoleOpenInput, key: string, snapshot: RoleSnapshot, sourceValid: boolean): Promise<RoleHandle> {
+    async #create(input: RoleOpenInput, key: string, snapshot: RoleSnapshot, sourceValid: boolean, agentSessionId: string,
+        initialFingerprints: readonly string[]): Promise<RoleHandle> {
         const profile = this.#host.profile({ role: input.role, purpose: input.purpose, taskRef: input.taskRef })
-        const agentSessionId = this.#idFactory(input)
-        if (!agentSessionId) throw new Error('ROLE_AGENT_SESSION_ID_EMPTY')
         const disposers: (() => void)[] = []
         const personaPin = { revision: snapshot.personaRevision, text: sourceValid ? personaBehaviorText(snapshot) : '', sourceValid }
-        const pinnedBehavior = (): string => {
-            // An active Agent must not assemble another request on a generation fenced by source revocation.
+        const diaryPin = { text: sectionText(snapshot, 'diary', (snapshot.diary ?? []).map(entry => entry.text)) }
+        const expressionPin = { text: sectionText(snapshot, 'expression-samples', (snapshot.expressionSamples ?? []).map(sample => sample.text)) }
+        let materialFingerprints: readonly string[] = Object.freeze([...initialFingerprints])
+        const pinned = (pin: { text: string }): (() => string) => () => {
             if (this.#fenced.has(key)) throw new Error('ROLE_SESSION_FENCED')
-            return personaPin.text
+            return pin.text
         }
+        const refreshPromptProjection = (id: 'diary' | 'expression-samples'): string => {
+            if (this.#fenced.has(key)) throw new Error('ROLE_SESSION_FENCED')
+            // Prompt providers run at model assembly time: re-read here as well as at open/send barriers, so a
+            // withdrawal between RoleSessions.open() and assembly cannot enter the model request.
+            const live = this.#host.snapshot({ role: input.role, audience: input.audience, at: this.#now() })
+            const liveFingerprints = promptMaterialFingerprints(live)
+            const exposedFingerprints = this.#records.get(key)?.promptMaterialFingerprints ?? materialFingerprints
+            if (hasWithdrawnMaterial(exposedFingerprints, liveFingerprints)) {
+                this.#withdrawPromptMaterial(input, agentSessionId, key)
+            }
+            // The live read is a withdrawal guard only. The provider returns the snapshot already pinned for this outer
+            // turn; additions become visible at the next RoleSessions.open(), never halfway through an assembled turn.
+            return id === 'diary' ? diaryPin.text : expressionPin.text
+        }
+        const pinnedBehavior = pinned(personaPin)
+        const pinnedDiary = (): string => refreshPromptProjection('diary')
+        const pinnedExpression = (): string => refreshPromptProjection('expression-samples')
         let setupReady = false
         const expected = {
             // 没有 Router 提供的"本次操作参数摘录"时，退回会话身份摘要会让每次真实调用都被拒（fail closed 的正确方向），
@@ -287,6 +446,8 @@ export class RoleSessions {
             const agentCtx = rawAgentCtx as RoleAgentContext
             try {
                 let personaSectionRegistered = false
+                let diarySectionRegistered = false
+                let expressionSectionRegistered = false
                 snapshot.sections.forEach((section, index) => {
                     if (section.id === 'persona-behavior') {
                         personaSectionRegistered = true
@@ -294,6 +455,22 @@ export class RoleSessions {
                             name: `dsh-role-${input.role}-persona-behavior`,
                             order: index,
                             text: pinnedBehavior,
+                            interpolate: false,
+                        }))
+                    } else if (input.role === 'dialogue' && section.id === 'diary') {
+                        diarySectionRegistered = true
+                        disposers.push(agentCtx.systemPrompt.section({
+                            name: `dsh-role-${input.role}-diary`,
+                            order: index,
+                            text: pinnedDiary,
+                            interpolate: false,
+                        }))
+                    } else if (input.role === 'dialogue' && section.id === 'expression-samples') {
+                        expressionSectionRegistered = true
+                        disposers.push(agentCtx.systemPrompt.section({
+                            name: `dsh-role-${input.role}-expression-samples`,
+                            order: index,
+                            text: pinnedExpression,
                             interpolate: false,
                         }))
                     } else {
@@ -313,6 +490,18 @@ export class RoleSessions {
                         order: personaBehaviorOrder(snapshot),
                         text: pinnedBehavior,
                         interpolate: false,
+                    }))
+                }
+                if (input.role === 'dialogue' && !diarySectionRegistered) {
+                    disposers.push(agentCtx.systemPrompt.section({
+                        name: `dsh-role-${input.role}-diary`, order: dynamicSectionOrder(snapshot, 'diary'),
+                        text: pinnedDiary, interpolate: false,
+                    }))
+                }
+                if (input.role === 'dialogue' && !expressionSectionRegistered) {
+                    disposers.push(agentCtx.systemPrompt.section({
+                        name: `dsh-role-${input.role}-expression-samples`, order: dynamicSectionOrder(snapshot, 'expression-samples'),
+                        text: pinnedExpression, interpolate: false,
                     }))
                 }
                 // 宿主自己的产品装修（现有 Prompt/工具面）先装，再由 profile 的 restrict/guard 收窄。
@@ -358,6 +547,8 @@ export class RoleSessions {
             })
             if (!setupReady) throw new Error('ROLE_SETUP_NOT_COMPLETED')
             if (this.#fenced.has(key)) throw new Error('ROLE_SESSION_FENCED')
+            const manifest = Object.freeze({ schema_version: 1 as const, fingerprints: Object.freeze([...materialFingerprints]) })
+            this.#host.savePromptMaterialManifest?.(agentSessionId, manifest)
             const handle: RoleHandle = Object.freeze({
                 key,
                 role: input.role,
@@ -368,7 +559,9 @@ export class RoleSessions {
                 agentSessionId,
                 fenced: false,
             })
-            this.#records.set(key, { handle, personaPin, ...(created.dispose ? { disposeAgent: created.dispose } : {}), disposers })
+            this.#records.set(key, { handle, personaPin, diaryPin, expressionPin,
+                promptMaterialFingerprints: [...materialFingerprints],
+                ...(created.dispose ? { disposeAgent: created.dispose } : {}), disposers })
             return handle
         } catch (error) {
             releaseAllQuietly(disposers)

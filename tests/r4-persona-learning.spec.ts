@@ -182,7 +182,9 @@ describe('R4 pinned Persona prompt section', () => {
       source_refs: [{ id: 'diary-only-source', revision: 'evt-diary-only-source', generation: 0, audience: 'owner_private', purpose: 'interaction' }],
       audience: 'owner_private', parent_entry_ids: [], layer: 'entry',
     })
-    expect(await roles.open({ ...input, at: '2026-11-20T07:00:00.000Z' })).toBe(first)
+    const diaryOnlyRefresh = await roles.open({ ...input, at: '2026-11-20T07:00:00.000Z' })
+    expect(diaryOnlyRefresh.agentSessionId).toBe(first.agentSessionId)
+    expect(diaryOnlyRefresh.generation).toBe(first.generation)
     expect(createCount).toBe(1)
     expect(personaProvider()).toBe(firstTurnText)
 

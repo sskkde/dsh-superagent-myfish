@@ -96,8 +96,18 @@ export interface ArtifactPayload {
  * message was composed under (R1 §7.2): the sender re-checks it against the live ledger before dispatching, so an intent
  * queued by a superseded Assignment is never sent.
  */
+export interface DialogueRoleDeliveryBinding {
+  /** Trusted scope and generation of the Dialogue transcript that composed this one outbound message. */
+  readonly role: 'dialogue'
+  readonly logicalSessionId: string
+  readonly purpose: string
+  readonly generation: number
+  readonly audience: 'group' | 'private' | 'task'
+  readonly taskRef?: string
+  readonly agentSessionId: string
+}
 export interface OutboundMessage { id: string; channel: ChannelRef; text: string; kind: 'acknowledgement' | 'reply' | 'notice'; ticketId?: string;
-  execution?: ExecutionRef; artifact?: ArtifactPayload }
+  execution?: ExecutionRef; artifact?: ArtifactPayload; /** Present only for a fresh Dialogue-composed receipt; legacy unbound intents retain their behavior. */ roleSession?: DialogueRoleDeliveryBinding }
 /** A queued message waits (`pending`), went out (`sent`), or was dropped because its conversation can never receive it (`dropped`). */
 export type ReplyStatus = 'pending' | 'sent' | 'dropped'
 /** The messages queued for Channels; the Engine queues them inside its commands, and a sender delivers them later. */
