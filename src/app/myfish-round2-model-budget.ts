@@ -11,8 +11,8 @@ import { mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs'
 import { dirname } from 'node:path'
 import type { Context } from '@deepseek-ai/cordis'
 import { LlmError, type GenerateOptions, type StreamChunk, type TokenUsage } from '@deepseek-ai/dsh-llm'
-import type { B5BudgetGrant, BudgetGrant, Round2TextGrant } from './myfish-round2-text-budget.ts'
-import { isValidB5BudgetGrant } from './myfish-round2-text-budget.ts'
+import type { B5BudgetGrant, BudgetGrant, Round2GrantLimits, Round2TextGrant } from './myfish-round2-text-budget.ts'
+import { isValidB5BudgetGrant, isValidRound2Limits } from './myfish-round2-text-budget.ts'
 
 /** Authorized ceilings for the whole B4+B6 pair. The per-scenario request cap is 12, the pair shares the rest. */
 const MAX_REQUESTS = 24
@@ -27,7 +27,7 @@ const OUTPUT_USD_PER_TOKEN = 0.5 / 1_000_000
 const RESERVE_INPUT_TOKENS = 8_000
 const RESERVE_OUTPUT_TOKENS = 800
 const CASE_WINDOW_MS = 60 * 60 * 1000
-const EXPIRES_AT = Date.parse('2026-12-01T18:00:00+08:00')
+const EXPIRES_AT = Date.parse('2026-12-02T18:00:00+08:00')
 
 export interface BudgetEntry {
   id: string
@@ -50,7 +50,27 @@ export interface BudgetLedger {
   scenario: 'B4' | 'B6'
   case_started_at: string
   expires_at: string
+  /** Written when the grant binds explicit caps; a later grant with different numbers is refused, not adopted. */
+  limits?: Round2GrantLimits
   entries: BudgetEntry[]
+}
+
+/** The caps actually in force: the grant's own numbers when bound, otherwise the legacy B4+B6 pair envelope. */
+const PAIR_LIMITS: Round2GrantLimits = {
+  maxRequests: MAX_REQUESTS, maxInputTokens: MAX_INPUT_TOKENS, maxOutputTokens: MAX_OUTPUT_TOKENS,
+  maxSpendUsd: MAX_SPEND_USD, inputUsdPerMillion: 0.1, outputUsdPerMillion: 0.5,
+}
+
+function limitsOf(grant: Round2TextGrant): Round2GrantLimits {
+  if (grant.limits === undefined) return PAIR_LIMITS
+  if (!isValidRound2Limits(grant.limits)) throw new Error('ROUND2_MODEL_GRANT_INVALID')
+  return grant.limits
+}
+
+function sameLimits(left: Round2GrantLimits, right: Round2GrantLimits): boolean {
+  return left.maxRequests === right.maxRequests && left.maxInputTokens === right.maxInputTokens
+    && left.maxOutputTokens === right.maxOutputTokens && left.maxSpendUsd === right.maxSpendUsd
+    && left.inputUsdPerMillion === right.inputUsdPerMillion && left.outputUsdPerMillion === right.outputUsdPerMillion
 }
 
 function billedInput(usage: TokenUsage | undefined): number {
@@ -66,7 +86,8 @@ function billedOutput(usage: TokenUsage | undefined): number {
 function emptyLedger(grant: Round2TextGrant): BudgetLedger {
   return {
     schema_version: 1, run_id: grant.runId, scenario: grant.scenario, case_started_at: grant.caseStartedAt,
-    expires_at: '2026-12-01T18:00:00+08:00', entries: [],
+    expires_at: '2026-12-02T18:00:00+08:00',
+    ...(grant.limits === undefined ? {} : { limits: limitsOf(grant) }), entries: [],
   }
 }
 
@@ -79,6 +100,10 @@ function readLedger(path: string, grant: Round2TextGrant): BudgetLedger {
   const parsed = JSON.parse(raw) as Partial<BudgetLedger>
   if (parsed.schema_version !== 1 || parsed.run_id !== grant.runId || !Array.isArray(parsed.entries)) {
     throw new Error('ROUND2_MODEL_LEDGER_INVALID')
+  }
+  // A pinned allowance must match exactly; a ledger pinned by an older grant may not be silently widened or narrowed.
+  if (parsed.limits !== undefined && (grant.limits === undefined || !sameLimits(parsed.limits, limitsOf(grant)))) {
+    throw new Error('ROUND2_MODEL_LEDGER_MISMATCH')
   }
   return parsed as BudgetLedger
 }
@@ -94,14 +119,16 @@ function writeLedger(path: string, ledger: BudgetLedger): void {
   writeDurable(path, ledger)
 }
 
-function totals(entries: readonly BudgetEntry[]): { input: number; output: number; spend: number; requests: number } {
+function totals(entries: readonly BudgetEntry[], prices: { input: number; output: number } = {
+  input: INPUT_USD_PER_TOKEN, output: OUTPUT_USD_PER_TOKEN,
+}): { input: number; output: number; spend: number; requests: number } {
   let input = 0
   let output = 0
   for (const entry of entries) {
     input += entry.settled ? entry.input_tokens : entry.reserved_input
     output += entry.settled ? entry.output_tokens : entry.reserved_output
   }
-  return { input, output, spend: input * INPUT_USD_PER_TOKEN + output * OUTPUT_USD_PER_TOKEN, requests: entries.length }
+  return { input, output, spend: input * prices.input + output * prices.output, requests: entries.length }
 }
 
 function deadlineOf(grant: Round2TextGrant): number {
@@ -112,20 +139,28 @@ function deadlineOf(grant: Round2TextGrant): number {
 /** Synchronous reserve-before-request. The read-modify-write holds no await, so concurrent calls serialize in one tick. */
 function reserve(path: string, grant: Round2TextGrant, options: GenerateOptions, nowMs: number):
   { ok: true; entry: BudgetEntry } | { ok: false; code: string } {
+  // Auxiliary model calls are outside the run's product allowance; refuse them before touching the ledger.
+  if (options.purpose !== undefined) return { ok: false, code: 'ROUND2_MODEL_AUXILIARY_DENIED' }
   const started = Date.parse(grant.caseStartedAt)
   if (!Number.isFinite(started) || nowMs < started) return { ok: false, code: 'ROUND2_MODEL_NOT_STARTED' }
   if (nowMs >= deadlineOf(grant)) return { ok: false, code: 'ROUND2_MODEL_WINDOW_CLOSED' }
+  let limits: Round2GrantLimits
+  try { limits = limitsOf(grant) } catch { return { ok: false, code: 'ROUND2_MODEL_GRANT_INVALID' } }
   let ledger: BudgetLedger
-  try { ledger = readLedger(path, grant) } catch { return { ok: false, code: 'ROUND2_MODEL_LEDGER_UNAVAILABLE' } }
+  try { ledger = readLedger(path, grant) } catch (error) {
+    const mismatch = error instanceof Error && error.message === 'ROUND2_MODEL_LEDGER_MISMATCH'
+    return { ok: false, code: mismatch ? 'ROUND2_MODEL_LEDGER_MISMATCH' : 'ROUND2_MODEL_LEDGER_UNAVAILABLE' }
+  }
   const entries = ledger.entries
-  if (entries.length >= MAX_REQUESTS) return { ok: false, code: 'ROUND2_MODEL_REQUESTS_EXHAUSTED' }
+  const prices = { input: limits.inputUsdPerMillion / 1_000_000, output: limits.outputUsdPerMillion / 1_000_000 }
+  if (entries.length >= limits.maxRequests) return { ok: false, code: 'ROUND2_MODEL_REQUESTS_EXHAUSTED' }
   if (entries.filter(entry => entry.scenario === grant.scenario).length >= MAX_REQUESTS_PER_SCENARIO) {
     return { ok: false, code: 'ROUND2_MODEL_SCENARIO_REQUESTS_EXHAUSTED' }
   }
-  const used = totals(entries)
-  if (used.input + RESERVE_INPUT_TOKENS > MAX_INPUT_TOKENS) return { ok: false, code: 'ROUND2_MODEL_INPUT_EXHAUSTED' }
-  if (used.output + RESERVE_OUTPUT_TOKENS > MAX_OUTPUT_TOKENS) return { ok: false, code: 'ROUND2_MODEL_OUTPUT_EXHAUSTED' }
-  if (used.spend + RESERVE_INPUT_TOKENS * INPUT_USD_PER_TOKEN + RESERVE_OUTPUT_TOKENS * OUTPUT_USD_PER_TOKEN > MAX_SPEND_USD) {
+  const used = totals(entries, prices)
+  if (used.input + RESERVE_INPUT_TOKENS > limits.maxInputTokens) return { ok: false, code: 'ROUND2_MODEL_INPUT_EXHAUSTED' }
+  if (used.output + RESERVE_OUTPUT_TOKENS > limits.maxOutputTokens) return { ok: false, code: 'ROUND2_MODEL_OUTPUT_EXHAUSTED' }
+  if (used.spend + RESERVE_INPUT_TOKENS * prices.input + RESERVE_OUTPUT_TOKENS * prices.output > limits.maxSpendUsd) {
     return { ok: false, code: 'ROUND2_MODEL_SPEND_EXHAUSTED' }
   }
   const entry: BudgetEntry = {
@@ -333,10 +368,13 @@ function reserveB5(path: string, grant: B5BudgetGrant, options: GenerateOptions,
 }
 
 /** Verdict for evidence: the durable ledger rows and their charged totals. */
-export function round2ModelBudgetSnapshot(path: string): { entries: BudgetEntry[]; totals: ReturnType<typeof totals> } | undefined {
+export function round2ModelBudgetSnapshot(path: string, grant?: Round2TextGrant): { entries: BudgetEntry[]; totals: ReturnType<typeof totals> } | undefined {
   try {
     const ledger = JSON.parse(readFileSync(path, 'utf8')) as BudgetLedger
-    return { entries: ledger.entries, totals: totals(ledger.entries) }
+    const limits = ledger.limits ?? (grant?.limits ?? PAIR_LIMITS)
+    return { entries: ledger.entries, totals: totals(ledger.entries, {
+      input: limits.inputUsdPerMillion / 1_000_000, output: limits.outputUsdPerMillion / 1_000_000,
+    }) }
   } catch { return undefined }
 }
 

@@ -89,10 +89,12 @@ import {
 import { randomUUID } from 'node:crypto'
 
 
-/** Dispatch budget of one role turn (R2 §8.3): at most two real dispatches per logical session. The wall-time budget
- * must cover real model round trips inside the turn (a decision turn can wait on the provider for each step), so it
- * matches the Eval's own timeout bound instead of a sub-second local assumption; a turn that exceeds it fails closed. */
-const ROLE_MAX_DISPATCHES = 2
+/** Dispatch budget of one role turn (R2 §8.3): at most four real dispatches per logical session and decision turn.
+ * Refused calls reserve too, so two malformed tool calls would otherwise leave no room to correct them inside the turn;
+ * four keeps one retry pair while still bounding a runaway loop. The wall-time budget must cover real model round trips
+ * inside the turn (a decision turn can wait on the provider for each step), so it matches the Eval's own timeout bound
+ * instead of a sub-second local assumption; a turn that exceeds it fails closed. */
+const ROLE_MAX_DISPATCHES = 4
 const ROLE_MAX_ELAPSED_MS = 120_000
 /** R4 real-run diagnosability: a role turn whose driver never reaches quiescence (a wedged `whenIdle`) is cancelled
  * after this bound so the role's serial tail (`roleTail`) can never stall every later turn of that session silently. */

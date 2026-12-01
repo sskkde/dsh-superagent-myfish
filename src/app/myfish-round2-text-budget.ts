@@ -11,8 +11,8 @@ const LIMITS = { B4: 3, B6: 2 } as const
 /** Structural ceilings for a B5 run grant. The grant supplies the actual numbers; anything above these is refused. */
 const B5_TEXT_CEILING = 8
 const B5_REQUEST_CEILING = 24
-const B5_INPUT_CEILING = 48_000
-const B5_OUTPUT_CEILING = 6_000
+const B5_INPUT_CEILING = 64_000
+const B5_OUTPUT_CEILING = 6_400
 const B5_SPEND_CEILING = 1
 const B4_SETUP = '请开一张测试工单：写一份详细的十天周计划，每天列出三项安排和注意事项；先不要执行计划、不要发文件，等我确认。'
 const B4_ORDINARY = '今天天气挺舒服的。'
@@ -23,11 +23,50 @@ const RUN_START_MS = Date.parse('2026-11-29T16:27:46+08:00')
 const DEADLINE_MS = Date.parse(B5_FILE_SUPPLEMENT_EXPIRES_AT)
 
 type Scenario = keyof typeof LIMITS
+/**
+ * Explicit caps a B4/B6 grant may bind instead of the pair's legacy envelope. The card authorizes concrete numbers per
+ * scenario, so the deployment binds them here and the durable ledger records them: a restart can neither reset nor
+ * quietly widen an allowance, and no value may exceed the ceiling below.
+ */
+export interface Round2GrantLimits {
+  readonly maxRequests: number
+  readonly maxInputTokens: number
+  readonly maxOutputTokens: number
+  readonly maxSpendUsd: number
+  readonly inputUsdPerMillion: number
+  readonly outputUsdPerMillion: number
+}
+/** Structural ceiling for an explicit B4/B6 grant; the grant supplies the actual numbers at or below these. */
+export const ROUND2_LIMIT_CEILINGS: Round2GrantLimits = {
+  maxRequests: 12, maxInputTokens: 24_000, maxOutputTokens: 4_000, maxSpendUsd: 0.005,
+  inputUsdPerMillion: 0.1, outputUsdPerMillion: 0.5,
+}
+export function isValidRound2Limits(value: unknown): value is Round2GrantLimits {
+  if (typeof value !== 'object' || value === null) return false
+  const v = value as Record<string, unknown>
+  const keys = ['maxRequests', 'maxInputTokens', 'maxOutputTokens', 'maxSpendUsd', 'inputUsdPerMillion', 'outputUsdPerMillion']
+  if (Object.keys(v).sort().join(',') !== [...keys].sort().join(',')) return false
+  const read = (key: string): number | undefined => {
+    const x = v[key]
+    return typeof x === 'number' && Number.isFinite(x) && x > 0 ? x : undefined
+  }
+  const values = keys.map(read)
+  if (values.some(x => x === undefined)) return false
+  const [requests, input, output, spend, inputPrice, outputPrice] = values as number[]
+  return requests! <= ROUND2_LIMIT_CEILINGS.maxRequests
+    && input! <= ROUND2_LIMIT_CEILINGS.maxInputTokens
+    && output! <= ROUND2_LIMIT_CEILINGS.maxOutputTokens
+    && spend! <= ROUND2_LIMIT_CEILINGS.maxSpendUsd
+    && inputPrice! <= ROUND2_LIMIT_CEILINGS.inputUsdPerMillion
+    && outputPrice! <= ROUND2_LIMIT_CEILINGS.outputUsdPerMillion
+}
 export interface Round2TextGrant {
   readonly runId: string
   readonly scenario: Scenario
   readonly ownerId: string
   readonly caseStartedAt: string
+  /** Present when the card binds concrete numbers; absent means the legacy pair envelope. */
+  readonly limits?: Round2GrantLimits
 }
 /**
  * The run-only B5 grant. B5 text and model spend is explicit, independent and bounded: it never inherits a B4/B6

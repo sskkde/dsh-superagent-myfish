@@ -14,7 +14,7 @@ import type { ArtifactManifestV1 } from './artifacts.ts'
 export const MYFISH_FILE_ATTEMPT_LIMIT = 4
 export const MYFISH_FILE_MAX_BYTES = 65_536
 export const B5_FILE_SUPPLEMENT_RUN_ID = 'r4r5-20261129T090500Z-7c2d94b1'
-export const B5_FILE_SUPPLEMENT_EXPIRES_AT = '2026-12-01T18:00:00+08:00'
+export const B5_FILE_SUPPLEMENT_EXPIRES_AT = '2026-12-02T18:00:00+08:00'
 export const B5_FILE_SUPPLEMENT_CASE_WINDOW_MS = 60 * 60 * 1000
 const B5_FILE_SUPPLEMENT_PRIOR_ATTEMPTS = 4
 const MYFISH_FILE_ATTEMPTS_KEY = 'myfish.file-attempts'

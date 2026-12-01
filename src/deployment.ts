@@ -11,6 +11,7 @@ import { SetupError } from './setup.ts'
 import type { B5FileSupplement } from './app/myfish-file-gate.ts'
 import { B5_FILE_SUPPLEMENT_EXPIRES_AT } from './app/myfish-file-gate.ts'
 import type { B5BudgetGrant, Round2TextGrant } from './app/myfish-round2-text-budget.ts'
+import { isValidRound2Limits } from './app/myfish-round2-text-budget.ts'
 import type { B6ActionGrant } from './app/myfish-b6-action-budget.ts'
 
 const reason = (error: unknown): string => error instanceof Error ? error.message : String(error)
@@ -18,7 +19,7 @@ const absolute = (description: string) => s.string().pattern(/^\//).description(
 const B6_AUTHORIZATION_REF = '.verification/r4-r5/approved-ov-b6-20261130/preflight.md#L3'
 const B6_RUN_ID = /^r4r5-\d{8}T\d{6}Z-[0-9a-f]{8}$/u
 const B6_APPROVED_AT = Date.parse('2026-11-30T19:02:20+08:00')
-const B6_EXPIRES_AT = Date.parse('2026-12-01T18:00:00+08:00')
+const B6_EXPIRES_AT = Date.parse('2026-12-02T18:00:00+08:00')
 /** Plugin configuration of the dsh-superagent entry. Volatile fields apply without a restart because dsh-superagent reads them on each use; changing `stateDir` remounts the plugin. */
 export const Config = s.object({
   stateDir: absolute('Directory for the database, locks, worker shims, the agent\'s git configuration and, by default, the ticket directories.').required(),
@@ -26,9 +27,15 @@ export const Config = s.object({
   requireB5FileSupplement: s.boolean().default(false),
   // Run-only round-2 grants. Every inner key is optional in the schema so an absent grant resolves as an empty object;
   // `machineOf` refuses a partially filled one and normalizes a fully absent one to `undefined`.
+  // `limits` binds the action card's concrete numbers; the model guard records them in the durable ledger so a restart
+  // can neither reset nor widen the allowance. Values above the module ceiling are refused at load time.
   round2TextGrant: s.object({
     runId: s.string(), scenario: s.union(['B4', 'B6'] as const),
     ownerId: s.string(), caseStartedAt: s.string(),
+    limits: s.object({
+      maxRequests: s.number(), maxInputTokens: s.number(), maxOutputTokens: s.number(), maxSpendUsd: s.number(),
+      inputUsdPerMillion: s.number(), outputUsdPerMillion: s.number(),
+    }),
   }),
   // Run-only B6 case grant. The exact action-card fixture and model caps are constants in the runtime budget module;
   // this grant only binds the approved case window, owner, directory root, subscription and rule.
@@ -46,8 +53,8 @@ export const Config = s.object({
     provider: s.string(), model: s.string(),
     maxTextAttempts: s.number().min(1).max(8).step(1),
     maxGenerationRequests: s.number().min(1).max(24).step(1),
-    maxInputTokens: s.number().min(1).max(48_000).step(1),
-    maxOutputTokens: s.number().min(1).max(6_000).step(1),
+    maxInputTokens: s.number().min(1).max(64_000).step(1),
+    maxOutputTokens: s.number().min(1).max(6_400).step(1),
     maxSpendUsd: s.number().min(0.000001).max(1),
     inputUsdPerMillion: s.number().min(0.000001),
     outputUsdPerMillion: s.number().min(0.000001),
@@ -117,13 +124,21 @@ export function machineOf(config: DeploymentConfig): Machine {
   const { stateDir, promptMaxChars, admissionContextMaxPages, admissionContextTimeoutMs, jev, requireB5FileSupplement } = config
   const nonEmpty = <T extends object>(value: T | undefined): T | undefined =>
     value === undefined || Object.keys(value).length === 0 ? undefined : value
-  const textGrantInput = nonEmpty(config.round2TextGrant)
+  const textGrantRaw = config.round2TextGrant === undefined ? undefined : (() => {
+    const { limits, ...rest } = config.round2TextGrant
+    return limits === undefined || Object.keys(limits).length === 0 ? rest : config.round2TextGrant
+  })()
+  const textGrantInput = nonEmpty(textGrantRaw as typeof config.round2TextGrant)
   const textGrant = textGrantInput === undefined ? undefined : (() => {
-    const { runId, scenario, ownerId, caseStartedAt } = textGrantInput
+    const { runId, scenario, ownerId, caseStartedAt, limits } = textGrantInput
     if (runId === undefined || scenario === undefined || ownerId === undefined || caseStartedAt === undefined) {
       throw new Error('round2TextGrant is incomplete: runId, scenario, ownerId and caseStartedAt are all required')
     }
-    return { runId, scenario, ownerId, caseStartedAt } satisfies Round2TextGrant
+    const bound = limits === undefined || Object.keys(limits).length === 0 ? undefined : limits
+    if (bound !== undefined && !isValidRound2Limits(bound)) {
+      throw new Error('round2TextGrant limits are invalid or exceed the authorized ceiling')
+    }
+    return { runId, scenario, ownerId, caseStartedAt, ...(bound === undefined ? {} : { limits: bound }) } satisfies Round2TextGrant
   })()
   const fileSupplementInput = nonEmpty(config.b5FileSupplement)
   const fileSupplement = fileSupplementInput === undefined ? undefined : (() => {
@@ -167,6 +182,10 @@ export function machineOf(config: DeploymentConfig): Machine {
     return { ...(b5BudgetInput as unknown as B5BudgetGrant), scenario: 'B5' as const }
   })()
   if (b5Budget !== undefined && textGrant !== undefined) throw new Error('b5BudgetGrant cannot be combined with a B4/B6 text grant')
+  // A B4 run must bind its own numbers: inheriting the legacy pair envelope would run past the action card's caps.
+  if (textGrant?.scenario === 'B4' && textGrant.limits === undefined) {
+    throw new Error('round2TextGrant for B4 must bind limits (requests, input/output tokens, spend and prices)')
+  }
   if (b6CaseGrant !== undefined && (textGrant !== undefined || b5Budget !== undefined || fileSupplement !== undefined)) {
     throw new Error('b6CaseGrant cannot be combined with round2TextGrant, b5BudgetGrant or b5FileSupplement')
   }

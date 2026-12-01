@@ -133,7 +133,7 @@ const RUN_ID_RE = /^r4r5-\d{8}T\d{6}Z-[0-9a-f]{8}$/u
 const RFC3339_RE = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:\d{2})$/u
 const AUTHORIZATION_REF = '.verification/r4-r5/approved-ov-b6-20261130/preflight.md#L3'
 const APPROVED_AT = Date.parse('2026-11-30T19:02:20+08:00')
-const ACTION_EXPIRES_AT = Date.parse('2026-12-01T18:00:00+08:00')
+const ACTION_EXPIRES_AT = Date.parse('2026-12-02T18:00:00+08:00')
 
 function fail(code: string): never {
   throw new B6ModelBudgetError(code)

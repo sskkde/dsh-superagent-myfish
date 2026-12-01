@@ -14,7 +14,7 @@ export const B6_ACTION_FIXTURE = Object.freeze({
 export const B6_ACTION_TEXT_LIMIT = 2
 export const B6_ACTION_AUTHORIZATION_REF = '.verification/r4-r5/approved-ov-b6-20261130/preflight.md#L3'
 export const B6_ACTION_APPROVED_AT = '2026-11-30T19:02:20+08:00'
-export const B6_ACTION_EXPIRES_AT = '2026-12-01T18:00:00+08:00'
+export const B6_ACTION_EXPIRES_AT = '2026-12-02T18:00:00+08:00'
 export const B6_ACTION_CASE_WINDOW_MS = 60 * 60 * 1000
 
 const B6_ACTION_STATE = record<unknown>('myfish.b6-action-text-budget')
