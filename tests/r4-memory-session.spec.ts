@@ -17,7 +17,7 @@ interface ProjectedSnapshot {
   diaryRevision: string
   moodRevision: string
   moodAsOf: string | null
-  diary: readonly { at: string; text: string }[]
+  diary: readonly { entry_id: string; at: string; text: string }[]
   sections: readonly { id: string; text: string }[]
 }
 

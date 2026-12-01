@@ -28,7 +28,7 @@ import type { SetupProblem } from '../setup.ts'
 import { DshExecutor, sourceTrigger, ticketOfSession, triggerMessage } from '../executor/dsh.ts'
 import { ticketCard } from './cards.ts'
 import { MasterAssessor } from './assessment.ts'
-import { adjustBrainDecision, shouldDeliverReportAsText } from './intent.ts'
+import { adjustBrainDecision, environmentReportText, ENVIRONMENT_QUEUE_TEXT, shouldDeliverReportAsText } from './intent.ts'
 import { KV } from '../kv.ts'
 import { Store } from './store.ts'
 import { evalsHealth } from './views/overview.ts'
@@ -44,7 +44,10 @@ import { HealthBoard } from '../infra/health.ts'
 import { Outbox } from './outbox.ts'
 import { QQ_SOURCE } from '../channel/qq-channel.ts'
 import { Artifacts } from './artifacts.ts'
-import { consumeMyFishFileApproval, createMyFishFileGate, MYFISH_FILE_MAX_BYTES, myFishFileManifestExecutionCode, myFishFileOriginScopeCode, requestMyFishFileApproval } from './myfish-file-gate.ts'
+import { consumeMyFishFileApproval, createMyFishFileGate, hasB5FileSupplementMarker, MYFISH_FILE_MAX_BYTES, myFishFileManifestExecutionCode, myFishFileOriginScopeCode, requestMyFishFileApproval } from './myfish-file-gate.ts'
+import { createRound2TextReservation, hasRound2TextBudgetMarker } from './myfish-round2-text-budget.ts'
+import { bindB6ActionTicket, claimB6ActionEvent, createB6ActionTextReservation, type B6ActionGrant, type B6ActionOwnerAuthority } from './myfish-b6-action-budget.ts'
+import type { B6ModelBudget } from './myfish-b6-model-budget.ts'
 import { m34PermitActive } from './m34-run-permit.ts'
 import { bindM34Artifact, bindM34Ticket, createM34Gates, deliveryTargetDigest, parseM34RunPermit } from './m34-run-permit.ts'
 import { Passes } from './passes.ts'
@@ -74,7 +77,7 @@ import { createJevAdapter, jevRequestFields, type JevAdapterOptions } from '../r
 import { JEV_DEADLINE_MS_DEFAULT, type JevAudit, type JevSignalPort, type JevTransport } from '../router/jev-port.ts'
 import { JEVAUDIT_MAX_ENTRIES, JevPersistedAudit, type JevAuditRecord } from '../router/jev-persisted-audit.ts'
 import { createConfiguredJevNeoHorseTransport } from '../router/jev-neohorse.ts'
-import { createMyFishMemoryAuthority, MYFISH_POLICY_SCOPE, type AuthorityMaintenanceSource, type AuthorityMemoryScope, type MaintenanceSourceRef, type MaintenanceView, type MyFishMemoryAuthority } from '../router/myfish-memory-authority.ts'
+import { createMyFishMemoryAuthority, MYFISH_POLICY_SCOPE, type AuthorityMaintenanceSessionScope, type AuthorityMaintenanceSource, type AuthorityMemoryScope, type AuthorityProvenanceSource, type MaintenanceSourceRef, type MaintenanceView, type MaintenanceWithdrawal, type MyFishMemoryAuthority } from '../router/myfish-memory-authority.ts'
 import type { EnvironmentRuleView } from './views/myfish.ts'
 import {
     MYFISH_TEST_DIRECTORY,
@@ -143,6 +146,34 @@ function isRuntimeSourceMeta(value: unknown, id: string): value is RuntimeSource
         && (value.groupId === null || isBoundedIdentity(value.groupId, 256))
         && isBoundedIdentity(value.revision, 256)
         && Number.isSafeInteger(value.generation) && (value.generation as number) >= 1
+        && isBoundedIdentity(value.at, 64)
+}
+
+function isProvenanceSourceRow(value: unknown): value is ProvenanceSourceRow {
+    if (!hasExactObjectKeys(value, ['source_id', 'revision', 'generation', 'registered_at'])) return false
+    return isBoundedIdentity(value.source_id, CANONICAL_SOURCE_ID_MAX_LENGTH)
+        && isBoundedIdentity(value.revision, 256)
+        && Number.isSafeInteger(value.generation) && (value.generation as number) >= 1
+        && isBoundedIdentity(value.registered_at, 64)
+}
+
+function isScopeProvenanceRow(value: unknown, scopeId: string): value is ScopeProvenanceRow {
+    if (!hasExactObjectKeys(value, ['schema_version', 'scope_id', 'owner_id', 'active', 'updated_at'])) return false
+    if (value.schema_version !== 1 || value.scope_id !== scopeId || !isBoundedIdentity(value.owner_id, 128)
+        || !isBoundedIdentity(value.updated_at, 64) || !Array.isArray(value.active)
+        || value.active.length === 0 || value.active.length > MEMORY_PROVENANCE_WINDOW) return false
+    if (!value.active.every(entry => isProvenanceSourceRow(entry))) return false
+    const ids = new Set<string>()
+    for (const entry of value.active) {
+        if (ids.has(entry.source_id)) return false
+        ids.add(entry.source_id)
+    }
+    return true
+}
+
+function isScopeWithdrawalRow(value: unknown, scopeId: string): value is ScopeWithdrawalRow {
+    if (!hasExactObjectKeys(value, ['schema_version', 'owner_id', 'scope_id', 'at'])) return false
+    return value.schema_version === 1 && value.scope_id === scopeId && isBoundedIdentity(value.owner_id, 128)
         && isBoundedIdentity(value.at, 64)
 }
 
@@ -263,6 +294,13 @@ interface MemoryScopeRow {
     /** Trusted audience scope used for a current revocation check; null for owner-private. */
     readonly scope_id: string | null
     readonly opened_at: string
+    /**
+     * Strict-mode provenance only (`maintenanceScopeInputs`): the logical role session and the exact generation the
+     * Agent Session was opened at. Optional so every pre-existing row still satisfies the upstream `memoryScopeRow`
+     * contract; a row without the link fails closed in strict mode and nowhere else.
+     */
+    readonly logical_session_id?: string
+    readonly generation?: number
 }
 interface RuntimeSourceMeta {
     readonly id: string
@@ -273,10 +311,45 @@ interface RuntimeSourceMeta {
     readonly generation: number
     readonly at: string
 }
+/**
+ * One entry of the strict-v2 active provenance window. It is written only after the canonical source was verified
+ * (same trigger/receive/capture/receipt chain as sourceMeta), so a pruned capture binding later does not erase the
+ * fact that this exact revision/generation was verified. It never overrides a tombstone.
+ */
+interface ProvenanceSourceRow {
+    readonly source_id: string
+    readonly revision: string
+    readonly generation: number
+    readonly registered_at: string
+}
+/** Durable bounded window of verified canonical sources for one audience scope. */
+interface ScopeProvenanceRow {
+    readonly schema_version: 1
+    readonly scope_id: string
+    readonly owner_id: string
+    readonly active: readonly ProvenanceSourceRow[]
+    readonly updated_at: string
+}
+/** Durable proof that an entire audience scope was revoked, with the owner that held it at revocation time. */
+interface ScopeWithdrawalRow {
+    readonly schema_version: 1
+    readonly owner_id: string
+    readonly scope_id: string
+    readonly at: string
+}
 const CAPTURE_INBOUND_PREFIX = 'myfish:capture:inbound:'
 const CAPTURE_SENT_PREFIX = 'myfish:capture:sent:'
 const CAPTURE_DIALOGUE_PREFIX = 'myfish:capture:dialogue:'
 const MEMORY_SCOPE_PREFIX = 'myfish:memory:scope:'
+/**
+ * R4/R5 long-term source lifecycle (strict v2 only): a bounded active window of already-verified canonical sources
+ * per audience scope, plus durable records of provably revoked scopes. These are small metadata rows; they never
+ * replace sourceMeta/tombstones and are never consulted by the legacy strict v1 provider.
+ */
+const MEMORY_PROVENANCE_PREFIX = 'myfish:memory:provenance:'
+const MEMORY_SCOPE_WITHDRAWAL_PREFIX = 'myfish:memory:withdrawal:scope:'
+/** Active window size. Overflow is normal recycling (dropped from the window only), never a revocation. */
+const MEMORY_PROVENANCE_WINDOW = 32
 const CANONICAL_INBOUND_SOURCE_PREFIX = 'myfish:inbound:'
 const CANONICAL_SENT_SOURCE_PREFIX = 'myfish:sent:'
 const CANONICAL_SOURCE_ID_MAX_LENGTH = 256
@@ -371,7 +444,11 @@ export class Runtime extends Service implements SourceHost {
     private readonly taskSessions = new Map<string, string>()
     /** A6: the reverse of `taskSessions` — the ticket whose task round runs in one agent session, for usage settlement. */
     private readonly taskTicketsByAgent = new Map<string, string>()
-    constructor(ctx: Context, readonly machine: Machine, restart: () => void) {
+    // Programmatic fixture seam only: production plugin setup passes it only from an explicit run-only b6CaseGrant.
+    constructor(ctx: Context, readonly machine: Machine, restart: () => void,
+        private readonly b6Isolation?: Readonly<{
+            grant: B6ActionGrant; now: () => number; real?: boolean; openModelRound?: boolean; modelBudget?: B6ModelBudget
+        }>) {
         super(ctx, 'orchestrator')
         const runtime = this
         // Lock the state directory before opening the database so another process cannot migrate or write concurrently.
@@ -452,19 +529,35 @@ export class Runtime extends Service implements SourceHost {
             })
             const fileGate = createMyFishFileGate(store, {
                 ownerId: () => runtime.managementOwnerId(), policy: () => runtime.channelPolicySource?.(),
+                ...(machine.requireB5FileSupplement ? { requireSupplement: true } : {}),
+                ...(machine.b5FileSupplement === undefined ? {} : { supplement: machine.b5FileSupplement }),
             })
+            const b5FilesOnly = () => machine.requireB5FileSupplement === true || hasB5FileSupplementMarker(store)
+            const historicalTextGate = machine.b5BudgetGrant !== undefined || machine.round2TextGrant !== undefined || hasRound2TextBudgetMarker(store)
+            if (b6Isolation !== undefined && (historicalTextGate || b5FilesOnly() || m34PermitActive(store))) {
+                throw new Error('B6_ISOLATION_EXISTING_BUDGET_CONFLICT')
+            }
+            const reserveTextAttempt = b6Isolation !== undefined
+                ? createB6ActionTextReservation(store, b6Isolation.grant, runtime.b6OwnerAuthority(), b6Isolation.now)
+                : historicalTextGate ? createRound2TextReservation(store, machine.b5BudgetGrant ?? machine.round2TextGrant,
+                    () => runtime.managementOwnerId()) : undefined
             const outbox = this.outbox = new Outbox({
                 store, effects, sources, commands, paused: () => this.paused(), m34Gate: m34.outboxGate,
                 // R4/R5: the batch's own bounded owner-private file budget governs artifact delivery. A live M34 permit (the R3
                 // batch's armed/claimed single-task authorization) still takes precedence for its own bound intent; a closed or
                 // absent one never gates a new run's intents again.
                 artifactGate: {
-                    verifyIntent: (intentId, receipt) => m34PermitActive(store)
-                        ? m34.outboxGate.verifyIntent(intentId, receipt)
-                        : fileGate.verifyIntent(intentId, receipt),
-                    close: (reason, detail) => m34.outboxGate.close(reason, detail),
+                    verifyIntent: (intentId, receipt) => {
+                        if (b6Isolation !== undefined) return { ok: false, code: 'B6_ISOLATION_FILES_DENIED' }
+                        if (!m34PermitActive(store)) return fileGate.verifyIntent(intentId, receipt)
+                        if (b5FilesOnly()) return { ok: false, code: 'B5_FILE_SUPPLEMENT_M34_CONFLICT' }
+                        return m34.outboxGate.verifyIntent(intentId, receipt)
+                    },
+                    close: (reason, detail) => { if (!b5FilesOnly()) m34.outboxGate.close(reason, detail) },
                 },
                 validateDialogueDelivery: (binding, message) => this.validateDialogueDelivery(binding, message),
+                ...(reserveTextAttempt === undefined ? {} : { reserveTextAttempt }),
+                ...(b6Isolation === undefined ? {} : { requireDurableDelivery: true }),
                 artifacts: {
                     prepareDelivery: (manifestId, attemptId, intentId) => {
                         const sealed = this.artifacts
@@ -541,7 +634,8 @@ export class Runtime extends Service implements SourceHost {
                         runtime.enqueueTicketTerminal(ended.id, pullEndNotices(ended, request, setup.deployment.repository))
                     }
                     // R2 §8.2: an acknowledgement is natural expression, so it is composed by the Dialogue role from a closed notice,
-                    // not by the deciding model and not by a mechanical template.
+                    // not by the deciding model and not by a mechanical template — except the non-human test-directory event,
+                    // whose queue acknowledgement is the deterministic text (`enqueueTicketAck`).
                     if (event.type === 'ticket.created') {
                         const ticket = store.tickets.get(event.data.ticketId)
                         const origin = ticket === undefined ? undefined : store.triggers.get(ticket.origin.triggerId)
@@ -564,7 +658,8 @@ export class Runtime extends Service implements SourceHost {
                         }
                         // M34 单任务许可：原 Engine 创建 Ticket 后在这里一次绑定票号；绑定任务本批不排 ack
                         // 自然通知轮（详案 §5.3——只要文件，不要通知，外发文本恒 0）。
-                        if (!runtime.m34ClaimTicket(event.data.ticketId)) runtime.enqueueTicketAck(event.data.ticketId)
+                        // The isolated B6 intake emits ACK itself only after the ticket is durably bound to the claim.
+                        if (b6Isolation === undefined && !runtime.m34ClaimTicket(event.data.ticketId)) runtime.enqueueTicketAck(event.data.ticketId)
                     }
                     // R3 §3.2: an executor document reported with a Report is sealed by the fixed-code publisher effect after the
                     // report transaction commits — never by a model round and never by an arbitrary write tool.
@@ -651,6 +746,15 @@ export class Runtime extends Service implements SourceHost {
                 },
                 maintenanceSource: sourceId => this.canonicalMaintenanceSource(sourceId),
                 maintenanceViewAllowed: view => this.maintenanceViewAllowed(view),
+                // R4/R5 closeout (package B, strict mode): the exact admission tuple the memory plugin relays to the
+                // OpenViking authority. Both callbacks re-read the durable admission/policy/scope facts on every call;
+                // they are only consulted when the plugin's `authorityAdmission` switch is explicitly on.
+                maintenanceScopeOfSession: sessionId => this.maintenanceSessionScopeOf(sessionId),
+                maintenanceSourceIds: scopeId => this.maintenanceSourceIdsForScope(scopeId),
+                // Strict v2 (long-term lifecycle) and the defensive relay read-only view. Both are dormant unless the
+                // fresh v2 provider asks for them; the legacy v1 provider keeps using the callbacks above only.
+                maintenanceProvenanceWindow: scopeId => this.maintenanceProvenanceWindow(scopeId),
+                maintenanceWithdrawals: () => this.maintenanceWithdrawals(),
                 sentReceipt: intentId => {
                     const receipt = this.store.receipts.get(intentId)
                     if (receipt === undefined || receipt.status !== 'sent') return null
@@ -766,10 +870,12 @@ export class Runtime extends Service implements SourceHost {
                         }
                         for (const source of sources) {
                             const ref = source.ref
-                            this.rememberSourceMeta({
+                            const personaEntry: RuntimeSourceMeta = {
                                 id: ref.id, owner: source.owner, audience: 'private', groupId: source.owner,
                                 revision: ref.revision, generation: ref.generation, at: new Date().toISOString(),
-                            })
+                            }
+                            this.rememberSourceMeta(personaEntry)
+                            this.recordProvenanceSource(personaEntry)
                             this.rememberSourceConsumer(ref.id, logicalSessionId)
                             this.sourceDependencies.bind(logicalSessionId, {
                                 id: ref.id, revision: ref.revision, generation: ref.generation, audience: 'private', purpose: 'persona-behavior',
@@ -786,11 +892,17 @@ export class Runtime extends Service implements SourceHost {
                 beforeOpen: (sessionId: string, input: RoleOpenInput) => {
                     this.recordMemoryScope(sessionId, input)
                     roleInputsBySessionId.set(sessionId, input)
+                    if (this.b6Isolation?.real === true && input.purpose === 'task-execution'
+                        && input.taskRef !== undefined && this.isB6GrantTicket(input.taskRef)) {
+                        this.b6Isolation?.modelBudget?.registerSession(sessionId)
+                    }
                 },
                 decorate: (agentCtx: unknown, _agent: unknown, input: RoleOpenInput) => this.decorateRole(agentCtx, input),
                 scopeLocal: (input: { role: 'brain' | 'dialogue' | 'worker'; purpose?: string; taskRef?: string }) =>
                     input.role === 'brain' ? (input.purpose === 'task-execution' ? [...TASK_TOOLS] : ['brain_decide']) : [],
-                agentOptions: () => store.settings().eval.model ?? {},
+                agentOptions: (role: RoleOpenInput['role']) => this.b6Isolation?.real === true && role === 'brain'
+                    ? { provider: 'pinaic', model: 'gpt-6-luna', maxTokens: 800 }
+                    : store.settings().eval.model ?? {},
                 admissionDenied: (id: string) => this.admissionDeniedForRole(id),
                 projectArguments: (tool: string, args: unknown) => tool === 'brain_decide'
                     ? { trigger_id: (args as { trigger_id?: unknown } | null | undefined)?.trigger_id }
@@ -949,12 +1061,12 @@ export class Runtime extends Service implements SourceHost {
             }
             // Keep the watermark even after the map entry is gone: a re-bind at or below it must never be current.
             for (const id of ids) this.sourceDependencies.revoke(id)
-            // Only a fully durable revocation releases the durable consumer/meta records. A generation write failure
-            // keeps them so the next startup can retry the bump instead of reopening an old transcript.
+            // A durable revocation releases the ephemeral consumer list, but NEVER the sourceMeta row: the preserved
+            // meta is the original-owner/scope/revision evidence the relay withdrawals are derived from. The tombstone
+            // stays authoritative over it on every read.
             if (durable) for (const id of ids) {
                 try { this.store.delete(KV.router.sourceConsumers(id)) } catch { /* The tombstone already fences them. */ }
-                try { this.store.delete(KV.router.sourceMeta(id)) } catch { /* The tombstone already fences them. */ }
-                this.sourceMeta.delete(id)
+                this.removeProvenanceSource(id)
             }
         }
         // Outside a transaction this runs immediately; inside one it is discarded on rollback and runs after commit.
@@ -963,8 +1075,12 @@ export class Runtime extends Service implements SourceHost {
     }
 
     /** The conversation-chain revocation (E03): durable deny first, then every real source consumer, not only this scope. */
-    revokeSourceScope(scope: string, reason: string): { denied: string; sessions: number; drafts: number; indexEntries: number; durable: boolean } {
+    revokeSourceScope(scope: string, reason: string, ownerHint?: string | null): { denied: string; sessions: number; drafts: number; indexEntries: number; durable: boolean } {
         let durable = true
+        // Durable relay evidence with the owner that held the scope at revocation time (never the later owner): a
+        // group scope alone does not name its owner, so withdrawals for a scope with no source would be unprovable.
+        // `null` means the owner cannot be proven: no row is written and the relay fails closed for that scope.
+        this.rememberScopeWithdrawal(scope, ownerHint)
         try { this.admission.deny(scope, reason) }
         catch (error) {
             durable = false
@@ -974,9 +1090,11 @@ export class Runtime extends Service implements SourceHost {
         const affected = new Set<string>()
         for (const [logical, known] of this.roleScopes) if (known === scope) affected.add(logical)
         const indexed = parsed === undefined ? [] : this.sessionIndex.entriesInScope(parsed.kind, parsed.thread)
-        const durableEntries = parsed === undefined ? [] : [...this.sourceMeta.values()].filter(meta => parsed.kind === 'group'
+        const durableEntries = parsed === undefined ? [] : [...this.sourceMeta.values()].filter(meta => (parsed.kind === 'group'
             ? meta.audience === 'group' && meta.groupId === parsed.thread
             : meta.audience === 'private' && meta.groupId === parsed.thread)
+            // sourceMeta is preserved as original-owner relay evidence; an already-tombstoned source needs no re-write.
+            && !this.sourceTombstones.has(meta.id) && this.store.get(KV.router.sourceTombstone(meta.id)) === undefined)
         const seen = new Set<string>()
         const entries = [...indexed, ...durableEntries].filter(entry => seen.has(entry.id) ? false : (seen.add(entry.id), true))
         const result = this.revokeSources(entries.map(entry => ({ id: entry.id, revision: entry.revision, generation: entry.generation })), reason, affected)
@@ -1051,6 +1169,271 @@ export class Runtime extends Service implements SourceHost {
                 && source.revision === view.revision && source.generation === view.generation
         } catch {
             return false
+        }
+    }
+
+    /**
+     * R4/R5 closeout (package B, strict mode): the trusted audience scope of one opened DSH role Session, or null when
+     * the Session has no current, permitted, same-owner memory namespace. The exact DSH agent-session id is the only
+     * accepted key; an OpenViking-derived id is not a registration and fails closed.
+     */
+    private maintenanceSessionScopeOf(sessionId: string): AuthorityMaintenanceSessionScope | null {
+        try {
+            if (!isBoundedIdentity(sessionId, 256)) return null
+            const row = this.store.get<MemoryScopeRow>(`${MEMORY_SCOPE_PREFIX}${sessionId}`)
+            if (row === undefined || row.schema_version !== 1 || row.kind !== 'scoped') return null
+            if (typeof row.scope_id !== 'string') return null
+            const owner = this.managementOwnerId()
+            const policy = this.currentTrustedMaintenancePolicy()
+            if (owner === '' || policy === null || this.admission.state(MYFISH_POLICY_SCOPE).denied) return null
+            if (!this.maintenanceScopeAllowed(row.scope_id, owner, policy)) return null
+            const parsed = parseRevocationScope(row.scope_id)
+            if (parsed === undefined) return null
+            // Strict-mode link: the row must name the exact logical role Session that opened this Agent Session and
+            // the generation it was admitted at. A prompt/policy fence bumps `sessionGeneration(logical)` without any
+            // canonical source tombstone, so a row left behind by the fenced Session must stop admitting here. Rows
+            // written before this link existed (or any inconsistent logical/scope pair) fail closed in strict mode.
+            const logicalSessionId = row.logical_session_id
+            const admittedGeneration = row.generation
+            if (typeof logicalSessionId !== 'string' || !isBoundedIdentity(logicalSessionId, 256)
+                || !Number.isSafeInteger(admittedGeneration) || (admittedGeneration as number) < 1) return null
+            const suffix = `${parsed.kind}:${parsed.thread}`
+            if (!logicalSessionId.endsWith(`:${suffix}`)) return null
+            const rolePrefix = logicalSessionId.slice(0, logicalSessionId.length - suffix.length - 1)
+            if (!isBoundedIdentity(rolePrefix, 64) || rolePrefix.includes(':')) return null
+            if (this.sessionGeneration(logicalSessionId) !== admittedGeneration) return null
+            // A canonical source tombstone is a local withdrawal the OpenViking authority has never seen (the product
+            // has no relay yet). OpenViking's grant keeps its old sources and only re-checks scope/epoch per permit, so
+            // a fresh same-scope admission could expose data the SA already withdrew. Block the whole scope instead of
+            // silently serving a source-filtered view; a regrant/restoration does not reopen it.
+            if (this.hasUnrelayedCanonicalWithdrawal(row.scope_id)) return null
+            if (parsed.kind === 'private') {
+                if (parsed.thread !== owner || row.allow_self !== true || row.peer_ids.length !== 0) return null
+                return Object.freeze({ scopeId: row.scope_id, allow_self: true, peer_ids: Object.freeze([] as string[]) })
+            }
+            const peer = `qq-group-${parsed.thread}`
+            if (row.allow_self !== false || row.peer_ids.length !== 1 || row.peer_ids[0] !== peer) return null
+            return Object.freeze({ scopeId: row.scope_id, allow_self: false, peer_ids: Object.freeze([peer]) })
+        } catch {
+            return null
+        }
+    }
+
+    /**
+     * The canonical source ids currently registered for one permitted audience scope. Candidates are returned BEFORE
+     * any per-source verdict: the authority re-verifies every id (canonical binding, owner, same scope, live
+     * generation, tombstone) and fails the whole tuple closed on a stale/revoked/missing candidate.
+     */
+    private maintenanceSourceIdsForScope(scopeId: string): readonly string[] | null {
+        try {
+            const owner = this.managementOwnerId()
+            const policy = this.currentTrustedMaintenancePolicy()
+            if (owner === '' || policy === null || this.admission.state(MYFISH_POLICY_SCOPE).denied) return null
+            const parsed = parseRevocationScope(scopeId)
+            if (parsed === undefined || !this.maintenanceScopeAllowed(scopeId, owner, policy)) return null
+            const ids: string[] = []
+            for (const fullKey of this.store.keys(KV.router.sourceMeta.prefix)) {
+                const id = fullKey.slice(KV.router.sourceMeta.prefix.length)
+                if (!this.isCanonicalMaintenanceSourceId(id)) continue
+                const meta = this.store.get<RuntimeSourceMeta>(fullKey)
+                if (meta === undefined || !isRuntimeSourceMeta(meta, id)) continue
+                if (parsed.kind === 'group'
+                    ? meta.audience !== 'group' || meta.groupId !== parsed.thread
+                    : meta.audience !== 'private' || meta.groupId !== parsed.thread) continue
+                ids.push(id)
+            }
+            return Object.freeze(ids.sort())
+        } catch {
+            return null
+        }
+    }
+
+    /** The audience scope a canonical source id belongs to, from durable facts only (the id, or its Outbox receipt). */
+    private canonicalSourceScopeOf(sourceId: string): string | null {
+        try {
+            if (sourceId.startsWith(CANONICAL_INBOUND_SOURCE_PREFIX)) {
+                const eventKey = sourceId.slice(CANONICAL_INBOUND_SOURCE_PREFIX.length)
+                const match = /^qq:v1:[^:]+:(private|group):([^:]+):.+$/u.exec(eventKey)
+                if (match === null || !isBoundedIdentity(match[2], 256)) return null
+                return `qq:${match[1]}:${match[2]}`
+            }
+            if (sourceId.startsWith(CANONICAL_SENT_SOURCE_PREFIX)) {
+                const intentId = sourceId.slice(CANONICAL_SENT_SOURCE_PREFIX.length)
+                const receipt = this.store.receipts.get(intentId)
+                const kind = receipt?.channel.address?.kind
+                const conversationId = receipt?.channel.address?.conversation_id
+                if ((kind !== 'private' && kind !== 'group') || !isBoundedIdentity(conversationId, 256)) return null
+                return `qq:${kind}:${conversationId}`
+            }
+            return null
+        } catch {
+            return null
+        }
+    }
+
+    /**
+     * Whether a canonical source tombstone was never relayed to the OpenViking authority. A tombstone that cannot be
+     * attributed to an audience scope blocks every scope (fail closed): the alternative is guessing which provider
+     * data it covered.
+     */
+    private hasUnrelayedCanonicalWithdrawal(scopeId: string): boolean {
+        // The in-memory ledger also holds a revocation whose durable tombstone write FAILED. It still fences this
+        // process (fail closed), so a same-runtime regrant must not slip past a row that only sees the store.
+        for (const sourceId of this.sourceTombstones.keys()) {
+            if (!this.isCanonicalMaintenanceSourceId(sourceId)) continue
+            const scope = this.canonicalSourceScopeOf(sourceId)
+            if (scope === null || scope === scopeId) return true
+        }
+        for (const fullKey of this.store.keys(KV.router.sourceTombstone.prefix)) {
+            const sourceId = fullKey.slice(KV.router.sourceTombstone.prefix.length)
+            if (!this.isCanonicalMaintenanceSourceId(sourceId)) continue
+            const scope = this.canonicalSourceScopeOf(sourceId)
+            if (scope === null || scope === scopeId) return true
+        }
+        return false
+    }
+
+    /**
+     * Strict-v2 active window: the durable, already-verified canonical sources of ONE permitted audience scope.
+     * Unlike v1 this does not require a live capture binding (retention may prune it); it does require the preserved
+     * sourceMeta row to still agree on owner/scope/revision/generation and no tombstone anywhere. Any disagreement
+     * fails the whole scope closed; the legacy v1 provider never reads this.
+     */
+    private maintenanceProvenanceWindow(scopeId: string): readonly AuthorityProvenanceSource[] | null {
+        try {
+            const owner = this.managementOwnerId()
+            const policy = this.currentTrustedMaintenancePolicy()
+            if (owner === '' || policy === null || this.admission.state(MYFISH_POLICY_SCOPE).denied) return null
+            if (parseRevocationScope(scopeId) === undefined || !this.maintenanceScopeAllowed(scopeId, owner, policy)) return null
+            const row = this.store.get<ScopeProvenanceRow>(`${MEMORY_PROVENANCE_PREFIX}${scopeId}`)
+            if (!isScopeProvenanceRow(row, scopeId) || row.owner_id !== owner) return null
+            const out: AuthorityProvenanceSource[] = []
+            for (const entry of row.active) {
+                if (!this.isCanonicalMaintenanceSourceId(entry.source_id)) return null
+                const meta = this.sourceMeta.get(entry.source_id) ?? this.store.get(KV.router.sourceMeta(entry.source_id))
+                if (!isRuntimeSourceMeta(meta, entry.source_id) || meta.groupId === null) return null
+                const expectedScope = meta.audience === 'private'
+                    ? `qq:private:${meta.groupId}` : meta.audience === 'group' ? `qq:group:${meta.groupId}` : null
+                if (expectedScope !== scopeId || meta.owner !== owner
+                    || meta.revision !== entry.revision || meta.generation !== entry.generation) return null
+                if (this.sourceTombstones.has(entry.source_id)
+                    || this.store.get(KV.router.sourceTombstone(entry.source_id)) !== undefined) return null
+                out.push(Object.freeze({
+                    id: entry.source_id,
+                    ownerId: owner,
+                    scopeId,
+                    revision: entry.revision,
+                    generation: entry.generation,
+                }))
+            }
+            return Object.freeze(out)
+        } catch {
+            return null
+        }
+    }
+
+    /**
+     * Read-only defensive relay metadata: every known canonical withdrawal, with the owner that held it at the
+     * time. One item per tombstoned source (original owner from the preserved sourceMeta) plus one empty-source item
+     * per provably revoked scope that has no source item. Never filtered by the CURRENT owner, never auto-cleared.
+     * `[]` = nothing to relay; `null` = the state cannot be verified (unknown scope/owner, corrupt row), so the
+     * caller must reject rather than guess.
+     */
+    private maintenanceWithdrawals(): readonly MaintenanceWithdrawal[] | null {
+        try {
+            const facts: MaintenanceWithdrawal[] = []
+            const seenSources = new Set<string>()
+            const scopesWithSourceFacts = new Set<string>()
+            const scopeKey = (owner: string, scope: { readonly allow_self: boolean; readonly peer_ids: readonly string[] }): string =>
+                `${owner}|${scope.allow_self ? 'self' : `peer:${scope.peer_ids[0] ?? ''}`}`
+            const scopeOfMeta = (meta: RuntimeSourceMeta): { readonly allow_self: boolean; readonly peer_ids: readonly string[] } | null => {
+                if (meta.groupId === null || !isBoundedIdentity(meta.groupId, 256)) return null
+                if (meta.audience === 'private') return Object.freeze({ allow_self: true, peer_ids: Object.freeze([] as string[]) })
+                if (meta.audience === 'group') return Object.freeze({ allow_self: false, peer_ids: Object.freeze([`qq-group-${meta.groupId}`]) })
+                return null
+            }
+            // 1) one item per canonical source tombstone (durable plus an in-memory deny whose persist failed).
+            const tombstoneIds = new Set<string>(this.sourceTombstones.keys())
+            for (const fullKey of this.store.keys(KV.router.sourceTombstone.prefix)) {
+                tombstoneIds.add(fullKey.slice(KV.router.sourceTombstone.prefix.length))
+            }
+            for (const id of tombstoneIds) {
+                if (!this.isCanonicalMaintenanceSourceId(id) || seenSources.has(id)) continue
+                const meta = this.sourceMeta.get(id) ?? this.store.get(KV.router.sourceMeta(id))
+                // An old tombstone whose original owner/scope evidence is gone is NOT guessed: fail closed globally.
+                if (!isRuntimeSourceMeta(meta, id) || !isBoundedIdentity(meta.owner, 128)) return null
+                const scope = scopeOfMeta(meta)
+                if (scope === null) return null
+                const tombstone = this.sourceTombstones.get(id) ?? this.store.get(KV.router.sourceTombstone(id))
+                if (tombstone !== undefined
+                    && (!Number.isSafeInteger(tombstone.generation) || tombstone.generation < 1)) return null
+                const generation = tombstone === undefined ? meta.generation : tombstone.generation
+                seenSources.add(id)
+                scopesWithSourceFacts.add(scopeKey(meta.owner, scope))
+                facts.push(Object.freeze({
+                    ownerId: meta.owner,
+                    scope,
+                    sources: Object.freeze([Object.freeze({ source_id: id, generation })]),
+                }))
+            }
+            // 2) provably revoked whole scopes, including a scope removed before it ever had a trusted source.
+            const deniedScopes = new Set<string>()
+            for (const fullKey of this.store.keys(KV.router.admission.prefix)) {
+                const scopeId = fullKey.slice(KV.router.admission.prefix.length)
+                const record = this.store.get<AdmissionRecord>(fullKey)
+                if (record === undefined || record.denied !== true) continue
+                if (parseRevocationScope(scopeId) === undefined) return null
+                deniedScopes.add(scopeId)
+            }
+            const scopeOwners = new Map<string, Set<string>>()
+            for (const fullKey of this.store.keys(MEMORY_SCOPE_WITHDRAWAL_PREFIX)) {
+                const row = this.store.get<ScopeWithdrawalRow>(fullKey)
+                if (row === undefined) return null
+                if (!isScopeWithdrawalRow(row, row.scope_id)) return null
+                const parsed = parseRevocationScope(row.scope_id)
+                if (parsed === undefined) return null
+                if (parsed.kind === 'private' && row.owner_id !== parsed.thread) return null
+                deniedScopes.add(row.scope_id)
+                let owners = scopeOwners.get(row.scope_id)
+                if (owners === undefined) {
+                    owners = new Set()
+                    scopeOwners.set(row.scope_id, owners)
+                }
+                owners.add(row.owner_id)
+            }
+            for (const scopeId of [...deniedScopes].sort()) {
+                const parsed = parseRevocationScope(scopeId)
+                if (parsed === undefined) return null
+                const owners = new Set<string>(scopeOwners.get(scopeId) ?? [])
+                if (parsed.kind === 'private') owners.add(parsed.thread)
+                if (owners.size === 0) {
+                    // A group scope name alone does not prove its owner. Only an already-known source fact for this
+                    // exact peer may name it; otherwise the whole relay state fails closed.
+                    for (const fact of facts) {
+                        if (fact.scope !== null && fact.scope.allow_self === false
+                            && fact.scope.peer_ids[0] === `qq-group-${parsed.thread}`) {
+                            owners.add(fact.ownerId)
+                        }
+                    }
+                }
+                if (owners.size === 0) return null
+                const scope = parsed.kind === 'private'
+                    ? Object.freeze({ allow_self: true, peer_ids: Object.freeze([] as string[]) })
+                    : Object.freeze({ allow_self: false, peer_ids: Object.freeze([`qq-group-${parsed.thread}`]) })
+                for (const owner of [...owners].sort()) {
+                    if (!isBoundedIdentity(owner, 128)) return null
+                    if (scopesWithSourceFacts.has(scopeKey(owner, scope))) continue
+                    facts.push(Object.freeze({ ownerId: owner, scope, sources: Object.freeze([]) }))
+                }
+            }
+            facts.sort((left, right) => {
+                const leftKey = `${left.ownerId}|${left.scope === null ? 'unknown' : left.scope.allow_self ? 'self' : `peer:${left.scope.peer_ids[0] ?? ''}`}|${left.sources[0]?.source_id ?? ''}`
+                const rightKey = `${right.ownerId}|${right.scope === null ? 'unknown' : right.scope.allow_self ? 'self' : `peer:${right.scope.peer_ids[0] ?? ''}`}|${right.sources[0]?.source_id ?? ''}`
+                return leftKey.localeCompare(rightKey)
+            })
+            return Object.freeze(facts)
+        } catch {
+            return null
         }
     }
 
@@ -1245,11 +1628,94 @@ export class Runtime extends Service implements SourceHost {
         if (this.sourceTombstones.has(entry.id) || this.store.get(KV.router.sourceTombstone(entry.id)) !== undefined) return false
         const existing = this.sourceMeta.get(entry.id) ?? this.store.get(KV.router.sourceMeta(entry.id))
         if (existing !== undefined) {
-            return isRuntimeSourceMeta(existing, entry.id) && existing.owner === entry.owner
+            const consistent = isRuntimeSourceMeta(existing, entry.id) && existing.owner === entry.owner
                 && existing.audience === entry.audience && existing.groupId === entry.groupId
                 && existing.revision === entry.revision && existing.generation === entry.generation
+            // A pre-existing meta row (e.g. written by an older build) gets its strict-v2 provenance window backfilled.
+            if (consistent) this.recordProvenanceSource(entry)
+            return consistent
         }
-        try { this.rememberSourceMeta(entry); return true } catch { return false }
+        try {
+            this.rememberSourceMeta(entry)
+            this.recordProvenanceSource(entry)
+            return true
+        } catch { return false }
+    }
+
+    /**
+     * Strict-v2 long-term lifecycle: remember one already-verified canonical source in its scope's bounded active
+     * window. This row is the only strict input that survives capture-binding retention; tombstones, sourceMeta and
+     * the owner/policy fences stay authoritative over it. Overflow drops the oldest window entry (normal recycling,
+     * never a revocation), and a failed write only leaves v2 fail-closed — capture itself is unaffected.
+     */
+    private recordProvenanceSource(entry: RuntimeSourceMeta): void {
+        try {
+            if (!this.isCanonicalMaintenanceSourceId(entry.id) || entry.generation !== 1) return
+            if ((entry.audience !== 'private' && entry.audience !== 'group') || entry.groupId === null) return
+            if (!isBoundedIdentity(entry.groupId, 256) || !isBoundedIdentity(entry.owner, 128)) return
+            const scopeId = `qq:${entry.audience}:${entry.groupId}`
+            if (parseRevocationScope(scopeId) === undefined) return
+            const key = `${MEMORY_PROVENANCE_PREFIX}${scopeId}`
+            const prior = this.store.get<ScopeProvenanceRow>(key)
+            let active: ProvenanceSourceRow[]
+            if (prior === undefined) {
+                active = []
+            } else {
+                // A malformed/foreign window is never overwritten into a "trusted" one; v2 stays fail-closed.
+                if (!isScopeProvenanceRow(prior, scopeId)) return
+                active = prior.owner_id === entry.owner ? [...prior.active] : []
+            }
+            const next: ProvenanceSourceRow = Object.freeze({
+                source_id: entry.id,
+                revision: entry.revision,
+                generation: entry.generation,
+                registered_at: new Date().toISOString(),
+            })
+            const merged = active.filter(item => item.source_id !== entry.id)
+            merged.push(next)
+            const row: ScopeProvenanceRow = Object.freeze({
+                schema_version: 1 as const,
+                scope_id: scopeId,
+                owner_id: entry.owner,
+                active: Object.freeze(merged.slice(-MEMORY_PROVENANCE_WINDOW)),
+                updated_at: new Date().toISOString(),
+            })
+            this.store.set(key, row)
+        } catch {
+            // Provenance is an admission input, not the capture authority; a failed write leaves v2 fail-closed.
+        }
+    }
+
+    /**
+     * Remove one revoked source from its scope's v2 active window. This is withdrawal handling, not normal recycling;
+     * the tombstone/sourceMeta rows are kept untouched so the relay can still name the original owner and revision.
+     */
+    private removeProvenanceSource(sourceId: string): void {
+        try {
+            if (!this.isCanonicalMaintenanceSourceId(sourceId)) return
+            const meta = this.sourceMeta.get(sourceId) ?? this.store.get(KV.router.sourceMeta(sourceId))
+            if (!isRuntimeSourceMeta(meta, sourceId)) return
+            if ((meta.audience !== 'private' && meta.audience !== 'group') || meta.groupId === null) return
+            const scopeId = `qq:${meta.audience}:${meta.groupId}`
+            const key = `${MEMORY_PROVENANCE_PREFIX}${scopeId}`
+            const prior = this.store.get<ScopeProvenanceRow>(key)
+            if (!isScopeProvenanceRow(prior, scopeId)) return
+            const active = prior.active.filter(item => item.source_id !== sourceId)
+            if (active.length === prior.active.length) return
+            if (active.length === 0) {
+                this.store.delete(key)
+                return
+            }
+            this.store.set(key, Object.freeze({
+                schema_version: 1 as const,
+                scope_id: scopeId,
+                owner_id: prior.owner_id,
+                active: Object.freeze(active),
+                updated_at: new Date().toISOString(),
+            }))
+        } catch {
+            // A failed window update is fail-closed for v2 (the tombstone still blocks the scope).
+        }
     }
 
     /** Persist minimal source metadata (no text) so a post-restart end still names the exact revision. */
@@ -1257,6 +1723,38 @@ export class Runtime extends Service implements SourceHost {
         // Persist first: a failed write rolls back the ticket transaction and must not leave a phantom meta.
         this.store.set(KV.router.sourceMeta(entry.id), entry)
         this.sourceMeta.set(entry.id, entry)
+    }
+
+    /**
+     * Durable proof of one whole-scope revocation, keyed by the owner that held it at denial time. The first record
+     * for an (owner, scope) pair is never overwritten or cleared automatically: a later regrant must not erase the
+     * fact that this owner's scope was withdrawn.
+     */
+    private rememberScopeWithdrawal(scope: string, ownerHint?: string | null): void {
+        try {
+            const parsed = parseRevocationScope(scope)
+            if (parsed === undefined) return
+            // `null` is an explicit "owner unprovable" signal: never guess the current owner for an old scope.
+            if (ownerHint === null) return
+            const hinted = typeof ownerHint === 'string' ? ownerHint.trim() : ''
+            // `qq:private:<thread>` itself proves the owner; a hint must never attribute another owner's private scope.
+            const owner = parsed.kind === 'private' ? parsed.thread : (hinted !== '' ? hinted : this.managementOwnerId())
+            if (!isBoundedIdentity(owner, 128)) return
+            const key = `${MEMORY_SCOPE_WITHDRAWAL_PREFIX}${scope}:${owner}`
+            const existing = this.store.get<ScopeWithdrawalRow>(key)
+            if (existing !== undefined) {
+                if (!isScopeWithdrawalRow(existing, scope) || existing.owner_id !== owner) return
+                return
+            }
+            this.store.set(key, Object.freeze({
+                schema_version: 1 as const,
+                owner_id: owner,
+                scope_id: scope,
+                at: new Date().toISOString(),
+            }))
+        } catch {
+            // The scope deny/tombstone chain is authoritative; an unrecorded scope then makes withdrawals fail closed.
+        }
     }
 
     /** Remember a real consumer of a source durably (bind happens before the slice enters the prompt). */
@@ -1435,6 +1933,9 @@ export class Runtime extends Service implements SourceHost {
         if (currentOwner !== '') for (const meta of [...this.sourceMeta.values()]) {
             if (!this.isCanonicalMaintenanceSourceId(meta.id)
                 || (meta.owner === currentOwner && normalized.owner_ids.includes(meta.owner))) continue
+            // sourceMeta is preserved after a revocation (relay evidence), so do not re-run the same tombstone on
+            // every security tick: the durable/in-memory tombstone is already authoritative.
+            if (this.sourceTombstones.has(meta.id) || this.store.get(KV.router.sourceTombstone(meta.id)) !== undefined) continue
             // A canonical source owned by a prior manager is tombstoned before a later policy re-grant can revive it.
             const result = this.revokeSources([{ id: meta.id, revision: meta.revision, generation: meta.generation }],
                 'canonical source owner binding changed')
@@ -1448,9 +1949,16 @@ export class Runtime extends Service implements SourceHost {
         }
         const removedGroups = prior.allowed_groups.filter(id => !normalized.allowed_groups.includes(id))
         const removedOwners = prior.owner_ids.filter(id => !normalized.owner_ids.includes(id))
+        const priorOwners = [...prior.owner_ids].sort()
         for (const group of removedGroups) {
-            const result = this.revokeSourceScope(`qq:group:${group}`, 'group removed from the trusted channel policy')
-            revoked.push(`qq:group:${group}`)
+            const scopeId = `qq:group:${group}`
+            // A group removal is attributed to the owners that held it BEFORE this tick, never to a post-transfer
+            // owner. If the prior policy named no owner, the owner is unprovable: skip the row and let the relay fail
+            // closed for that scope instead of guessing the current owner.
+            for (const owner of priorOwners.slice(1)) this.rememberScopeWithdrawal(scopeId, owner)
+            const result = this.revokeSourceScope(scopeId, 'group removed from the trusted channel policy',
+                priorOwners.length === 0 ? null : priorOwners[0])
+            revoked.push(scopeId)
             durable &&= result.durable
         }
         for (const owner of removedOwners) {
@@ -1458,7 +1966,8 @@ export class Runtime extends Service implements SourceHost {
             for (const entry of this.sessionIndex.entriesForOwner(owner)) if (entry.groupId !== null) threads.add(entry.groupId)
             for (const [thread, knownOwner] of this.privateThreadOwners) if (knownOwner === owner) threads.add(thread)
             for (const thread of threads) {
-                const result = this.revokeSourceScope(`qq:private:${thread}`, 'owner removed from the trusted channel policy')
+                // ownerHint: the scope belonged to the REMOVED owner; never record the later owner's identity on it.
+                const result = this.revokeSourceScope(`qq:private:${thread}`, 'owner removed from the trusted channel policy', owner)
                 revoked.push(`qq:private:${thread}`)
                 durable &&= result.durable
             }
@@ -1709,6 +2218,7 @@ export class Runtime extends Service implements SourceHost {
                 return instance?.enabled === true ? instance.config : undefined
             },
             intake: { submit: event => this.submitEnvironmentEvent(event) },
+            ...(this.b6Isolation === undefined ? {} : { now: () => new Date(this.b6Isolation!.now()).toISOString() }),
             seen: {
                 read: () => {
                     const stored = this.store.get('myfish.test-directory.seen')
@@ -1722,9 +2232,44 @@ export class Runtime extends Service implements SourceHost {
         watcher.start()
     }
 
+    private b6OwnerAuthority(): B6ActionOwnerAuthority {
+        return {
+            currentOwnerId: () => this.managementOwnerId(),
+            isOwnerAdmitted: ownerId => {
+                const channel: ChannelRef = { source: QQ_SOURCE, thread: ownerId, address: { conversation_id: ownerId, kind: 'private' } }
+                return this.environmentPrivateTarget(channel, channel) === ownerId
+            },
+        }
+    }
+
+    private isB6GrantTicket(ticketId: string): boolean {
+        const state = this.store.get('myfish.b6-action-text-budget') as { ticketId?: unknown } | undefined
+        return typeof state === 'object' && state !== null && state.ticketId === ticketId
+    }
+
     /** One accepted environment change becomes one deterministic, read-only direct task; duplicates and filtered events never do. */
     private async submitEnvironmentEvent(event: EnvironmentEvent): Promise<EnvironmentIntakeResult> {
+        const isolation = this.b6Isolation
         try {
+            if (isolation !== undefined) {
+                const claim = claimB6ActionEvent(this.store, isolation.grant, event, this.b6OwnerAuthority(), isolation.now)
+                if (!claim.ok) return { ok: false, code: claim.code }
+                if (!claim.created) return claim.ticketId === undefined ? { ok: false, code: 'B6_ACTION_TICKET_MISSING' }
+                    : { ok: true, ticket_id: claim.ticketId }
+            }
+            // Round-2 B6: the round reads the exact Chinese metadata line the owner-private report will repeat, so the
+            // model never needs to paraphrase the event. Missing/malformed intake metadata fails closed here: it is never
+            // interpolated into a legacy model line, and no trigger/ticket is created for an event that cannot be reported.
+            const reportLine = environmentReportText({
+                relative_path: event.relative_path,
+                bytes: event.bytes,
+                sha256: event.sha256,
+                observed_at: event.observed_at,
+            })
+            if (reportLine === undefined) {
+                this.ctx.logger.warn('dsh-superagent: environment event %s refused: metadata cannot be rendered', event.event_id)
+                return { ok: false, code: 'ENV_METADATA_INVALID' }
+            }
             const trigger: Trigger = {
                 id: event.event_id,
                 source: MYFISH_TEST_DIRECTORY,
@@ -1734,7 +2279,7 @@ export class Runtime extends Service implements SourceHost {
                 at: event.observed_at,
                 // The whole reportable fact set is in this line: the round's read tools cannot reach the source file's body,
                 // and the direct budget has no room for speculative reads.
-                text: `Test-directory file changed: ${event.relative_path} (${event.bytes} bytes, sha256 ${event.sha256}, observed ${event.observed_at})`,
+                text: reportLine,
                 // The event is this instance's own explicit-subscription intake: it is addressed to the assistant, and its
                 // bounded report belongs to the policy owner's verified private conversation (never a group, never the source).
                 addressed: 'direct',
@@ -1781,12 +2326,22 @@ export class Runtime extends Service implements SourceHost {
             })
             // The deterministic ticket never goes through a Brain decision turn, so its direct execution round is opened here,
             // exactly as `brainTurn` does after its own accept; the executor's restart `resume()` only covers pre-existing tickets.
-            if (decision.ticketId !== undefined) this.enqueueTaskExecution(decision.ticketId)
-            return decision.ticketId === undefined ? { ok: false, code: 'TICKET_NOT_CREATED' } : { ok: true, ticket_id: decision.ticketId }
+            if (decision.ticketId === undefined) return { ok: false, code: 'TICKET_NOT_CREATED' }
+            if (isolation !== undefined) {
+                const binding = bindB6ActionTicket(this.store, isolation.grant, event.event_id, decision.ticketId,
+                    this.b6OwnerAuthority(), isolation.now)
+                if (!binding.ok) return { ok: false, code: binding.code }
+                this.enqueueTicketAck(decision.ticketId)
+                if (isolation.openModelRound === true) this.enqueueTaskExecution(decision.ticketId)
+            } else {
+                this.enqueueTaskExecution(decision.ticketId)
+            }
+            return { ok: true, ticket_id: decision.ticketId }
         } catch (error) {
-            // The event was already recorded, so leaving it behind would poison every later resubmission of the same
-            // change as EVENT_DUPLICATE; roll the undecided trigger back out of the ledger so the next poll retries.
-            try { this.store.triggers.forget(event.event_id) } catch { /* keep the ledger record rather than corrupt it */ }
+            // Ordinary watchers may retry uncommitted intake. A one-shot B6 claim must never release the trigger for replay.
+            if (isolation === undefined) {
+                try { this.store.triggers.forget(event.event_id) } catch { /* keep the ledger record rather than corrupt it */ }
+            }
             // The refusal code carries the underlying UserError code so the test-only status page can show WHY an intake
             // failed without exposing file content; non-UserError failures keep the bare code.
             const reason = error instanceof UserError ? error.code
@@ -2652,6 +3207,8 @@ export class Runtime extends Service implements SourceHost {
             readonly logicalSessionId: string
             readonly audience: 'group' | 'private' | 'task'
             readonly groupId?: string | null
+            /** The admitted Session generation (`RoleOpenInput.generation`); strict mode re-checks it on every read. */
+            readonly generation?: number
         },
     ): void {
         let scope: AuthorityMemoryScope
@@ -2684,6 +3241,11 @@ export class Runtime extends Service implements SourceHost {
             peer_ids: scope.kind === 'scoped' ? [...scope.peer_ids] : [],
             scope_id: groupScope ?? privateScope,
             opened_at: new Date().toISOString(),
+            // Strict-mode link: the logical Session and the generation this Agent Session was opened at. The upstream
+            // `memoryScopeRow` reader deliberately ignores both; only `maintenanceScopeInputs` enforces them.
+            ...(scope.kind === 'scoped' && typeof input.logicalSessionId === 'string' && Number.isSafeInteger(input.generation)
+                ? { logical_session_id: input.logicalSessionId, generation: input.generation as number }
+                : {}),
         }
         this.store.set(`${MEMORY_SCOPE_PREFIX}${sessionId}`, row)
         this.pruneCaptureBindings(MEMORY_SCOPE_PREFIX)
@@ -2796,7 +3358,12 @@ export class Runtime extends Service implements SourceHost {
         // 2026-11-21 real-run fix: the committed canonical owner interaction feeds the bounded diary/sample aggregates.
         await this.observeOwnerDiary(job, inboundMessageId)
     }
-    /** A ticket was created: the acknowledgement is composed by Dialogue from a closed notice request, never by the decider. */
+    /**
+     * A ticket was created: the acknowledgement is composed by Dialogue from a closed notice request, never by the decider.
+     * A non-human test-directory event is the bounded exception: its queue acknowledgement is the deterministic text
+     * (round-2 B6), and it NEVER falls through to the Dialogue path — an invalid/changed owner target or a stale
+     * Assignment fails closed instead (no send, no re-target, no model-composed ack).
+     */
     private enqueueTicketAck(ticketId: string): void {
         const ticket = this.store.tickets.get(ticketId)
         if (ticket === undefined) return
@@ -2810,6 +3377,28 @@ export class Runtime extends Service implements SourceHost {
         if (channel === undefined) return
         const assignment = ticket.assignments.at(-1)
         const receiptId = `ack:${origin.id}`
+        // Round-2 B6: a non-human environment event has no person's language or tone for Dialogue to follow, and the
+        // real B6 run degraded exactly here to the generic fallback. Its acknowledgement is the deterministic queue
+        // text on the same verified owner-private channel, under the SAME receipt id and Assignment ref (no new Outbox).
+        if (origin.source === MYFISH_TEST_DIRECTORY && origin.human === false) {
+            const target = this.environmentPrivateTarget(channel, origin.channel)
+            // `ticket.created` fires with the new Assignment still `pending`; only an ended/terminal generation is refused.
+            const live = assignment !== undefined && ticket.ended === undefined && assignment.state !== 'ended'
+                && latestAssignment(ticket)?.id === assignment.id
+            if (target === undefined || assignment === undefined || !live) {
+                this.traceRouter('environment-ack-denied', {
+                    ticketId: ticket.id,
+                    code: target === undefined ? 'TARGET_UNAUTHORIZED' : 'ASSIGNMENT_NOT_LIVE',
+                })
+                return
+            }
+            this.outbox.send({
+                id: receiptId, channel, text: ENVIRONMENT_QUEUE_TEXT, kind: 'acknowledgement', ticketId: ticket.id,
+                execution: { ticketId: ticket.id, assignmentId: assignment.id, ownerEpoch: ticket.assignments.length }
+            })
+            this.traceRouter('environment-ack', { ticketId: ticket.id, receiptId })
+            return
+        }
         // A3: the full contract projection — D15 `ack` at the start, the read-only ledger state, no publication facts yet.
         const notice = { kind: 'task_notice', ticketId: ticket.id, status: 'queued', noticeKind: 'ack', executionState: executionStateProjection(ticket), nextAction: 'none' }
         if (channel.address.kind === 'private') this.privateThreadOwners.set(channel.thread, origin.actor.id)
@@ -2839,6 +3428,10 @@ export class Runtime extends Service implements SourceHost {
         const ticket = this.store.tickets.get(ticketId)
         const origin = ticket === undefined ? undefined : this.store.triggers.get(ticket.origin.triggerId)
         if (ticket === undefined || origin === undefined) return
+        // Round-2 B6: a non-human directory ticket's only owner-facing terminal expression is its deterministic metadata
+        // report (`onArtifactPublished`). Its ended path (`pullEndNotices` over a directory ticket's source threads) yields
+        // no pull message today; this guard keeps every future terminal path from adding a second Dialogue text.
+        if (origin.source === MYFISH_TEST_DIRECTORY && origin.human === false) return
         for (const message of messages) {
             if (message.kind !== 'notice') continue
             // A short group-origin task was already delivered as text; its sealed artifact is not sent as a second file notice.
@@ -2872,6 +3465,8 @@ export class Runtime extends Service implements SourceHost {
      * `recoveryNote` carries only what a crashed round must re-confirm — never a re-run of already-confirmed effects.
      */
     private enqueueTaskExecution(ticketId: string, recoveryNote?: string): void {
+        // The isolated test supplies a report through the Engine; only an explicit real B6 case opens a direct model round.
+        if (this.b6Isolation !== undefined && this.b6Isolation.openModelRound !== true) return
         const ticket = this.store.tickets.get(ticketId)
         if (ticket === undefined) return
         const assignment = runningAssignment(ticket) ?? latestAssignment(ticket)
@@ -2988,6 +3583,43 @@ export class Runtime extends Service implements SourceHost {
             String(manifestRevision), packageSha256)
     }
     /**
+     * Round-2 B6: the CURRENT policy-authorized owner-private target of a non-human directory event, or undefined.
+     * The intake pins the trigger's channel from the owner policy at cut time; a later owner change, a substituted
+     * `ticket.taskChannel`, a malformed address, an unreadable/unhealthy policy or a durably denied admission scope must
+     * fail closed — never redirected to another channel, never handed to Dialogue.
+     */
+    private environmentPrivateTarget(channel: ChannelRef | undefined, triggerChannel: ChannelRef | undefined): string | undefined {
+        // The delivery target must be the event's OWN channel: a substituted ticket target never redirects the report,
+        // even when the live policy's first owner was changed to that new target as well.
+        if (channel === undefined || triggerChannel === undefined) return undefined
+        if (channel.source !== triggerChannel.source || channel.thread !== triggerChannel.thread
+            || channel.address.kind !== triggerChannel.address.kind
+            || channel.address.conversation_id !== triggerChannel.address.conversation_id) return undefined
+        if (channel.source !== QQ_SOURCE || channel.address.kind !== 'private') return undefined
+        const thread = channel.thread
+        if (thread === '' || channel.address.conversation_id !== thread) return undefined
+        const policy = this.channelPolicySource?.()
+        if (policy === undefined || !this.channelPolicyHealthy) return undefined
+        if (policy.owner_ids[0] !== thread || !policy.owner_ids.includes(thread)) return undefined
+        // Deny-before-reuse: a durably removed (or revoked/re-granted) owner scope stays closed until explicitly allowed.
+        if (this.admission.state(`qq:private:${thread}`).denied) return undefined
+        return thread
+    }
+    /**
+     * Round-2 B6: the test-directory report's exact Chinese metadata-only line, from the trusted trigger facts only.
+     * `undefined` for any other origin, audience or malformed field; the caller fails the environment report closed
+     * instead of falling back to the model's wording, a file, or another target.
+     */
+    private environmentReportTextOf(origin: Trigger | undefined, channel: ChannelRef): string | undefined {
+        if (origin?.source !== MYFISH_TEST_DIRECTORY || origin.human !== false || channel.address.kind !== 'private') return undefined
+        return environmentReportText({
+            relative_path: origin.meta.relative_path,
+            bytes: origin.meta.bytes,
+            sha256: origin.meta.sha256,
+            observed_at: origin.at,
+        })
+    }
+    /**
      * A sealed document is published: record the unique artifact intent on the ONE Outbox (idempotent by delivery key) and
      * enqueue the Dialogue role's closed task notice. The notice carries only the neutral filename — never the body.
      */
@@ -3005,6 +3637,40 @@ export class Runtime extends Service implements SourceHost {
         const report = latestReport(ticket)
         const reportBody = report?.document?.body?.trim() ?? ''
         const reportArtifacts = report?.document?.artifacts ?? []
+        // Round-2 B6: a test-directory report is the card's exact Chinese metadata line (same user-visible facts, never the
+        // file body or the model's wording), under the same text-delivery intent and marker that suppress the file notice.
+        // A missing report, unrenderable metadata, an unexpected artifact, a non-private/changed/unauthorized owner target
+        // or a report from a superseded Assignment FAILS CLOSED: the event source may never be expressed by the model's
+        // wording or by a file, and never re-targeted to another owner/group.
+        const environmentOrigin = origin?.source === MYFISH_TEST_DIRECTORY && origin.human === false
+        if (environmentOrigin) {
+            const target = this.environmentPrivateTarget(channel, origin?.channel)
+            const reportAssignment = report === undefined ? undefined : ticket.assignments.findLast(item => item.report === report)
+            const generationLive = report !== undefined && reportAssignment === ticket.assignments.at(-1)
+            const environmentText = target === undefined || report?.document === undefined || !generationLive
+                ? undefined : this.environmentReportTextOf(origin!, channel)
+            if (environmentText !== undefined && reportArtifacts.length === 0) {
+                const reportedAt = report?.at ?? ''
+                const textIntentId = key('text-delivery', ticket.id, reportedAt, String(report?.revision ?? ''))
+                this.outbox.send({
+                    id: textIntentId, channel, text: environmentText, kind: 'notice', ticketId: ticket.id,
+                    ...(reportAssignment === undefined ? {} : { execution: {
+                        ticketId: ticket.id, assignmentId: reportAssignment.id, ownerEpoch: ticket.assignments.indexOf(reportAssignment) + 1,
+                    } })
+                })
+                this.store.set(`myfish:text-delivery:${ticket.id}`, { intentId: textIntentId, at: reportedAt })
+                this.traceRouter('task-text-delivery', { ticketId: ticket.id, intentId: textIntentId, chars: environmentText.length, environment: true })
+                return
+            }
+            this.traceRouter('environment-report-denied', {
+                ticketId: ticket.id,
+                code: target === undefined ? 'TARGET_UNAUTHORIZED'
+                    : report?.document === undefined ? 'NO_REPORT_DOCUMENT'
+                        : reportArtifacts.length > 0 ? 'UNEXPECTED_ARTIFACTS'
+                            : !generationLive ? 'STALE_REPORT_GENERATION' : 'METADATA_UNRENDERABLE',
+            })
+            return
+        }
         if (shouldDeliverReportAsText({
           channelKind: channel.address.kind,
           reportBody,
@@ -3022,8 +3688,13 @@ export class Runtime extends Service implements SourceHost {
         const intentId = key('artifact-delivery', this.artifactDeliveryKey(ticket, info.manifestRevision, info.packageSha256))
         // Historical M34 remains an isolated branch. A non-M34 R4/R5 file is not placed on the Outbox until a precise
         // owner-private approval has been consumed; the approval transaction creates this one stable file intent.
-        const m34Bound = this.m34BindArtifact(intentId, info, channel)
-        if (m34Bound || m34PermitActive(this.store)) {
+        const b5FilesOnly = this.machine.requireB5FileSupplement === true || hasB5FileSupplementMarker(this.store)
+        if (b5FilesOnly && m34PermitActive(this.store)) {
+            this.traceRouter('file-approval-not-issued', { ticketId: ticket.id, intentId, code: 'B5_FILE_SUPPLEMENT_M34_CONFLICT' })
+            return
+        }
+        const m34Bound = !b5FilesOnly && this.m34BindArtifact(intentId, info, channel)
+        if (!b5FilesOnly && (m34Bound || m34PermitActive(this.store))) {
             this.outbox.send({
                 id: intentId, channel, text: '', kind: 'notice', ticketId: ticket.id,
                 ...(assignment !== undefined ? { execution: { ticketId: ticket.id, assignmentId: assignment.id, ownerEpoch: ticket.assignments.length } } : {}),

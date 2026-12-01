@@ -71,8 +71,9 @@ export function isShortTaskResult(body: string): boolean {
 
 /**
  * A private task result with no sealed artifacts is delivered as text, not as
- * a file notice. This also covers environment/directory tickets, whose private
- * origin channel is trusted but which have no `taskChannel` override.
+ * a file notice. Environment/directory tickets normally take the deterministic
+ * metadata branch in `onArtifactPublished`; this rule stays their fallback when
+ * an event field is malformed, and is unchanged for ordinary private tickets.
  */
 export function shouldDeliverReportAsText(input: {
   channelKind: string | undefined
@@ -82,4 +83,53 @@ export function shouldDeliverReportAsText(input: {
   return input.channelKind === 'private'
     && input.artifactCount === 0
     && isShortTaskResult(input.reportBody)
+}
+
+/**
+ * Round-2 B6: a test-directory event is not from a person, so its owner-private acknowledgement and final report are
+ * deterministic metadata texts rather than model paraphrases (the B6 real run degraded the acknowledgement to the
+ * generic fallback and answered in English). Both texts are fixed here so the same Ticket/Assignment/Outbox facts and
+ * the run budget gate keep working unchanged; ordinary human tasks never reach these helpers.
+ */
+export const ENVIRONMENT_QUEUE_TEXT = '任务已排队，等待处理。'
+
+/** Longest filename the deterministic report renders; a longer source name is capped, never echoed whole. */
+export const ENVIRONMENT_REPORT_FILENAME_MAX = 200
+
+/**
+ * A single-line, spoof-resistant rendering of a source-supplied file name: control characters (C0/C1) and line breaks
+ * become spaces, Unicode bidi/zero-width formatting is removed so a name cannot visually reorder the report, the
+ * full-width separators the report's own template uses are neutralized, and the length is bounded.
+ */
+export function safeReportFilename(value: unknown): string | undefined {
+  if (typeof value !== 'string') return undefined
+  const cleaned = value
+    .replace(/[\u0000-\u001f\u007f-\u009f\u2028\u2029]/gu, ' ')
+    .replace(/[\u200b-\u200f\u202a-\u202e\u2060-\u2069\u061c\ufeff]/gu, '')
+    .replace(/[，。：]/gu, '_')
+    .replace(/\s+/gu, ' ')
+    .trim()
+  if (cleaned === '') return undefined
+  return cleaned.length > ENVIRONMENT_REPORT_FILENAME_MAX ? cleaned.slice(0, ENVIRONMENT_REPORT_FILENAME_MAX) : cleaned
+}
+
+/**
+ * The frozen round-2 B6 card's exact metadata-only line, built from the trusted trigger facts:
+ * `检测到测试目录文件变更：{文件名}，{字节数} 字节，SHA-256 {摘要}，观测时间 {时间}。`
+ * The observation time is normalized to canonical UTC ISO-8601 so two renderings of one event always agree.
+ * A missing or malformed field returns undefined so the caller fails closed instead of guessing.
+ */
+export function environmentReportText(input: {
+  relative_path?: unknown
+  bytes?: unknown
+  sha256?: unknown
+  observed_at?: unknown
+}): string | undefined {
+  const filename = safeReportFilename(input.relative_path)
+  const bytes = input.bytes
+  const sha = typeof input.sha256 === 'string' ? input.sha256.trim().toLowerCase() : ''
+  const observedMs = typeof input.observed_at === 'string' ? Date.parse(input.observed_at.trim()) : NaN
+  if (filename === undefined || typeof bytes !== 'number' || !Number.isSafeInteger(bytes) || bytes < 0
+    || !/^[0-9a-f]{64}$/u.test(sha) || !Number.isFinite(observedMs)) return undefined
+  return `检测到测试目录文件变更：${filename}，${bytes} 字节，SHA-256 ${sha}，观测时间 ${new Date(observedMs).toISOString()}。`
 }

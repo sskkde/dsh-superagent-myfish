@@ -10,7 +10,7 @@ import type { Trigger } from '../src/core/index.ts'
 import { startRuntime, type Host } from './fixtures/host.ts'
 import { SettingsSchema } from '../src/policy.ts'
 
-const snapshot = { revision: 'core-fix', personaRevision: 'p1', diaryRevision: 'd1', moodRevision: 'm1', moodAsOf: null as string | null, audience: 'owner_private' as const, diary: [] as { at: string; text: string }[], sections: [] as { id: string; text: string }[] }
+const snapshot = { revision: 'core-fix', personaRevision: 'p1', diaryRevision: 'd1', moodRevision: 'm1', moodAsOf: null as string | null, audience: 'owner_private' as const, diary: [] as { entry_id: string; at: string; text: string }[], sections: [] as { id: string; text: string }[] }
 let h: Host
 beforeEach(async () => { h = await startRuntime() })
 afterEach(async () => { await h.stop() })

@@ -366,7 +366,7 @@ describe('rev5 D1: receipt status distinction and the dropped head blocker', () 
 })
 
 describe('Runtime R4 canonical maintenance source composition', () => {
-  it.each(['group withdrawal', 'owner transfer'] as const)('persists %s before a policy regrant', async (change) => {
+  it.each(['group withdrawal', 'owner transfer'] as const)('persists %s before a policy regrant', async (change: string) => {
     const host = await startRuntime()
     try {
       let owner = '10001'

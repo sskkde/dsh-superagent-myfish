@@ -45,6 +45,56 @@ export type AuthorityMemoryScope =
   | { readonly kind: 'scoped'; readonly allow_self: boolean; readonly peer_ids: readonly string[] }
   | { readonly kind: 'none' }
 
+/**
+ * Trusted audience scope of one opened DSH role Session: the exact memory namespace its permits cover. The scope id is
+ * a host scope (`qq:private:<thread>` / `qq:group:<thread>`), never a caller-supplied audience label.
+ */
+export interface AuthorityMaintenanceSessionScope {
+  readonly scopeId: string
+  readonly allow_self: boolean
+  readonly peer_ids: readonly string[]
+}
+
+/**
+ * One exact tuple the memory plugin relays to the OpenViking authority admission endpoint
+ * (`POST /api/v1/myfish/authority/admit`). `subject` is the deployment owner the protected memory namespace belongs
+ * to; `sources` are the currently registered canonical sources of the SAME audience with their live generations.
+ * Nothing here is wide: an absent/ambiguous tuple is `null` (the plugin then acquires no permit and the server's
+ * storage gate denies the protected surface).
+ */
+export interface MaintenanceScopeInputs {
+  readonly subject: string
+  readonly allow_self: boolean
+  readonly peer_ids: readonly string[]
+  readonly sources: readonly { readonly source_id: string; readonly generation: number }[]
+  readonly policy_epoch: number
+}
+
+/**
+ * One entry of the durable strict-v2 provenance window: a canonical source whose exact revision/generation was
+ * verified when it was captured. The row is the only strict-v2 input that survives capture-binding retention; it is
+ * never trusted over a tombstone, sourceMeta disagreement or owner/policy fence.
+ */
+export interface AuthorityProvenanceSource {
+  readonly id: string
+  readonly ownerId: string
+  readonly scopeId: string
+  readonly revision: string
+  readonly generation: number
+}
+
+/**
+ * One read-only defensive-relay withdrawal. `ownerId` is the owner that held the source/scope at withdrawal time
+ * (the plugin compares it locally; it is not server-side authorization). A `sources` entry names one exact canonical
+ * source and generation; an empty list means the whole scope was revoked and carries no trusted source. `scope: null`
+ * is reserved for an undescribable scope and must be treated as fail-closed.
+ */
+export interface MaintenanceWithdrawal {
+  readonly ownerId: string
+  readonly scope: { readonly allow_self: boolean; readonly peer_ids: readonly string[] } | null
+  readonly sources: readonly { readonly source_id: string; readonly generation: number }[]
+}
+
 /** One durable binding: a Dialogue-session user message the Router created from a real, already-received inbound. */
 export interface AuthorityInboundCapture {
   readonly inbound_id: string
@@ -145,6 +195,29 @@ export interface MyFishMemoryAuthoritySource {
   maintenanceSource?(sourceId: string): AuthorityMaintenanceSource | null
   /** Current policy decision for the target scope or one source scope. Missing/throwing callbacks deny. */
   maintenanceViewAllowed?(view: MaintenanceView): boolean
+  /**
+   * Exact DSH agent-session id -> the trusted audience scope of its memory namespace. The host re-checks the current
+   * admission barrier, channel policy and any locally withdrawn (never relayed) canonical source on every read; null
+   * means unregistered, revoked, not a memory Session, or a scope whose stale provider data must not be re-admitted.
+   */
+  maintenanceScopeOfSession?(sessionId: string): AuthorityMaintenanceSessionScope | null
+  /**
+   * Candidate canonical source ids registered for one trusted audience scope. The authority re-verifies every id
+   * (canonical binding, owner, same scope, live generation, tombstone); a malformed answer fails closed to `null`.
+   */
+  maintenanceSourceIds?(scopeId: string): readonly string[] | null
+  /**
+   * Strict-v2 durable active window (≤32) of already-verified canonical sources for one trusted audience scope. The
+   * host re-checks the preserved sourceMeta row, owner/scope and tombstones; a binding pruned by retention is not a
+   * reason to forget the verified record. Any disagreement fails the whole window closed.
+   */
+  maintenanceProvenanceWindow?(scopeId: string): readonly AuthorityProvenanceSource[] | null
+  /**
+   * Read-only defensive-relay facts: canonical source tombstones (original owner/scope) plus provably revoked scopes
+   * with no trusted source. `[]` means nothing to relay; `null` means the state cannot be verified and the caller
+   * must reject rather than guess. Never filtered by the current owner and never auto-cleared.
+   */
+  maintenanceWithdrawals?(): readonly MaintenanceWithdrawal[] | null
 }
 
 export interface MyFishMemoryAuthority {
@@ -160,6 +233,19 @@ export interface MyFishMemoryAuthority {
   sourceRef(input: { id: string; revision: string; audience: ContractAudience; purpose: string }): SourceRef | null
   /** Scoped, read-only authorization for one extraction/merge candidate set; denied results never include source IDs. */
   authorizeMaintenanceSources(input: AuthorizeMaintenanceSourcesInput): MaintenanceAuthorization
+  /**
+   * The exact admission tuple for one opened DSH Session's memory namespace, in the shape the memory plugin's permit
+   * relay consumes, or null when the Session has no current same-audience tuple. A null answer is fail-closed: the
+   * plugin acquires no permit and the OpenViking storage gate denies the protected memory surface.
+   */
+  maintenanceScopeInputs(sessionId: string): MaintenanceScopeInputs | null
+  /**
+   * Strict-v2 admission tuple over the durable ≤32 active provenance window. This is a SEPARATE interface for a fresh
+   * v2 provider; the legacy v1 provider must keep using `maintenanceScopeInputs` (full live window, no truncation).
+   */
+  maintenanceScopeInputsV2(sessionId: string): MaintenanceScopeInputs | null
+  /** Read-only defensive-relay withdrawal metadata; see `MaintenanceWithdrawal` and the source callback. */
+  maintenanceWithdrawals(): readonly MaintenanceWithdrawal[] | null
   /**
    * Canonical inbound for one session event: the verbatim user text plus its durable inbound/audience provenance, or a
    * closed refusal code. Both the message binding AND the channel-receive row must still exist.
@@ -246,6 +332,68 @@ function maintenanceDenial(
 ): MaintenanceAuthorization {
   return { ok: false, code }
 }
+
+/** Closed shape of one trusted Session scope; a private scope is exactly the owner's own namespace. */
+function closedMaintenanceSessionScope(
+  value: unknown,
+  owner: string,
+): AuthorityMaintenanceSessionScope | null {
+  if (!hasExactKeys(value, ['scopeId', 'allow_self', 'peer_ids'])) return null
+  const scopeId = value.scopeId
+  const allowSelf = value.allow_self
+  const rawPeers = value.peer_ids
+  if (!isBoundedToken(scopeId) || typeof allowSelf !== 'boolean' || !Array.isArray(rawPeers)) return null
+  const kind = maintenanceScopeKind(scopeId)
+  if (kind === null) return null
+  const peers: string[] = []
+  for (const peer of rawPeers) {
+    if (!isBoundedToken(peer) || peers.includes(peer)) return null
+    peers.push(peer)
+  }
+  if (kind === 'private') {
+    if (!allowSelf || peers.length !== 0 || scopeId !== `qq:private:${owner}`) return null
+    return Object.freeze({ scopeId, allow_self: true as const, peer_ids: Object.freeze([] as string[]) })
+  }
+  const groupId = scopeId.slice('qq:group:'.length)
+  if (allowSelf || peers.length !== 1 || peers[0] !== `qq-group-${groupId}`) return null
+  return Object.freeze({ scopeId, allow_self: false as const, peer_ids: Object.freeze([peers[0]!]) })
+}
+
+/** Closed shape of a host source state; malformed state means the authority is unavailable, not "revoked". */
+function closedMaintenanceSourceState(value: unknown): AuthoritySourceState | null {
+  if (!hasExactKeys(value, ['denied', 'generation', 'revision'])) return null
+  if (typeof value.denied !== 'boolean' || !Number.isSafeInteger(value.generation)
+    || (value.generation as number) < 0 || !(value.revision === null || isBoundedToken(value.revision))) return null
+  return { denied: value.denied, generation: value.generation as number, revision: value.revision as string | null }
+}
+
+/**
+ * Closed shape of a withdrawal scope. A private withdrawal carries no thread/peer id (only self is allowed); a
+ * group withdrawal names exactly one `qq-group-<id>` peer. Never invents a scope from an unknown value.
+ */
+function closedWithdrawalScope(
+  value: unknown,
+): { readonly allow_self: boolean; readonly peer_ids: readonly string[] } | null {
+  if (!hasExactKeys(value, ['allow_self', 'peer_ids'])) return null
+  if (typeof value.allow_self !== 'boolean' || !Array.isArray(value.peer_ids)) return null
+  const peers: string[] = []
+  for (const peer of value.peer_ids) {
+    if (!isBoundedToken(peer) || peers.includes(peer)) return null
+    peers.push(peer)
+  }
+  if (value.allow_self) {
+    if (peers.length !== 0) return null
+    return Object.freeze({ allow_self: true, peer_ids: Object.freeze([] as string[]) })
+  }
+  if (peers.length !== 1 || !peers[0]!.startsWith('qq-group-')) return null
+  if (!isBoundedToken(peers[0]!.slice('qq-group-'.length))) return null
+  return Object.freeze({ allow_self: false, peer_ids: Object.freeze([peers[0]!]) })
+}
+
+/** Bound of one admission tuple: OpenViking accepts up to 512; the plugin relays a same-audience subset of that. */
+const MAX_MAINTENANCE_SCOPE_SOURCES = 64
+/** Strict-v2 active window bound (the long-term lifecycle keeps this persisted row small). */
+const MAX_MAINTENANCE_WINDOW_SOURCES = 32
 
 export function createMyFishMemoryAuthority(source: MyFishMemoryAuthoritySource): MyFishMemoryAuthority {
   const canonicalInbound = (event: unknown): ({ ok: true } & AuthorityInboundCapture) | { ok: false; code: string } => {
@@ -490,6 +638,138 @@ export function createMyFishMemoryAuthority(source: MyFishMemoryAuthoritySource)
         }
       } catch {
         return maintenanceDenial('MAINTENANCE_AUTHORITY_UNAVAILABLE')
+      }
+    },
+    maintenanceScopeInputs(sessionId: string): MaintenanceScopeInputs | null {
+      try {
+        if (!isBoundedToken(sessionId)) return null
+        if (source.maintenanceScopeOfSession === undefined || source.maintenanceSourceIds === undefined
+          || source.maintenanceSource === undefined) return null
+        const owner = source.ownerId().trim()
+        const epoch = source.policyEpoch()
+        if (!isBoundedToken(owner) || !Number.isSafeInteger(epoch) || epoch < 0) return null
+        const scope = closedMaintenanceSessionScope(source.maintenanceScopeOfSession(sessionId), owner)
+        if (scope === null) return null
+        const candidates = source.maintenanceSourceIds(scope.scopeId)
+        if (!Array.isArray(candidates)) return null
+        // A malformed candidate list is a broken authority answer, not a reason to guess: fail the whole tuple.
+        const ids: string[] = []
+        const seen = new Set<string>()
+        for (const candidate of candidates) {
+          if (!isBoundedToken(candidate)) return null
+          if (seen.has(candidate)) continue
+          seen.add(candidate)
+          ids.push(candidate)
+        }
+        ids.sort()
+        // Conserved posture: never authorize an empty or truncated source set. The plugin relays this tuple for a
+        // whole-scope permit and the OpenViking grant accumulates sources, so admitting a subset (or nothing) after a
+        // stale/revoked/missing candidate would silently leave old provenance usable. The scope refuses instead.
+        if (ids.length === 0 || ids.length > MAX_MAINTENANCE_SCOPE_SOURCES) return null
+        const sources: { source_id: string; generation: number }[] = []
+        for (const id of ids) {
+          const canonical = source.maintenanceSource(id)
+          if (canonical === null
+            || !hasExactKeys(canonical, ['id', 'scopeId', 'ownerId', 'revision', 'generation'])
+            || canonical.id !== id || canonical.scopeId !== scope.scopeId || canonical.ownerId !== owner
+            || !isBoundedToken(canonical.revision) || !Number.isSafeInteger(canonical.generation)
+            || (canonical.generation as number) <= 0) return null
+          const state = closedMaintenanceSourceState(source.sourceState(id))
+          if (state === null) return null
+          if (state.denied || state.generation <= 0 || state.revision === null) return null
+          if (state.generation !== canonical.generation || state.revision !== canonical.revision) return null
+          sources.push(Object.freeze({ source_id: id, generation: canonical.generation as number }))
+        }
+        // The tuple must describe one stable authorization moment: an owner, epoch or scope change during the
+        // enumeration means the answer is stale and must not be admitted.
+        if (source.ownerId().trim() !== owner || source.policyEpoch() !== epoch) return null
+        const finalScope = closedMaintenanceSessionScope(source.maintenanceScopeOfSession(sessionId), owner)
+        if (finalScope === null || finalScope.scopeId !== scope.scopeId
+          || finalScope.allow_self !== scope.allow_self || finalScope.peer_ids.length !== scope.peer_ids.length
+          || finalScope.peer_ids.some((peer, index) => peer !== scope.peer_ids[index])) return null
+        return Object.freeze({
+          subject: owner,
+          allow_self: scope.allow_self,
+          peer_ids: scope.peer_ids,
+          sources: Object.freeze(sources),
+          policy_epoch: epoch as number,
+        })
+      } catch {
+        return null
+      }
+    },
+    maintenanceScopeInputsV2(sessionId: string): MaintenanceScopeInputs | null {
+      try {
+        if (typeof sessionId !== 'string' || sessionId === '' || sessionId.length > MAX_MAINTENANCE_TOKEN_LENGTH) return null
+        if (source.maintenanceScopeOfSession === undefined || source.maintenanceProvenanceWindow === undefined) return null
+        const owner = source.ownerId().trim()
+        const epoch = source.policyEpoch()
+        if (!isBoundedToken(owner) || !Number.isSafeInteger(epoch) || epoch < 0) return null
+        const scope = closedMaintenanceSessionScope(source.maintenanceScopeOfSession(sessionId), owner)
+        if (scope === null) return null
+        const window = source.maintenanceProvenanceWindow(scope.scopeId)
+        if (!Array.isArray(window) || window.length === 0 || window.length > MAX_MAINTENANCE_WINDOW_SOURCES) return null
+        const seen = new Set<string>()
+        const sources: { source_id: string; generation: number }[] = []
+        for (const entry of window) {
+          if (!hasExactKeys(entry, ['id', 'ownerId', 'scopeId', 'revision', 'generation'])) return null
+          const id = entry.id
+          const entryOwner = entry.ownerId
+          const entryScope = entry.scopeId
+          const revision = entry.revision
+          const generation = entry.generation
+          if (!isBoundedToken(id) || entryOwner !== owner || entryScope !== scope.scopeId
+            || !isBoundedToken(revision) || !Number.isSafeInteger(generation)
+            || (generation as number) < 1 || seen.has(id)) return null
+          seen.add(id)
+          sources.push(Object.freeze({ source_id: id, generation: generation as number }))
+        }
+        // Stable snapshot: the owner, epoch and Session scope must not have changed during the window read.
+        if (source.ownerId().trim() !== owner || source.policyEpoch() !== epoch) return null
+        const finalScope = closedMaintenanceSessionScope(source.maintenanceScopeOfSession(sessionId), owner)
+        if (finalScope === null || finalScope.scopeId !== scope.scopeId
+          || finalScope.allow_self !== scope.allow_self || finalScope.peer_ids.length !== scope.peer_ids.length
+          || finalScope.peer_ids.some((peer, index) => peer !== scope.peer_ids[index])) return null
+        return Object.freeze({
+          subject: owner,
+          allow_self: scope.allow_self,
+          peer_ids: scope.peer_ids,
+          sources: Object.freeze(sources),
+          policy_epoch: epoch as number,
+        })
+      } catch {
+        return null
+      }
+    },
+    maintenanceWithdrawals() {
+      try {
+        if (source.maintenanceWithdrawals === undefined) return null
+        const raw = source.maintenanceWithdrawals()
+        if (raw === null || !Array.isArray(raw)) return null
+        const seen = new Set<string>()
+        const out: MaintenanceWithdrawal[] = []
+        for (const item of raw) {
+          if (!hasExactKeys(item, ['ownerId', 'scope', 'sources'])) return null
+          const ownerId = item.ownerId
+          const rawSources = item.sources
+          if (!isBoundedToken(ownerId) || !Array.isArray(rawSources)) return null
+          const scope = item.scope === null ? null : closedWithdrawalScope(item.scope)
+          if (item.scope !== null && scope === null) return null
+          const sources: { source_id: string; generation: number }[] = []
+          for (const entry of rawSources) {
+            if (!hasExactKeys(entry, ['source_id', 'generation'])) return null
+            const sourceId = entry.source_id
+            const generation = entry.generation
+            if (!isBoundedToken(sourceId) || !Number.isSafeInteger(generation)
+              || (generation as number) < 1 || seen.has(sourceId)) return null
+            seen.add(sourceId)
+            sources.push(Object.freeze({ source_id: sourceId, generation: generation as number }))
+          }
+          out.push(Object.freeze({ ownerId, scope, sources: Object.freeze(sources) }))
+        }
+        return Object.freeze(out)
+      } catch {
+        return null
       }
     },
     canonicalInbound,

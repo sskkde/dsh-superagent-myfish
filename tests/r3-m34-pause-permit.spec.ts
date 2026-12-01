@@ -21,7 +21,7 @@ import type { ChannelV1 } from '../src/contract/schema-v1.ts'
 const BOT = 3000000001
 const OWNER = '200000001'
 const INPUT_TEXT = 'M34固定低风险测试输入：请生成一份状态说明文档并发给我。'
-const snapshot = { revision: 'core-r2', personaRevision: 'p1', diaryRevision: 'd1', moodRevision: 'm1', moodAsOf: null as string | null, audience: 'owner_private' as const, diary: [] as { at: string; text: string }[], sections: [] as { id: string; text: string }[] }
+const snapshot = { revision: 'core-r2', personaRevision: 'p1', diaryRevision: 'd1', moodRevision: 'm1', moodAsOf: null as string | null, audience: 'owner_private' as const, diary: [] as { entry_id: string; at: string; text: string }[], sections: [] as { id: string; text: string }[] }
 
 let h: Host
 afterEach(async () => { await h.stop() })

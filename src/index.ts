@@ -1,12 +1,16 @@
 /** Main plugin entry: mounts the Runtime and provides its restart callback for deployment account changes. */
 import type { Context } from '@deepseek-ai/cordis'
 import type {} from '@deepseek-ai/dsh-settings'
+import { join } from 'node:path'
 import { Runtime } from './app/runtime.ts'
 import { KV } from './kv.ts'
 import type { ChannelPolicy } from './channel/acl.ts'
 import type { RoleSnapshotSource } from './app/runtime.ts'
 import { Config, machineOf, type DeploymentConfig } from './deployment.ts'
 import { createMyFishManagementIntake, validateManagementSurface } from './router/myfish-management.ts'
+import { checkB5BudgetPin, installRound2ModelBudget } from './app/myfish-round2-model-budget.ts'
+import { b5ModelTaskLive } from './app/myfish-round2-text-budget.ts'
+import { createB6ModelBudget, installB6ModelBudget } from './app/myfish-b6-model-budget.ts'
 
 import { createQqChannelHost, qqSourceKind, type QqBridgeSendResult, type QqBridgeFileResult } from './channel/qq-channel.ts'
 import { myfishTestDirectoryKind } from './sources/myfish-test-directory.ts'
@@ -16,6 +20,25 @@ export const inject = ['agents', 'sessionController', 'sessionPersistence', 'wor
 export { Config }
 export async function apply(ctx: Context, config: DeploymentConfig): Promise<void> {
   const machine = machineOf(config)
+  // Durable B5 budget pin: a state directory that once ran under the grant cannot be restarted without it, or with a
+  // drifted window/cap/price, even if the sealed file supplement is still present. Refuse before anything is mounted.
+  const b5Pin = checkB5BudgetPin(join(machine.stateDir, 'b5-budget-pin.json'), machine.b5BudgetGrant)
+  if (!b5Pin.ok) throw new Error(`B5 budget pin refused: ${b5Pin.code}`)
+  const b6LedgerPath = join(machine.stateDir, 'b6-model-budget.json')
+  const b6ModelBudget = machine.b6CaseGrant === undefined ? undefined : createB6ModelBudget(b6LedgerPath, machine.b6CaseGrant)
+  if (b6ModelBudget !== undefined) installB6ModelBudget(ctx, b6LedgerPath, b6ModelBudget)
+  // Round-2 B4/B6: the same run grant that arms the text ledger also arms the pre-provider model budget. The listener
+  // is registered before any role session can issue a request and refuses (rather than trims) once a ceiling is hit.
+  if (machine.round2TextGrant !== undefined) {
+    installRound2ModelBudget(ctx, machine.round2TextGrant, join(machine.stateDir, 'round2-model-budget.json'))
+  }
+  // B5 run grant: the pre-provider budget is armed with the same explicit text/model allowance and is bound, at call
+  // time, to the grant's one group task. Only the deciding call on a still-empty store or the one live task may spend.
+  const b5TaskBinding: { current?: () => boolean } = {}
+  if (machine.b5BudgetGrant !== undefined) {
+    installRound2ModelBudget(ctx, machine.b5BudgetGrant, join(machine.stateDir, 'b5-model-budget.json'),
+      () => b5TaskBinding.current?.() === true)
+  }
   // Volatile trusted policy accessor: read on every inbound AND on every security pass, so a grant removed in
   // the host config is revoked through the production chain before the next role/tool/send is admitted.
   // R5 §4.2/§5.3: the single management owner binding, read fresh on every management decision (volatile config).
@@ -48,7 +71,15 @@ export async function apply(ctx: Context, config: DeploymentConfig): Promise<voi
   const restart = (): void => {
     ctx.fiber.restart().then(() => { ctx.get('settings')?.describe() }).catch((error: unknown) => { ctx.logger.error('dsh-superagent restart failed: %s', String(error)) })
   }
-  const runtime = new Runtime(ctx, machine, restart)
+  const runtime = new Runtime(ctx, machine, restart, machine.b6CaseGrant === undefined ? undefined : {
+    grant: machine.b6CaseGrant, now: () => Date.now(), real: true, openModelRound: true, modelBudget: b6ModelBudget!,
+  })
+  if (machine.b5BudgetGrant !== undefined) {
+    const grant = machine.b5BudgetGrant
+    // The B5 model budget refuses unless the grant's one group task is live, or the store is still untouched and the
+    // deciding call is about to create it; a second task, an ended ticket or a pre-existing unrelated ticket refuses.
+    b5TaskBinding.current = () => b5ModelTaskLive(runtime.store, grant)
+  }
   // E03 production wiring: the Router observes the SAME trusted policy accessor the channel admits with.
   runtime.setChannelPolicySource(currentPolicy)
   // R2 §8.1: the core plugin provides the read-only identity snapshot; without it role sessions fail closed.
@@ -181,7 +212,7 @@ export { KV } from './kv.ts'
 // R4 memory/persona/Jev surface: the typed Jev seam and the owner management intake (isolation fixture drives these).
 export { createJevAdapter, parseJevResponse, jevRequestFields } from './router/jev-adapter.ts'
 export { createMyFishMemoryAuthority, MYFISH_POLICY_SCOPE } from './router/myfish-memory-authority.ts'
-export type { MyFishMemoryAuthority, MyFishMemoryAuthoritySource, AuthoritySentReceipt, AuthoritySourceState } from './router/myfish-memory-authority.ts'
+export type { MyFishMemoryAuthority, MyFishMemoryAuthoritySource, AuthorityMaintenanceSessionScope, AuthoritySentReceipt, AuthoritySourceState, MaintenanceScopeInputs } from './router/myfish-memory-authority.ts'
 export { myfishTestDirectoryKind, TestDirectoryWatcher, TestDirectoryConfigSchema, MYFISH_TEST_DIRECTORY, MYFISH_TEST_DIRECTORY_HEALTH } from './sources/myfish-test-directory.ts'
 export type { EnvironmentEvent, EnvironmentIntake, EnvironmentIntakeResult, TestDirectoryConfig } from './sources/myfish-test-directory.ts'
 export { JEV_DEADLINE_MS_DEFAULT, JEV_SAFE_INPUT_MAX_CHARS } from './router/jev-port.ts'

@@ -137,7 +137,9 @@ export function subagentRuntime(agents: Map<string, FakeAgent>) {
  * @param options.directory - reuse an existing state directory (a real restart); otherwise a fresh temp directory.
  * @param options.keep - leave the directory on stop, so a later `startRuntime` can reopen the same SQLite/Runtime.
  */
-export async function startRuntime(seed?: (store: Store) => void, options: { directory?: string; keep?: boolean } = {}) {
+export async function startRuntime(seed?: (store: Store) => void, options: {
+  directory?: string; keep?: boolean; b6Isolation?: ConstructorParameters<typeof Runtime>[3]
+} = {}) {
   const directory = options.directory ?? mkdtempSync(join(tmpdir(), 'orchestrator-host-'))
   const AGENT = join(directory, 'agent-gh'), BOT = join(directory, 'lark-bot')
   const repository = { default_branch: 'master', permissions: { push: true } }
@@ -272,7 +274,7 @@ export async function startRuntime(seed?: (store: Store) => void, options: { dir
   seeded.saveSettings(SettingsSchema.parse({ ...seeded.settings(), sources }))
   seed?.(seeded)
   seeded.close()
-  const runtime = new Runtime(ctx, testMachine({ stateDir: directory }), vi.fn())
+  const runtime = new Runtime(ctx, testMachine({ stateDir: directory }), vi.fn(), options.b6Isolation)
   await runtime.ready
   runtime.sources.register(feishuKind); runtime.sources.register(githubKind)
   const settings = runtime.store.settings()

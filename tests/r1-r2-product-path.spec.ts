@@ -20,7 +20,7 @@ import { KV } from '../src/kv.ts'
 import { approvalReference, resolveDecision } from '../src/channel/qq-channel.ts'
 import { feishu, startRuntime, type Host } from './fixtures/host.ts'
 
-const snapshot = { revision: 'core-r1', personaRevision: 'p1', diaryRevision: 'd1', moodRevision: 'm1', moodAsOf: null as string | null, audience: 'owner_private' as const, diary: [] as { at: string; text: string }[], sections: [] as { id: string; text: string }[] }
+const snapshot = { revision: 'core-r1', personaRevision: 'p1', diaryRevision: 'd1', moodRevision: 'm1', moodAsOf: null as string | null, audience: 'owner_private' as const, diary: [] as { entry_id: string; at: string; text: string }[], sections: [] as { id: string; text: string }[] }
 let h: Host
 beforeEach(async () => { h = await startRuntime() })
 afterEach(async () => { await h.stop() })

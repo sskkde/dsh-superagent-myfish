@@ -641,7 +641,7 @@ it('accepts silently under a rule that says so, gives the worker the rule proced
 
 it('records worker reports, binds the task PR, ends the ticket on ready without a PR, and relays attention — R2 关闭旧直发旁路（§8.2/UT18）', async () => {
     // B04: the terminal notice is Dialogue-composed, so the role's snapshot source must be available.
-    runtime.setCoreSource(() => ({ revision: 'core-r1', snapshot: () => ({ revision: 'core-r1', personaRevision: 'p1', diaryRevision: 'd1', moodRevision: 'm1', moodAsOf: null as string | null, audience: 'owner_private' as const, diary: [] as { at: string; text: string }[], sections: [] }), management: { parse: () => ({ ok: false as const, code: 'NOT_A_COMMAND' }), execute: async () => ({ ok: false as const, code: 'NOT_A_COMMAND' }) } }))
+    runtime.setCoreSource(() => ({ revision: 'core-r1', snapshot: () => ({ revision: 'core-r1', personaRevision: 'p1', diaryRevision: 'd1', moodRevision: 'm1', moodAsOf: null as string | null, audience: 'owner_private' as const, diary: [] as { entry_id: string; at: string; text: string }[], sections: [] }), management: { parse: () => ({ ok: false as const, code: 'NOT_A_COMMAND' }), execute: async () => ({ ok: false as const, code: 'NOT_A_COMMAND' }) } }))
     const { ticket, sessionId } = await acceptedTicket()
     expectLegacyReplyToolsAbsent(runtime.masterId, sessionId)
     deliveries.mockClear()
@@ -1799,7 +1799,7 @@ it('releases the database and the state directory lock when it fails to start, s
 
 it('tells the conversation that the PR merged when work a restart recovered ends with it later', async () => {
     // B04: the terminal notice is Dialogue-composed, so the role's snapshot source must be available.
-    runtime.setCoreSource(() => ({ revision: 'core-r1', snapshot: () => ({ revision: 'core-r1', personaRevision: 'p1', diaryRevision: 'd1', moodRevision: 'm1', moodAsOf: null as string | null, audience: 'owner_private' as const, diary: [] as { at: string; text: string }[], sections: [] }), management: { parse: () => ({ ok: false as const, code: 'NOT_A_COMMAND' }), execute: async () => ({ ok: false as const, code: 'NOT_A_COMMAND' }) } }))
+    runtime.setCoreSource(() => ({ revision: 'core-r1', snapshot: () => ({ revision: 'core-r1', personaRevision: 'p1', diaryRevision: 'd1', moodRevision: 'm1', moodAsOf: null as string | null, audience: 'owner_private' as const, diary: [] as { entry_id: string; at: string; text: string }[], sections: [] }), management: { parse: () => ({ ok: false as const, code: 'NOT_A_COMMAND' }), execute: async () => ({ ok: false as const, code: 'NOT_A_COMMAND' }) } }))
     const { ticket, sessionId } = await acceptedTicket()
     await runTool(sessionId, 'orchestrator_report', { state: 'progress', summary: 'pr open', pr_number: 42 })
     // The host restarted with the worker mid-work: its Assignment starts again with a recovery note.

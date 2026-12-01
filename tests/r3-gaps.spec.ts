@@ -333,7 +333,7 @@ describe('R3 gaps A4: the per-task delivery constraints view and the expansion r
 describe('R3 gaps A7: unresolved-effect bindings are machine-enforced', () => {
   it('[RT04-BIND] the report keeps well-formed bindings durably, the handoff names them, and the new owner\u2019s matching call is refused', async () => {
     const host = await startRuntime()
-    host.runtime.setCoreSource(() => ({ revision: 'core-r1', snapshot: () => ({ revision: 'core-r1', personaRevision: 'p1', diaryRevision: 'd1', moodRevision: 'm1', moodAsOf: null as string | null, audience: 'owner_private' as const, diary: [] as { at: string; text: string }[], sections: [] }), management: { parse: () => ({ ok: false as const, code: 'NOT_A_COMMAND' }), execute: async () => ({ ok: false as const, code: 'NOT_A_COMMAND' }) } }))
+    host.runtime.setCoreSource(() => ({ revision: 'core-r1', snapshot: () => ({ revision: 'core-r1', personaRevision: 'p1', diaryRevision: 'd1', moodRevision: 'm1', moodAsOf: null as string | null, audience: 'owner_private' as const, diary: [] as { entry_id: string; at: string; text: string }[], sections: [] }), management: { parse: () => ({ ok: false as const, code: 'NOT_A_COMMAND' }), execute: async () => ({ ok: false as const, code: 'NOT_A_COMMAND' }) } }))
     try {
       const { ticket, sessionId } = await startRuntimeTicket(host)
       const digest = digestOf({ thread: 'github:99', reason: 'watch CI' })
@@ -428,7 +428,7 @@ describe('R3 gaps A5: new inputs reach a direct round\u2019s task session', () =
 describe('R3 gaps A6: provider-reported usage settles onto the durable budget', () => {
   it('[RT23-TOKENS] an assistant/message usage event reaches the ticket\u2019s budget; unknown usage stays absent', async () => {
     const host = await startRuntime()
-    host.runtime.setCoreSource(() => ({ revision: 'core-r1', snapshot: () => ({ revision: 'core-r1', personaRevision: 'p1', diaryRevision: 'd1', moodRevision: 'm1', moodAsOf: null as string | null, audience: 'owner_private' as const, diary: [] as { at: string; text: string }[], sections: [] }), management: { parse: () => ({ ok: false as const, code: 'NOT_A_COMMAND' }), execute: async () => ({ ok: false as const, code: 'NOT_A_COMMAND' }) } }))
+    host.runtime.setCoreSource(() => ({ revision: 'core-r1', snapshot: () => ({ revision: 'core-r1', personaRevision: 'p1', diaryRevision: 'd1', moodRevision: 'm1', moodAsOf: null as string | null, audience: 'owner_private' as const, diary: [] as { entry_id: string; at: string; text: string }[], sections: [] }), management: { parse: () => ({ ok: false as const, code: 'NOT_A_COMMAND' }), execute: async () => ({ ok: false as const, code: 'NOT_A_COMMAND' }) } }))
     try {
       const { ticket, sessionId } = await startRuntimeTicket(host)
       const agent = host.agents.get(sessionId)!

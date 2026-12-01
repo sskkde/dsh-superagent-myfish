@@ -52,6 +52,13 @@ export interface OutboxHost {
   readonly artifactGate?: M34OutboxGate
   /** Live gate for newly bound Dialogue receipts, re-read immediately before transport; unflagged legacy intents bypass it. */
   readonly validateDialogueDelivery?: (binding: DialogueRoleDeliveryBinding, message: OutboundMessage) => boolean
+  /**
+   * Run-only one-shot text budget (round-2 B4/B6). Called synchronously immediately before the external text submit, with
+   * the same durable attempt already begun; a refusal is provably not submitted, settles the receipt and is never retried.
+   */
+  readonly reserveTextAttempt?: (receipt: OutboundMessage) => { ok: true } | { ok: false; code: string }
+  /** A closed-scope run must never fall through to the legacy transport. */
+  readonly requireDurableDelivery?: boolean
   readonly commands: Commands
   paused(): boolean
 }
@@ -236,6 +243,13 @@ export class Outbox implements OutboxPort {
     if (store.receipts.behind(id, FAILURES_BEFORE_ERROR)) throw new Later('An earlier message of this ticket to this conversation waits')
     if (!sources.channelAllowed(receipt.channel)) { store.receipts.settle(receipt, 'channelIgnored'); return }
     const durable = sources.instance(receipt.channel.source) !== undefined && sources.durable(receipt.channel.source)
+    if (!durable && this.host.requireDurableDelivery === true) {
+      store.atomic(() => {
+        store.deliveries.settle(id, 'failed', false)
+        store.receipts.settle(receipt, 'channelIgnored')
+      })
+      return
+    }
     if (durable) {
       // R1 §7.3: durable attempt ledger. unknown/sent are terminal (never re-sent); the attempt is committed BEFORE
       // dispatch and `may_have_submitted` immediately before the external submit (R3 §3.4). Only a provably-not-submitted
@@ -333,6 +347,17 @@ export class Outbox implements OutboxPort {
           || store.receipts.get(id)?.status !== 'pending')) {
           this.dropDialogueReceipt(receipt, attemptId, staged)
           return
+        }
+        if (receipt.artifact === undefined) {
+          const reservation = this.host.reserveTextAttempt?.(receipt)
+          if (reservation !== undefined && !reservation.ok) {
+            store.atomic(() => {
+              store.deliveries.resolveAttempt(id, attemptId!, 'not_submitted', undefined, reservation.code)
+              store.deliveries.settle(id, 'failed', false)
+            })
+            store.receipts.settle(receipt, 'channelIgnored')
+            return
+          }
         }
         store.atomic(() => store.deliveries.maySubmit(id, attemptId!))
         sent = await sources.send(receipt, commands, staged === undefined ? undefined : { path: staged.stagingPath, bytes: staged.bytes, sha256: staged.packageSha256 })

@@ -4,7 +4,7 @@
  */
 import { createHash } from 'node:crypto'
 import { executionRefOf, type ExecutionRef, type OutboundMessage, type Trigger } from '../core/index.ts'
-import { KV } from '../kv.ts'
+import { KV, type Key } from '../kv.ts'
 import { acceptApproval } from '../router/decide.ts'
 import { Approvals, MYFISH_FILE_UPLOAD_ACTION, type ApprovalRequest, type FileDeliveryApprovalV1 } from '../router/approval.ts'
 import type { Store } from './store.ts'
@@ -13,8 +13,172 @@ import type { ArtifactManifestV1 } from './artifacts.ts'
 
 export const MYFISH_FILE_ATTEMPT_LIMIT = 4
 export const MYFISH_FILE_MAX_BYTES = 65_536
+export const B5_FILE_SUPPLEMENT_RUN_ID = 'r4r5-20261129T090500Z-7c2d94b1'
+export const B5_FILE_SUPPLEMENT_EXPIRES_AT = '2026-12-01T18:00:00+08:00'
+export const B5_FILE_SUPPLEMENT_CASE_WINDOW_MS = 60 * 60 * 1000
+const B5_FILE_SUPPLEMENT_PRIOR_ATTEMPTS = 4
 const MYFISH_FILE_ATTEMPTS_KEY = 'myfish.file-attempts'
+const B5_FILE_SUPPLEMENT_KEY = 'myfish.file-attempt-supplement' as Key<B5FileSupplementMarker>
 const sha256 = (text: string): string => createHash('sha256').update(text, 'utf8').digest('hex')
+
+/** Trusted run-only authorization facts plus the exact post-seal artifact binding, supplied by the isolated Machine config. */
+export interface B5FileSupplement {
+  readonly runId: string
+  readonly authorizationRef: string
+  readonly priorAttempts: 4
+  readonly ownerId: string
+  readonly groupId: string
+  readonly expiresAt: string
+  readonly caseStartedAt: string
+  readonly ticketId: string
+  readonly assignmentId: string
+  readonly ownerEpoch: number
+  readonly intentId: string
+  readonly approvalId: string
+  readonly manifestId: string
+  readonly manifestRevision: number
+  readonly manifestDigest: string
+  readonly packageArtifactId: string
+  readonly packageSha256: string
+  readonly bytes: number
+  readonly filename: string
+  readonly deliveryKey: string
+}
+
+interface B5FileSupplementMarker {
+  readonly schema_version: 1
+  readonly run_id: typeof B5_FILE_SUPPLEMENT_RUN_ID
+  readonly prior_attempts: 4
+  readonly mode: 'required' | 'armed' | 'consumed' | 'invalid'
+  readonly grant?: B5FileSupplement
+  readonly binding?: B5FileSupplementBinding
+  readonly consumed_at?: string
+}
+
+interface B5FileSupplementBinding {
+  readonly approvalId: string
+  readonly intentId: string
+  readonly ticketId: string
+  readonly assignmentId: string
+  readonly ownerEpoch: number
+  readonly ownerId: string
+  readonly groupId: string
+  readonly manifestId: string
+  readonly manifestRevision: number
+  readonly manifestDigest: string
+  readonly packageArtifactId: string
+  readonly packageSha256: string
+  readonly bytes: number
+  readonly filename: string
+  readonly deliveryKey: string
+}
+
+const B5_FILE_SUPPLEMENT_KEYS = [
+  'runId', 'authorizationRef', 'priorAttempts', 'ownerId', 'groupId', 'expiresAt', 'caseStartedAt', 'ticketId',
+  'assignmentId', 'ownerEpoch', 'intentId', 'approvalId', 'manifestId', 'manifestRevision', 'manifestDigest',
+  'packageArtifactId', 'packageSha256', 'bytes', 'filename', 'deliveryKey',
+] as const
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === 'object' && value !== null && !Array.isArray(value)
+}
+
+function hasExactKeys(value: Record<string, unknown>, keys: readonly string[]): boolean {
+  const actual = Object.keys(value).sort()
+  const expected = [...keys].sort()
+  return actual.length === expected.length && actual.every((key, index) => key === expected[index])
+}
+
+function boundedId(value: unknown): value is string {
+  return typeof value === 'string' && /^[A-Za-z0-9_.@-]{1,128}$/u.test(value)
+}
+
+function normalizeB5FileSupplement(value: unknown): B5FileSupplement | undefined {
+  if (!isRecord(value) || !hasExactKeys(value, B5_FILE_SUPPLEMENT_KEYS)) return undefined
+  if (value.runId !== B5_FILE_SUPPLEMENT_RUN_ID || typeof value.authorizationRef !== 'string'
+    || value.authorizationRef.trim() === '' || value.authorizationRef.length > 256
+    || value.priorAttempts !== B5_FILE_SUPPLEMENT_PRIOR_ATTEMPTS || !boundedId(value.ownerId) || !boundedId(value.groupId)
+    || typeof value.expiresAt !== 'string' || Date.parse(value.expiresAt) !== Date.parse(B5_FILE_SUPPLEMENT_EXPIRES_AT)
+    || typeof value.caseStartedAt !== 'string' || !Number.isFinite(Date.parse(value.caseStartedAt))
+    || !boundedId(value.ticketId) || !boundedId(value.assignmentId)
+    || !Number.isSafeInteger(value.ownerEpoch) || (value.ownerEpoch as number) < 1
+    || typeof value.intentId !== 'string' || !/^[0-9a-f]{32}$/u.test(value.intentId)
+    || value.approvalId !== value.intentId || !boundedId(value.manifestId)
+    || !Number.isSafeInteger(value.manifestRevision) || (value.manifestRevision as number) < 1
+    || typeof value.manifestDigest !== 'string' || !/^[0-9a-f]{64}$/u.test(value.manifestDigest)
+    || !boundedId(value.packageArtifactId) || typeof value.packageSha256 !== 'string' || !/^[0-9a-f]{64}$/u.test(value.packageSha256)
+    || !Number.isSafeInteger(value.bytes) || (value.bytes as number) < 1 || (value.bytes as number) > MYFISH_FILE_MAX_BYTES
+    || typeof value.filename !== 'string' || !value.filename.toLowerCase().endsWith('.md')
+    || value.deliveryKey !== value.intentId) return undefined
+  return {
+    runId: B5_FILE_SUPPLEMENT_RUN_ID, authorizationRef: value.authorizationRef, priorAttempts: B5_FILE_SUPPLEMENT_PRIOR_ATTEMPTS,
+    ownerId: value.ownerId, groupId: value.groupId, expiresAt: B5_FILE_SUPPLEMENT_EXPIRES_AT, caseStartedAt: value.caseStartedAt,
+    ticketId: value.ticketId, assignmentId: value.assignmentId, ownerEpoch: value.ownerEpoch as number,
+    intentId: value.intentId, approvalId: value.approvalId, manifestId: value.manifestId,
+    manifestRevision: value.manifestRevision as number, manifestDigest: value.manifestDigest,
+    packageArtifactId: value.packageArtifactId, packageSha256: value.packageSha256, bytes: value.bytes as number,
+    filename: value.filename, deliveryKey: value.deliveryKey,
+  }
+}
+
+function sameB5FileSupplement(left: B5FileSupplement, right: B5FileSupplement): boolean {
+  return B5_FILE_SUPPLEMENT_KEYS.every(key => left[key] === right[key])
+}
+
+const B5_FILE_SUPPLEMENT_BINDING_KEYS = [
+  'approvalId', 'intentId', 'ticketId', 'assignmentId', 'ownerEpoch', 'ownerId', 'groupId', 'manifestId',
+  'manifestRevision', 'manifestDigest', 'packageArtifactId', 'packageSha256', 'bytes', 'filename', 'deliveryKey',
+] as const
+
+function normalizeB5FileSupplementBinding(value: unknown): B5FileSupplementBinding | undefined {
+  if (!isRecord(value) || !hasExactKeys(value, B5_FILE_SUPPLEMENT_BINDING_KEYS)
+    || typeof value.approvalId !== 'string' || !/^[0-9a-f]{32}$/u.test(value.approvalId)
+    || value.intentId !== value.approvalId || !boundedId(value.ticketId) || !boundedId(value.assignmentId)
+    || !Number.isSafeInteger(value.ownerEpoch) || (value.ownerEpoch as number) < 1
+    || !boundedId(value.ownerId) || !boundedId(value.groupId) || !boundedId(value.manifestId)
+    || !Number.isSafeInteger(value.manifestRevision) || (value.manifestRevision as number) < 1
+    || typeof value.manifestDigest !== 'string' || !/^[0-9a-f]{64}$/u.test(value.manifestDigest)
+    || !boundedId(value.packageArtifactId) || typeof value.packageSha256 !== 'string' || !/^[0-9a-f]{64}$/u.test(value.packageSha256)
+    || !Number.isSafeInteger(value.bytes) || (value.bytes as number) < 1 || (value.bytes as number) > MYFISH_FILE_MAX_BYTES
+    || typeof value.filename !== 'string' || !value.filename.toLowerCase().endsWith('.md') || value.deliveryKey !== value.intentId) return undefined
+  return {
+    approvalId: value.approvalId, intentId: value.intentId, ticketId: value.ticketId, assignmentId: value.assignmentId,
+    ownerEpoch: value.ownerEpoch as number, ownerId: value.ownerId, groupId: value.groupId, manifestId: value.manifestId,
+    manifestRevision: value.manifestRevision as number, manifestDigest: value.manifestDigest,
+    packageArtifactId: value.packageArtifactId, packageSha256: value.packageSha256, bytes: value.bytes as number,
+    filename: value.filename, deliveryKey: value.deliveryKey,
+  }
+}
+
+function isB5FileSupplementMarker(value: unknown): value is B5FileSupplementMarker {
+  if (!isRecord(value) || value.schema_version !== 1 || value.run_id !== B5_FILE_SUPPLEMENT_RUN_ID
+    || value.prior_attempts !== B5_FILE_SUPPLEMENT_PRIOR_ATTEMPTS
+    || !['required', 'armed', 'consumed', 'invalid'].includes(String(value.mode))) return false
+  const base = ['schema_version', 'run_id', 'prior_attempts', 'mode']
+  if (value.mode === 'invalid' || value.mode === 'required') return hasExactKeys(value, base)
+  const grant = normalizeB5FileSupplement(value.grant)
+  if (grant === undefined || !hasExactKeys(value, value.mode === 'armed'
+    ? [...base, 'grant'] : [...base, 'grant', 'binding', 'consumed_at'])) return false
+  if (value.mode === 'armed') return true
+  return normalizeB5FileSupplementBinding(value.binding) !== undefined
+    && typeof value.consumed_at === 'string' && Number.isFinite(Date.parse(value.consumed_at))
+}
+
+/** True for an armed, consumed, malformed, or unreadable marker; callers must suppress legacy/M34 file routing. */
+export function hasB5FileSupplementMarker(store: Pick<Store, 'get'>): boolean {
+  try { return store.get(B5_FILE_SUPPLEMENT_KEY) !== undefined }
+  catch { return true }
+}
+
+interface B5FileSupplementSetup {
+  readonly strict: boolean
+  readonly grant?: B5FileSupplement
+  readonly code?: string
+}
+
+function supplementMarkerBase(mode: B5FileSupplementMarker['mode']): Pick<B5FileSupplementMarker, 'schema_version' | 'run_id' | 'prior_attempts' | 'mode'> {
+  return { schema_version: 1, run_id: B5_FILE_SUPPLEMENT_RUN_ID, prior_attempts: B5_FILE_SUPPLEMENT_PRIOR_ATTEMPTS, mode }
+}
 
 export interface MyFishFilePolicy {
   readonly owner_ids: readonly string[]
@@ -227,42 +391,172 @@ export function consumeMyFishFileApproval(input: {
   })
 }
 
+function initializeB5FileSupplement(store: Store, requireSupplement: boolean | undefined, rawSupplement: unknown): B5FileSupplementSetup {
+  let observed: unknown
+  try { observed = store.get(B5_FILE_SUPPLEMENT_KEY) }
+  catch { return { strict: true, code: 'FILE_SUPPLEMENT_STATE_UNAVAILABLE' } }
+  const supplied = rawSupplement !== undefined
+  const strict = requireSupplement === true || supplied || observed !== undefined
+  if (!strict) return { strict: false }
+  const grant = supplied ? normalizeB5FileSupplement(rawSupplement) : undefined
+  let setupCode: string | undefined
+  try {
+    store.atomic(() => {
+      const current = store.get(B5_FILE_SUPPLEMENT_KEY)
+      if (current === undefined) {
+        let marker: B5FileSupplementMarker
+        if (requireSupplement !== true || (supplied && grant === undefined)) {
+          marker = { ...supplementMarkerBase('invalid') }
+          setupCode = 'FILE_SUPPLEMENT_CONFIGURATION_INVALID'
+        } else if (grant === undefined) {
+          marker = { ...supplementMarkerBase('required') }
+          setupCode = 'FILE_SUPPLEMENT_NOT_BOUND'
+        } else {
+          marker = { ...supplementMarkerBase('armed'), grant }
+        }
+        store.set(B5_FILE_SUPPLEMENT_KEY, marker)
+        return
+      }
+      if (!isB5FileSupplementMarker(current)) { setupCode = 'FILE_SUPPLEMENT_STATE_INVALID'; return }
+      if (current.mode === 'invalid') { setupCode = 'FILE_SUPPLEMENT_STATE_INVALID'; return }
+      if (requireSupplement !== true) { setupCode = 'FILE_SUPPLEMENT_CONFIG_REQUIRED'; return }
+      if (grant === undefined) { setupCode = 'FILE_SUPPLEMENT_NOT_BOUND'; return }
+      if (current.mode === 'required') {
+        store.set(B5_FILE_SUPPLEMENT_KEY, { ...supplementMarkerBase('armed'), grant })
+        return
+      }
+      if (current.grant === undefined || !sameB5FileSupplement(current.grant, grant)) {
+        setupCode = 'FILE_SUPPLEMENT_CONFIGURATION_CONFLICT'
+      }
+    })
+  } catch {
+    return { strict: true, code: 'FILE_SUPPLEMENT_STATE_UNAVAILABLE' }
+  }
+  return { strict: true, ...(grant === undefined ? {} : { grant }), ...(setupCode === undefined ? {} : { code: setupCode }) }
+}
+
+function supplementBindingFor(store: Store, grant: B5FileSupplement, request: ApprovalRequest,
+  intentId: string, receipt: { ticketId?: string; execution?: OutboundMessage['execution'] }, ownerId: string,
+  policy: MyFishFilePolicy): B5FileSupplementBinding | undefined {
+  const file = request.fileDelivery
+  if (file === undefined || grant.intentId !== intentId || grant.approvalId !== request.id || request.id !== intentId
+    || grant.ticketId !== request.ticketId || receipt.ticketId !== grant.ticketId
+    || grant.assignmentId !== request.assignmentId || grant.ownerEpoch !== request.ownerEpoch
+    || receipt.execution?.ticketId !== grant.ticketId || receipt.execution.assignmentId !== grant.assignmentId
+    || receipt.execution.ownerEpoch !== grant.ownerEpoch || ownerId !== grant.ownerId || request.recipient !== grant.ownerId
+    || request.manifestDigest !== grant.manifestDigest || file.intentId !== grant.intentId || file.deliveryKey !== grant.deliveryKey
+    || file.manifestId !== grant.manifestId || file.manifestRevision !== grant.manifestRevision
+    || file.packageArtifactId !== grant.packageArtifactId || file.packageSha256 !== grant.packageSha256
+    || file.bytes !== grant.bytes || file.filename !== grant.filename || file.channel.source !== 'qq'
+    || file.channel.address.kind !== 'private' || file.channel.thread !== grant.ownerId
+    || file.channel.address.conversation_id !== grant.ownerId || !policy.owner_ids.includes(grant.ownerId)
+    || !policy.allowed_groups.includes(grant.groupId)) return undefined
+  const ticket = store.tickets.get(grant.ticketId)
+  const origin = ticket === undefined ? undefined : store.triggers.get(ticket.origin.triggerId)
+  if (origin === undefined || origin.source !== 'qq' || origin.human !== true || origin.actor.source !== 'qq'
+    || origin.actor.id !== grant.ownerId || origin.channel?.source !== 'qq' || origin.channel.address?.kind !== 'group'
+    || origin.channel.thread !== grant.groupId || origin.channel.address.conversation_id !== grant.groupId) return undefined
+  return {
+    approvalId: request.id, intentId, ticketId: request.ticketId, assignmentId: request.assignmentId,
+    ownerEpoch: request.ownerEpoch, ownerId: grant.ownerId, groupId: grant.groupId,
+    manifestId: file.manifestId, manifestRevision: file.manifestRevision, manifestDigest: request.manifestDigest,
+    packageArtifactId: file.packageArtifactId, packageSha256: file.packageSha256, bytes: file.bytes,
+    filename: file.filename, deliveryKey: file.deliveryKey,
+  }
+}
+
+function supplementBindingMatchesGrant(binding: B5FileSupplementBinding, grant: B5FileSupplement): boolean {
+  return binding.approvalId === grant.approvalId && binding.intentId === grant.intentId && binding.ticketId === grant.ticketId
+    && binding.assignmentId === grant.assignmentId && binding.ownerEpoch === grant.ownerEpoch && binding.ownerId === grant.ownerId
+    && binding.groupId === grant.groupId && binding.manifestId === grant.manifestId
+    && binding.manifestRevision === grant.manifestRevision && binding.manifestDigest === grant.manifestDigest
+    && binding.packageArtifactId === grant.packageArtifactId && binding.packageSha256 === grant.packageSha256
+    && binding.bytes === grant.bytes && binding.filename === grant.filename && binding.deliveryKey === grant.deliveryKey
+}
+
+function supplementDeadlineCode(grant: B5FileSupplement, requestExpiresAt: string, nowMs: number): string | undefined {
+  const caseStartedAt = Date.parse(grant.caseStartedAt)
+  const runExpiresAt = Date.parse(grant.expiresAt)
+  const approvalExpiresAt = Date.parse(requestExpiresAt)
+  if (!Number.isFinite(caseStartedAt) || !Number.isFinite(runExpiresAt) || !Number.isFinite(approvalExpiresAt)
+    || !Number.isFinite(nowMs)) return 'FILE_SUPPLEMENT_TIME_INVALID'
+  if (nowMs < caseStartedAt) return 'FILE_SUPPLEMENT_NOT_STARTED'
+  const deadline = Math.min(runExpiresAt, caseStartedAt + B5_FILE_SUPPLEMENT_CASE_WINDOW_MS, approvalExpiresAt)
+  return nowMs >= deadline ? 'FILE_SUPPLEMENT_EXPIRED' : undefined
+}
+
 export function createMyFishFileGate(store: Store, options: {
   ownerId: () => string; policy?: () => MyFishFilePolicy | undefined; now?: () => string
+  requireSupplement?: boolean; supplement?: B5FileSupplement
 }): MyFishFileGate {
   const now = options.now ?? (() => new Date().toISOString())
+  const supplementSetup = initializeB5FileSupplement(store, options.requireSupplement, options.supplement)
   return {
-    verifyIntent: (intentId, receipt) => store.atomic(() => {
-      const artifact = receipt.artifact
-      if (artifact === undefined) return { ok: false, code: 'FILE_INTENT_NOT_ARTIFACT' }
-      if (receipt.channel.address?.kind !== 'private') return { ok: false, code: 'FILE_TARGET_NOT_PRIVATE' }
-      if (!artifact.filename.toLowerCase().endsWith('.md')) return { ok: false, code: 'FILE_NOT_MARKDOWN' }
-      if (artifact.bytes <= 0 || artifact.bytes > MYFISH_FILE_MAX_BYTES) return { ok: false, code: 'FILE_OVERSIZE' }
-      if ((store.deliveries.get(intentId)?.attempts ?? 0) > 0) return { ok: false, code: 'FILE_ATTEMPT_CONSUMED' }
-      const used = typeof store.get(MYFISH_FILE_ATTEMPTS_KEY) === 'number' ? store.get<number>(MYFISH_FILE_ATTEMPTS_KEY)! : 0
-      if (used >= MYFISH_FILE_ATTEMPT_LIMIT) return { ok: false, code: 'FILE_BUDGET_EXCEEDED' }
-      const request = store.get(KV.approvals.request(intentId))
-      if (request === undefined || request.action !== MYFISH_FILE_UPLOAD_ACTION || request.fileDelivery === undefined
-        || request.consumedAt === null) return { ok: false, code: 'FILE_APPROVAL_REQUIRED' }
-      if (request.revokedAt !== null) return { ok: false, code: 'FILE_APPROVAL_REVOKED' }
-      const nowMs = Date.parse(now())
-      const expiresAtMs = Date.parse(request.expiresAt)
-      const consumedAtMs = request.consumedAt === null ? NaN : Date.parse(request.consumedAt)
-      if (!Number.isFinite(nowMs) || !Number.isFinite(expiresAtMs) || nowMs >= expiresAtMs) return { ok: false, code: 'FILE_APPROVAL_EXPIRED' }
-      if (!Number.isFinite(consumedAtMs) || consumedAtMs > nowMs) return { ok: false, code: 'FILE_APPROVAL_REQUIRED' }
-      let ownerId = ''
-      let currentPolicy: MyFishFilePolicy | null | undefined
-      try { ownerId = options.ownerId() } catch { /* missing owner binding is a refusal */ }
-      try { currentPolicy = options.policy === undefined ? store.get(KV.router.channelPolicy) : options.policy() ?? null }
-      catch { currentPolicy = null }
-      if (currentPolicy === undefined || currentPolicy === null) return { ok: false, code: 'CHANNEL_POLICY_UNAVAILABLE' }
-      if (!sameIntent(request, intentId, receipt, ownerId, currentPolicy)) return { ok: false, code: 'FILE_APPROVAL_BINDING_MISMATCH' }
-      const artifactCode = verifySealedArtifact(store, request, request.fileDelivery, currentPolicy)
-      if (artifactCode !== undefined) return { ok: false, code: artifactCode }
-      // The attempt budget is durable and consumed before Outbox stages bytes or marks may_have_submitted.
-      store.set(MYFISH_FILE_ATTEMPTS_KEY, used + 1)
-      return { ok: true }
-    }),
+    verifyIntent: (intentId, receipt) => {
+      try {
+        return store.atomic(() => {
+          if (supplementSetup.strict && supplementSetup.code !== undefined) return { ok: false, code: supplementSetup.code }
+          const supplementMarker = supplementSetup.strict ? store.get(B5_FILE_SUPPLEMENT_KEY) : undefined
+          if (supplementSetup.strict && !isB5FileSupplementMarker(supplementMarker)) {
+            return { ok: false, code: 'FILE_SUPPLEMENT_STATE_INVALID' }
+          }
+          if (supplementSetup.strict && supplementMarker?.mode === 'invalid') return { ok: false, code: 'FILE_SUPPLEMENT_STATE_INVALID' }
+          if (supplementSetup.strict && supplementMarker?.mode === 'required') return { ok: false, code: 'FILE_SUPPLEMENT_NOT_BOUND' }
+          if (supplementSetup.strict && supplementMarker?.mode === 'consumed') return { ok: false, code: 'FILE_SUPPLEMENT_CONSUMED' }
+          if (supplementSetup.strict && (supplementSetup.grant === undefined || supplementMarker?.grant === undefined
+            || !sameB5FileSupplement(supplementSetup.grant, supplementMarker.grant))) {
+            return { ok: false, code: 'FILE_SUPPLEMENT_CONFIGURATION_CONFLICT' }
+          }
+          const artifact = receipt.artifact
+          if (artifact === undefined) return { ok: false, code: 'FILE_INTENT_NOT_ARTIFACT' }
+          if (receipt.channel.address?.kind !== 'private') return { ok: false, code: 'FILE_TARGET_NOT_PRIVATE' }
+          if (!artifact.filename.toLowerCase().endsWith('.md')) return { ok: false, code: 'FILE_NOT_MARKDOWN' }
+          if (artifact.bytes <= 0 || artifact.bytes > MYFISH_FILE_MAX_BYTES) return { ok: false, code: 'FILE_OVERSIZE' }
+          if ((store.deliveries.get(intentId)?.attempts ?? 0) > 0) return { ok: false, code: 'FILE_ATTEMPT_CONSUMED' }
+          const storedAttempts = store.get(MYFISH_FILE_ATTEMPTS_KEY)
+          const used = typeof storedAttempts === 'number' && Number.isSafeInteger(storedAttempts) && storedAttempts >= 0 ? storedAttempts : 0
+          if (supplementSetup.strict ? used !== 0 : used >= MYFISH_FILE_ATTEMPT_LIMIT) {
+            return { ok: false, code: supplementSetup.strict ? 'FILE_SUPPLEMENT_LOCAL_ATTEMPT_PRESENT' : 'FILE_BUDGET_EXCEEDED' }
+          }
+          const request = store.get(KV.approvals.request(intentId))
+          if (request === undefined || request.action !== MYFISH_FILE_UPLOAD_ACTION || request.fileDelivery === undefined
+            || request.consumedAt === null) return { ok: false, code: 'FILE_APPROVAL_REQUIRED' }
+          if (request.revokedAt !== null) return { ok: false, code: 'FILE_APPROVAL_REVOKED' }
+          const nowMs = Date.parse(now())
+          const expiresAtMs = Date.parse(request.expiresAt)
+          const consumedAtMs = request.consumedAt === null ? NaN : Date.parse(request.consumedAt)
+          if (!Number.isFinite(nowMs) || !Number.isFinite(expiresAtMs) || nowMs >= expiresAtMs) return { ok: false, code: 'FILE_APPROVAL_EXPIRED' }
+          if (!Number.isFinite(consumedAtMs) || consumedAtMs > nowMs) return { ok: false, code: 'FILE_APPROVAL_REQUIRED' }
+          let ownerId = ''
+          let currentPolicy: MyFishFilePolicy | null | undefined
+          try { ownerId = options.ownerId() } catch { /* missing owner binding is a refusal */ }
+          try { currentPolicy = options.policy === undefined ? store.get(KV.router.channelPolicy) : options.policy() ?? null }
+          catch { currentPolicy = null }
+          if (currentPolicy === undefined || currentPolicy === null) return { ok: false, code: 'CHANNEL_POLICY_UNAVAILABLE' }
+          if (!sameIntent(request, intentId, receipt, ownerId, currentPolicy)) return { ok: false, code: 'FILE_APPROVAL_BINDING_MISMATCH' }
+          const artifactCode = verifySealedArtifact(store, request, request.fileDelivery, currentPolicy)
+          if (artifactCode !== undefined) return { ok: false, code: artifactCode }
+          if (supplementSetup.strict) {
+            const grant = supplementSetup.grant!
+            const timeCode = supplementDeadlineCode(grant, request.expiresAt, nowMs)
+            if (timeCode !== undefined) return { ok: false, code: timeCode }
+            const binding = supplementBindingFor(store, grant, request, intentId, receipt, ownerId, currentPolicy)
+            if (binding === undefined || !supplementBindingMatchesGrant(binding, grant)) {
+              return { ok: false, code: 'FILE_SUPPLEMENT_BINDING_MISMATCH' }
+            }
+            const marker = supplementMarker!
+            store.set(B5_FILE_SUPPLEMENT_KEY, { ...marker, mode: 'consumed', binding, consumed_at: new Date(nowMs).toISOString() })
+          }
+          // Count the real current-Store attempt; the historical four remain solely in the bound run authorization.
+          store.set(MYFISH_FILE_ATTEMPTS_KEY, used + 1)
+          return { ok: true }
+        })
+      } catch {
+        return supplementSetup.strict
+          ? { ok: false, code: 'FILE_SUPPLEMENT_STATE_UNAVAILABLE' }
+          : { ok: false, code: 'FILE_GATE_STATE_UNAVAILABLE' }
+      }
+    },
   }
 }
 
