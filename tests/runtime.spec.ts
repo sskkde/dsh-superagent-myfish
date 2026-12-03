@@ -266,6 +266,7 @@ beforeEach(async () => {
     jobs = jobRegistry()
     services = {
         agents, llm: { resolveCallConfig: vi.fn(async value => value) }, sandboxPolicy: fakeSandboxPolicy(),
+        agentDefaultModel: { currentSelection: () => ({ provider: 'host-provider', model: 'host-model' }) },
         // R5 §5: every management route requires the authenticated owner Peer; the simulated host supplies a fixed local owner.
         connection: { admit: () => ({ peer: { id: 'owner-peer', principal: { kind: 'owner' } } }) },
         sessionController: controller, sessionPersistence: { flush: vi.fn(async () => { }), open: vi.fn(async () => ({ read: async () => ({ events: [] }), [Symbol.asyncDispose]: async () => { } })) }, workspaceRegistry: { create: async (cwd: string) => ({ id: cwd }) }, permissionPresets: { set: () => { } }, subprocess, webServer: { host: '127.0.0.1', port: 3082, register: (route: { handler: HttpHandler }) => { http = route.handler; return () => { } } }, jobs: jobs.service

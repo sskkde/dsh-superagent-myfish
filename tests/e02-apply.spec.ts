@@ -107,6 +107,7 @@ it('[E02-POS-01] apply(ctx, config) assembles the product chain; the authenticat
   const services: Record<string, unknown> = {
     agents: Object.assign(agents, { create: controller.create }),
     sessionController: controller, sessionPersistence: persistence,
+    agentDefaultModel: { currentSelection: () => ({ provider: 'host-provider', model: 'host-model' }) },
     workspaceRegistry: { create: async (cwd: string) => ({ id: cwd }) },
     permissionPresets: { set: () => {} },
     tools: { register: () => () => {} },

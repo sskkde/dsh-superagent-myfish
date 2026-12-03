@@ -29,6 +29,14 @@ afterEach(async () => { await h.stop() })
 const roleSessions = () => [...h.agents.keys()].filter(id => id.startsWith('role-'))
 /** Resolves once `predicate` holds, without advancing fake timers. */
 const until = async (predicate: () => boolean): Promise<void> => { await vi.waitFor(() => expect(predicate()).toBe(true)) }
+const roleCore = (input: { audience: 'group' | 'private' | 'task' }) => ({
+  ...snapshot,
+  audience: input.audience === 'group' ? 'group' as const : input.audience === 'private' ? 'owner_private' as const : 'task_private' as const,
+})
+const setRoleCore = (host: Host): void => {
+  host.runtime.setCoreSource(() => ({ revision: 'stub-core', snapshot: roleCore,
+    management: { parse: () => ({ ok: false as const, code: 'NOT_A_COMMAND' }), execute: async () => ({ ok: false as const, code: 'NOT_A_COMMAND' }) } }))
+}
 /** Ends the turn of the role's agent, as DSH's model loop does when its stream closes. */
 const endTurn = (sessionId: string) => { h.agents.get(sessionId)!.status = 'idle' }
 
@@ -83,6 +91,75 @@ describe('R2 product Runtime composition', () => {
     expect(receipt.channel.address.messageId).toBeTruthy()
     // The legacy direct-send tools remain absent from every role surface.
     expect(h.tools.get(h.runtime.masterId)!.has('orchestrator_reply')).toBe(false)
+  })
+
+  it('routes a new Dialogue session with the host-approved default model before its first turn', async () => {
+    setRoleCore(h)
+    const trigger = feishu('22', '@bot 你好')
+    h.runtime.receive(trigger)
+    h.runtime.afterReceive(trigger, { action: 'dialogue', reason: 'chat', ticketId: null, needsClarification: false })
+    await until(() => roleSessions().length === 1)
+    const role = roleSessions()[0]!
+    expect(h.createdOptions.get(role)?.agentOptions).toEqual({ provider: 'host-provider', model: 'host-model' })
+  })
+
+  it('routes a Brain decision session with the host-approved default model before its first turn', async () => {
+    setRoleCore(h)
+    allowQqOwner()
+    const trigger = qqGroup({ id: 'qq-event-model-route' })
+    h.runtime.receive(trigger)
+    h.runtime.afterReceive(trigger, { action: 'brain', reason: 'ADDRESSED', ticketId: null, needsClarification: false })
+    await until(() => roleSessions().length === 1)
+    const role = roleSessions()[0]!
+    expect(h.createdOptions.get(role)?.agentOptions).toEqual({ provider: 'host-provider', model: 'host-model' })
+  })
+
+  it('keeps an explicit eval route whole ahead of the host default', async () => {
+    setRoleCore(h)
+    const settings = h.runtime.store.settings()
+    h.runtime.store.saveSettings({ ...settings, eval: { ...settings.eval, model: { provider: 'eval-provider', model: 'eval-model', reasoningEffort: 'low' } } })
+    const trigger = feishu('23', '@bot 你好')
+    h.runtime.receive(trigger)
+    h.runtime.afterReceive(trigger, { action: 'dialogue', reason: 'chat', ticketId: null, needsClarification: false })
+    await until(() => roleSessions().length === 1)
+    const role = roleSessions()[0]!
+    expect(h.createdOptions.get(role)?.agentOptions).toEqual({ provider: 'eval-provider', model: 'eval-model', reasoningEffort: 'low' })
+  })
+
+  it('keeps the B6 real Brain override ahead of the configured and host routes', async () => {
+    await h.stop()
+    h = await startRuntime(undefined, {
+      b6Isolation: {
+        grant: {
+          runId: 'r4r5-20261203T120000Z-abcdef12', authorizationRef: '.verification/synthetic#L1',
+          ownerId: 'owner-1', rootId: '/synthetic/b6-root', subscriptionId: 'sub-1', ruleId: 'rule-1',
+          caseStartedAt: '2026-12-03T12:00:00.000Z', expiresAt: '2026-12-03T13:00:00.000Z',
+        },
+        now: () => Date.parse('2026-12-03T12:10:00.000Z'), real: true,
+      },
+    })
+    setRoleCore(h)
+    const settings = h.runtime.store.settings()
+    h.runtime.store.saveSettings({ ...settings, eval: { ...settings.eval, model: { provider: 'eval-provider', model: 'eval-model' } } })
+    const handle = await h.runtime.roleSessions.open({
+      logicalSessionId: 'brain:group:b6-model-route', role: 'brain', purpose: 'decision', generation: 1,
+      audience: 'group', at: '2026-12-03T12:10:00.000Z',
+    })
+    expect(h.createdOptions.get(handle.agentSessionId)?.agentOptions).toEqual({ provider: 'pinaic', model: 'gpt-6-luna', maxTokens: 800 })
+  })
+
+  it('fails closed without a trusted complete host route instead of opening a modelless session', async () => {
+    for (const selection of [null, () => ({ provider: 'host-provider' })]) {
+      await h.stop()
+      h = await startRuntime(undefined, { agentDefaultModel: selection })
+      setRoleCore(h)
+      await expect(h.runtime.roleSessions.open({
+        logicalSessionId: 'dialogue:group:model-route-missing', role: 'dialogue', purpose: 'chat', generation: 1,
+        audience: 'group', at: '2026-12-03T12:10:00.000Z',
+      })).rejects.toThrow(/ROLE_MODEL_ROUTE_UNAVAILABLE:host/)
+      expect(roleSessions()).toHaveLength(0)
+      expect([...h.createdOptions.keys()].filter(id => id.startsWith('role-'))).toHaveLength(0)
+    }
   })
 
   it('acknowledges a group task through Dialogue, into the owner private channel, bound to its Assignment', async () => {

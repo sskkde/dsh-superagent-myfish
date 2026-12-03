@@ -144,6 +144,28 @@ function hasExactObjectKeys(value: unknown, keys: readonly string[]): value is R
         && actual.every(key => typeof key === 'string' && keys.includes(key))
 }
 
+interface HostDefaultModelService { readonly currentSelection: () => unknown }
+
+function trustedModelRoute(value: unknown, source: 'eval' | 'host'): { provider: string; model: string; reasoningEffort?: string } {
+    if (!isPlainObject(value)) throw new Error(`ROLE_MODEL_ROUTE_UNAVAILABLE:${source}:selection`)
+    const { provider, model, reasoningEffort } = value
+    if (!isBoundedIdentity(provider) || !isBoundedIdentity(model)) throw new Error(`ROLE_MODEL_ROUTE_UNAVAILABLE:${source}:provider-model`)
+    if (reasoningEffort !== undefined && !isBoundedIdentity(reasoningEffort)) throw new Error(`ROLE_MODEL_ROUTE_UNAVAILABLE:${source}:reasoning-effort`)
+    return { provider, model, ...(reasoningEffort === undefined ? {} : { reasoningEffort }) }
+}
+
+function hostDefaultModelRoute(ctx: Context): { provider: string; model: string; reasoningEffort?: string } {
+    const service = ctx.get('agentDefaultModel' as never) as HostDefaultModelService | undefined
+    if (typeof service !== 'object' || service === null || typeof service.currentSelection !== 'function') {
+        throw new Error('ROLE_MODEL_ROUTE_UNAVAILABLE:host:agentDefaultModel')
+    }
+    let selection: unknown
+    try { selection = service.currentSelection() } catch (error) {
+        throw new Error('ROLE_MODEL_ROUTE_UNAVAILABLE:host:selection', { cause: error })
+    }
+    return trustedModelRoute(selection, 'host')
+}
+
 function isRuntimeSourceMeta(value: unknown, id: string): value is RuntimeSourceMeta {
     if (!hasExactObjectKeys(value, ['id', 'owner', 'audience', 'groupId', 'revision', 'generation', 'at'])) return false
     return value.id === id && isBoundedIdentity(value.owner, 128)
@@ -920,9 +942,16 @@ export class Runtime extends Service implements SourceHost {
                 decorate: (agentCtx: unknown, _agent: unknown, input: RoleOpenInput) => this.decorateRole(agentCtx, input),
                 scopeLocal: (input: { role: 'brain' | 'dialogue' | 'worker'; purpose?: string; taskRef?: string }) =>
                     input.role === 'brain' ? (input.purpose === 'task-execution' ? [...TASK_TOOLS] : ['brain_decide']) : [],
-                agentOptions: (role: RoleOpenInput['role']) => this.b6Isolation?.real === true && role === 'brain'
-                    ? { provider: 'pinaic', model: 'gpt-6-luna', maxTokens: 800 }
-                    : store.settings().eval.model ?? {},
+                agentOptions: (role: RoleOpenInput['role']) => {
+                    if (role === 'worker') return store.settings().eval.model ?? {}
+                    if (this.b6Isolation?.real === true && role === 'brain') return { provider: 'pinaic', model: 'gpt-6-luna', maxTokens: 800 }
+                    const configured = store.settings().eval.model
+                    const route = configured === null || configured === undefined
+                        ? hostDefaultModelRoute(ctx)
+                        : trustedModelRoute(configured, 'eval')
+                    return { provider: route.provider, model: route.model,
+                        ...(route.reasoningEffort === undefined ? {} : { reasoningEffort: route.reasoningEffort }) }
+                },
                 admissionDenied: (id: string) => this.admissionDeniedForRole(id),
                 projectArguments: (tool: string, args: unknown) => tool === 'brain_decide'
                     ? { trigger_id: (args as { trigger_id?: unknown } | null | undefined)?.trigger_id }

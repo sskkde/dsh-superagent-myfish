@@ -140,6 +140,7 @@ export function subagentRuntime(agents: Map<string, FakeAgent>) {
  */
 export async function startRuntime(seed?: (store: Store) => void, options: {
   directory?: string; keep?: boolean; local?: boolean; localProjects?: Record<string, string>; b6Isolation?: ConstructorParameters<typeof Runtime>[3]
+  agentDefaultModel?: (() => unknown) | null
 } = {}) {
   const directory = options.directory ?? mkdtempSync(join(tmpdir(), 'orchestrator-host-'))
   const AGENT = join(directory, 'agent-gh'), BOT = join(directory, 'lark-bot')
@@ -172,7 +173,11 @@ export async function startRuntime(seed?: (store: Store) => void, options: {
   /** Each Session's next step, which takes the messages that wait for one. */
   const steps = new Map<string, () => void>(), claims = new Map<string, () => void>()
   const tools = new Map<string, Map<string, RegisteredTool>>()
+  const createdOptions = new Map<string, { agentOptions?: Record<string, unknown>; meta?: { cwd?: string } }>()
   const deliveries = vi.fn<(request: Delivery) => void>()
+  const defaultModel = options.agentDefaultModel === undefined
+    ? { currentSelection: () => ({ provider: 'host-provider', model: 'host-model' }) }
+    : options.agentDefaultModel === null ? undefined : { currentSelection: options.agentDefaultModel }
   let http!: HttpHandler
   const resolveDefault = async (id: string) => agents.has(id) ? { agent: agents.get(id) } : { error: { code: 'session/not-found' } }
   // Builds one fake Session without publishing it, so `agents.create` can run `setup` before it resolves (RC2 order).
@@ -252,9 +257,10 @@ export async function startRuntime(seed?: (store: Store) => void, options: {
   const webServer = { host: '127.0.0.1', port: 3082, register: (route: { handler: HttpHandler }) => { http = route.handler; return () => {} } }
   // R2 §8.2 contract change: production `Sessions.ensure` only creates through `ctx.agents.create({setup})`, so the fake
   // implements that API (setup completes before publish) instead of the removed controller fallback.
-  ;(agents as unknown as { create: unknown }).create = async ({ sessionId, meta, setup }: {
-    sessionId: string; meta?: { cwd?: string }; setup: (agentCtx: Context, agent: unknown) => Promise<void>
+  ;(agents as unknown as { create: unknown }).create = async ({ sessionId, meta, agentOptions, setup }: {
+    sessionId: string; meta?: { cwd?: string }; agentOptions?: Record<string, unknown>; setup: (agentCtx: Context, agent: unknown) => Promise<void>
   }) => {
+    createdOptions.set(sessionId, { ...(agentOptions === undefined ? {} : { agentOptions }), ...(meta === undefined ? {} : { meta }) })
     const agent = buildSession(sessionId, meta?.cwd)
     await setup(agent.ctx, agent)
     agents.set(sessionId, agent as never)
@@ -267,7 +273,8 @@ export async function startRuntime(seed?: (store: Store) => void, options: {
   const connection = { admit: () => ({ peer: { id: 'owner-peer', principal: { kind: 'owner' } } }) }
   const services = { agents, llm: { resolveCallConfig: vi.fn(async (value: unknown) => value) }, sessionController: controller,
     sessionPersistence: persistence, workspaceRegistry: { create: async (cwd: string) => ({ id: cwd }) }, permissionPresets: { set: () => {} }, subprocess, webServer,
-    jobs: jobs.service, subagents: subagents.service, connection, sandboxPolicy: fakeSandboxPolicy() }
+    jobs: jobs.service, subagents: subagents.service, connection, sandboxPolicy: fakeSandboxPolicy(),
+    ...(defaultModel === undefined ? {} : { agentDefaultModel: defaultModel }) }
   const ctx = new Context()
   for (const [name, service] of Object.entries(services)) ctx.reflect.provide(name, service)
   for (const cli of [AGENT, BOT]) writeFileSync(cli, '#!/bin/sh\n', { mode: 0o755 })
@@ -325,6 +332,6 @@ export async function startRuntime(seed?: (store: Store) => void, options: {
   /** The session of the Assignment that currently runs `ticket` (R1 §7.2: one session per assignment). */
   const acceptedSession = (ticket: Trigger extends never ? never : Parameters<typeof currentWorkerSessionId>[0]) => currentWorkerSessionId(ticket)!
   return { runtime, ctx, directory, agents, tools, deliveries, relays, candidates, runTool, route, acceptedTicket, acceptedSession, api, controller, subprocess, hooks, resolveDefault, stop,
-    jobs, subagents, step, claim }
+    jobs, subagents, step, claim, createdOptions }
 }
 export type Host = Awaited<ReturnType<typeof startRuntime>>
