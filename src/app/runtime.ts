@@ -263,6 +263,7 @@ interface BrainJob {
     decisionKind?: 'accept' | 'attach' | 'stop' | 'ignore'
     /** A group task with no verified private target is refused without a group-visible explanation. */
     suppressDialogue?: boolean
+    chatOnlyHandoff?: boolean
     /** The Session generation this job was admitted under; a revocation bump invalidates it (E03). */
     readonly generation: number
 }
@@ -2719,6 +2720,47 @@ export class Runtime extends Service implements SourceHost {
             }) as never
         }
     }
+    private canHandOffChatOnly(job: BrainJob): boolean {
+        const trigger = job.trigger
+        const channel = trigger.channel
+        const meta = trigger.meta
+        if (trigger.source !== QQ_SOURCE || trigger.human !== true || trigger.addressed !== 'direct') return false
+        if (!isPlainObject(meta) || meta.event_key !== trigger.id) return false
+        if (meta.control === true || meta.approval !== undefined
+            || meta.injected !== false || meta.replayed !== false
+            || (typeof meta.reply_to === 'string' && meta.reply_to !== '')) return false
+        const route = meta.route
+        if (!isPlainObject(route) || route.mode !== 'none') return false
+        if (channel === undefined || channel.source !== QQ_SOURCE || channel.address.kind !== 'private') return false
+        if (trigger.actor.source !== QQ_SOURCE || !isBoundedIdentity(trigger.actor.id, 128)) return false
+        if (channel.thread !== trigger.actor.id || channel.address.conversation_id !== trigger.actor.id) return false
+        if (trigger.threads.length !== 1 || trigger.threads[0]?.source !== QQ_SOURCE || trigger.threads[0]?.id !== channel.thread) return false
+        if (trigger.privateChannel !== undefined) return false
+        if (job.control || job.controlTarget !== undefined || job.attachTarget !== undefined || job.suppressDialogue === true) return false
+        if (job.scope !== this.roleScope(trigger)) return false
+        if (!this.sources.scope({ source: trigger.source, meta }).listened) return false
+        const disposition = this.store.triggers.disposition(trigger.id)
+        if (disposition === undefined || disposition.filtered !== undefined) return false
+        const receive = this.store.channelReceive.get(trigger.id)
+        if (receive === undefined || receive.event_key !== trigger.id || receive.trigger_id !== trigger.id) return false
+        if (!isPlainObject(receive.audience) || receive.audience.kind !== 'owner_private') return false
+        if (!isPlainObject(meta.audience) || meta.audience.kind !== 'owner_private') return false
+        const stored = this.store.triggers.get(trigger.id)
+        if (stored === undefined || stored.id !== trigger.id || stored.source !== QQ_SOURCE
+            || stored.human !== true || stored.addressed !== 'direct') return false
+        if (stored.actor.source !== QQ_SOURCE || stored.actor.id !== trigger.actor.id) return false
+        const storedChannel = stored.channel
+        if (storedChannel === undefined || storedChannel.source !== QQ_SOURCE || storedChannel.address.kind !== 'private'
+            || storedChannel.thread !== trigger.actor.id || storedChannel.address.conversation_id !== trigger.actor.id) return false
+        let policy: ChannelPolicy | undefined
+        try { policy = this.channelPolicySource?.() } catch { return false }
+        if (policy === undefined || !this.channelPolicyHealthy || this.policyFenced
+            || !policy.owner_ids.includes(trigger.actor.id)) return false
+        if (this.paused()) return false
+        this.assertSourcesCurrent(job.logicalSessionId, job.generation)
+        this.admission.assert(job.scope)
+        return true
+    }
     /** Executes one Brain decision. The trigger is bound by the Router, never chosen by the model. */
     private brainDecide(session: string, args: {
         trigger_id: string; kind: 'accept' | 'attach' | 'stop' | 'ignore'; title?: string
@@ -2775,8 +2817,16 @@ export class Runtime extends Service implements SourceHost {
             const decided = this.engine.decide(job.trigger.id, { kind: 'stop', ticketId: job.controlTarget, reason: { code: 'humanStop' } })
             decision = decided.kind; ticketId = decided.ticketId; reason = reasonText(decided.reason)
         } else {
-            const decided = this.engine.decide(job.trigger.id, { kind: 'ignore', reason: adjustedReason ?? args.reason ?? 'No work needed' })
-            decision = decided.kind; reason = reasonText(decided.reason)
+            try {
+                const decided = this.engine.decide(job.trigger.id, { kind: 'ignore', reason: adjustedReason ?? args.reason ?? 'No work needed' })
+                decision = decided.kind; reason = reasonText(decided.reason)
+            } catch (error) {
+                if (!(error instanceof UserError) || error.code !== 'notAdmissible' || error.values.reason !== 'not_a_member'
+                    || !this.canHandOffChatOnly(job)) throw error
+                this.traceRouter('brain-chat-only-ignore', { logicalSessionId: job.logicalSessionId, triggerId: job.trigger.id })
+                job.chatOnlyHandoff = true
+                decision = 'ignore'; reason = 'Ordinary chat; hand to Dialogue'
+            }
         }
         job.decided = true
         job.decisionKind = effectiveKind
@@ -3154,7 +3204,15 @@ export class Runtime extends Service implements SourceHost {
             // 19:33 greeting swallowed by a decision turn with no trace and no reply). The Brain decided no task exists;
             // chat expression is the Dialogue role's job — the Router hands the SAME admitted trigger to it once. Control
             // messages and non-human (injected/system) events keep the task semantics of ignore (deliberately silent).
-            this.traceRouter('brain-ignore-handoff', { logicalSessionId: job.logicalSessionId, triggerId: job.trigger.id })
+            if (job.chatOnlyHandoff === true) {
+                let allowed = false
+                try { allowed = this.canHandOffChatOnly(job) } catch { allowed = false }
+                if (!allowed) {
+                    this.traceRouter('brain-chat-only-handoff-denied', { logicalSessionId: job.logicalSessionId, triggerId: job.trigger.id })
+                    return
+                }
+            }
+            this.traceRouter('brain-ignore-handoff', { logicalSessionId: job.logicalSessionId, triggerId: job.trigger.id, chatOnly: job.chatOnlyHandoff === true })
             this.enqueueDialogue(job.trigger, false)
         }
         else if (job.decisionKind === 'ignore' && job.suppressDialogue === true) {
