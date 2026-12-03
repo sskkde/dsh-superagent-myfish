@@ -146,7 +146,7 @@ function hasExactObjectKeys(value: unknown, keys: readonly string[]): value is R
 
 interface HostDefaultModelService { readonly currentSelection: () => unknown }
 
-function trustedModelRoute(value: unknown, source: 'eval' | 'host'): { provider: string; model: string; reasoningEffort?: string } {
+function trustedModelRoute(value: unknown, source: 'eval' | 'host' | 'brainModel'): { provider: string; model: string; reasoningEffort?: string } {
     if (!isPlainObject(value)) throw new Error(`ROLE_MODEL_ROUTE_UNAVAILABLE:${source}:selection`)
     const { provider, model, reasoningEffort } = value
     if (!isBoundedIdentity(provider) || !isBoundedIdentity(model)) throw new Error(`ROLE_MODEL_ROUTE_UNAVAILABLE:${source}:provider-model`)
@@ -945,10 +945,13 @@ export class Runtime extends Service implements SourceHost {
                 agentOptions: (role: RoleOpenInput['role']) => {
                     if (role === 'worker') return store.settings().eval.model ?? {}
                     if (this.b6Isolation?.real === true && role === 'brain') return { provider: 'pinaic', model: 'gpt-6-luna', maxTokens: 800 }
+                    const brainModel = role === 'brain' ? this.machine.brainModel : undefined
                     const configured = store.settings().eval.model
-                    const route = configured === null || configured === undefined
-                        ? hostDefaultModelRoute(ctx)
-                        : trustedModelRoute(configured, 'eval')
+                    const route = brainModel !== undefined
+                        ? trustedModelRoute(brainModel, 'brainModel')
+                        : configured === null || configured === undefined
+                            ? hostDefaultModelRoute(ctx)
+                            : trustedModelRoute(configured, 'eval')
                     return { provider: route.provider, model: route.model,
                         ...(route.reasoningEffort === undefined ? {} : { reasoningEffort: route.reasoningEffort }) }
                 },

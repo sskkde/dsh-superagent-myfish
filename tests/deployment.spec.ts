@@ -51,6 +51,29 @@ describe('configuration schema', () => {
     expect(() => Config(minimal({ stateDir: 'relative/dir' }))).toThrow()
     expect(() => Config(minimal({ stateDir: '~/dir' }))).toThrow()
   })
+  it('normalizes absent and empty Brain-only routes while keeping a configured route nonvolatile', () => {
+    expect(machineOf(Config(minimal())).brainModel).toBeUndefined()
+    expect(machineOf(Config(minimal({ brainModel: {} }))).brainModel).toBeUndefined()
+
+    const config = Config(minimal({ brainModel: { provider: 'brain-provider', model: 'brain-model', reasoningEffort: 'high' } }))
+    expect(config.brainModel).not.toHaveProperty('get')
+    expect(machineOf(config).brainModel).toEqual({ provider: 'brain-provider', model: 'brain-model', reasoningEffort: 'high' })
+    const withoutReasoningEffort = machineOf(Config(minimal({ brainModel: { provider: 'brain-provider', model: 'brain-model' } })))
+    expect(withoutReasoningEffort.brainModel).toEqual({ provider: 'brain-provider', model: 'brain-model' })
+  })
+  it('fails explicitly on populated partial or malformed Brain-only routes', () => {
+    for (const brainModel of [
+      { provider: 'brain-provider' },
+      { provider: ' ', model: 'brain-model' },
+      { provider: 'brain-provider', model: 'brain-model', reasoningEffort: '' },
+      { provider: 'brain-provider', model: 'model with spaces' },
+      { provider: 'p'.repeat(257), model: 'brain-model' },
+      { provider: 'brain-provider', model: 'brain-model', apiKey: 'fixture-not-a-credential' },
+    ]) {
+      expect(() => machineOf(Config(minimal({ brainModel }))))
+        .toThrow('brainModel is incomplete or malformed: provider and model are required; reasoningEffort is optional')
+    }
+  })
   it('keeps owner Persona learning behind an explicit false-by-default deployment opt-in', () => {
     const defaults = Config(minimal({ channelPolicy: { ownerIds: ['owner-1'] } }))
     const defaultPolicy = (defaults.channelPolicy as unknown as { get(): { personaLearningEnabled: boolean; managementOwnerId: string } }).get()

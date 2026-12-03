@@ -114,6 +114,59 @@ describe('R2 product Runtime composition', () => {
     expect(h.createdOptions.get(role)?.agentOptions).toEqual({ provider: 'host-provider', model: 'host-model' })
   })
 
+  it('uses brainModel for Brain decisions and task rounds while Dialogue keeps the shared Eval route', async () => {
+    await h.stop()
+    h = await startRuntime(undefined, { brainModel: { provider: 'brain-provider', model: 'brain-model', reasoningEffort: 'high' } })
+    setRoleCore(h)
+    const settings = h.runtime.store.settings()
+    h.runtime.store.saveSettings({ ...settings, eval: { ...settings.eval,
+      model: { provider: 'eval-provider', model: 'eval-model', reasoningEffort: 'low' } } })
+
+    const brain = await h.runtime.roleSessions.open({ logicalSessionId: 'brain:configured-route', role: 'brain', purpose: 'decision',
+      generation: 1, audience: 'group', at: '2026-12-03T12:10:00.000Z' })
+    const dialogue = await h.runtime.roleSessions.open({ logicalSessionId: 'dialogue:configured-route', role: 'dialogue', purpose: 'chat',
+      generation: 1, audience: 'group', at: '2026-12-03T12:10:00.000Z' })
+    expect(h.createdOptions.get(brain.agentSessionId)?.agentOptions)
+      .toEqual({ provider: 'brain-provider', model: 'brain-model', reasoningEffort: 'high' })
+    expect(h.createdOptions.get(dialogue.agentSessionId)?.agentOptions)
+      .toEqual({ provider: 'eval-provider', model: 'eval-model', reasoningEffort: 'low' })
+
+    const trigger = feishu('brain-task-route', '@bot do the approved task')
+    h.runtime.receive(trigger)
+    const decision = h.runtime.engine.decide(trigger.id, { kind: 'accept', title: 'Direct task', scope: 'Direct task',
+      reason: { code: 'explicitRouted' }, executionMode: 'direct' })
+    expect(decision.ticketId).toBeDefined()
+    const task = await h.runtime.roleSessions.open({ logicalSessionId: `task:${decision.ticketId}`, role: 'brain', purpose: 'task-execution',
+      generation: 1, audience: 'task', taskRef: decision.ticketId!, at: '2026-12-03T12:10:00.000Z' })
+    expect(h.createdOptions.get(task.agentSessionId)?.agentOptions)
+      .toEqual({ provider: 'brain-provider', model: 'brain-model', reasoningEffort: 'high' })
+  })
+
+  it('keeps Brain and Dialogue on the shared Eval route when brainModel is absent', async () => {
+    setRoleCore(h)
+    const settings = h.runtime.store.settings()
+    h.runtime.store.saveSettings({ ...settings, eval: { ...settings.eval,
+      model: { provider: 'eval-provider', model: 'eval-model', reasoningEffort: 'low' } } })
+    const brain = await h.runtime.roleSessions.open({ logicalSessionId: 'brain:no-override', role: 'brain', purpose: 'decision',
+      generation: 1, audience: 'group', at: '2026-12-03T12:10:00.000Z' })
+    const dialogue = await h.runtime.roleSessions.open({ logicalSessionId: 'dialogue:no-override', role: 'dialogue', purpose: 'chat',
+      generation: 1, audience: 'group', at: '2026-12-03T12:10:00.000Z' })
+    const shared = { provider: 'eval-provider', model: 'eval-model', reasoningEffort: 'low' }
+    expect(h.createdOptions.get(brain.agentSessionId)?.agentOptions).toEqual(shared)
+    expect(h.createdOptions.get(dialogue.agentSessionId)?.agentOptions).toEqual(shared)
+  })
+
+  it('fails closed instead of falling back when brainModel is populated but partial', async () => {
+    await h.stop()
+    h = await startRuntime(undefined, { brainModel: { provider: 'brain-provider' } as never })
+    setRoleCore(h)
+    await expect(h.runtime.roleSessions.open({ logicalSessionId: 'brain:partial-route', role: 'brain', purpose: 'decision',
+      generation: 1, audience: 'group', at: '2026-12-03T12:10:00.000Z' }))
+      .rejects.toThrow('ROLE_MODEL_ROUTE_UNAVAILABLE:brainModel:provider-model')
+    expect(roleSessions()).toHaveLength(0)
+    expect([...h.createdOptions.keys()].filter(id => id.startsWith('role-'))).toHaveLength(0)
+  })
+
   it('keeps an explicit eval route whole ahead of the host default', async () => {
     setRoleCore(h)
     const settings = h.runtime.store.settings()
@@ -129,6 +182,7 @@ describe('R2 product Runtime composition', () => {
   it('keeps the B6 real Brain override ahead of the configured and host routes', async () => {
     await h.stop()
     h = await startRuntime(undefined, {
+      brainModel: { provider: 'brain-provider', model: 'brain-model', reasoningEffort: 'high' },
       b6Isolation: {
         grant: {
           runId: 'r4r5-20261203T120000Z-abcdef12', authorizationRef: '.verification/synthetic#L1',

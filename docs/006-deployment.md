@@ -93,9 +93,12 @@ Copy [examples/profile.cordis.patch.yml](../examples/profile.cordis.patch.yml) t
 | Key | Required | Meaning |
 | --- | --- | --- |
 | `stateDir` | yes | Absolute path: the database, the lock, the command shims in `worker-bin`, the agent's git configuration and, by default, the Ticket directories in `work`. Back it up before upgrades |
+| `brainModel` | no | Optional nonvolatile Brain-only route: `provider`, `model`, and optional `reasoningEffort`. When populated, `provider` and `model` are required; an incomplete or invalid route prevents startup/use rather than falling back. It takes precedence over Eval and the host default for Brain decision and task-execution roles; Dialogue keeps the Eval/host route. The real B6 Brain override remains higher priority. Changes require a restart/remount. |
 | `promptMaxChars`, `admissionContextMaxPages`, `admissionContextTimeoutMs` | no | The largest saved prompt configuration, and how many Thread pages one assessment reads within what time |
 
-After the first start, edit machine limits in **Settings → Deployment** or the DeepSeek Harness Plugin Manager. Changes apply without restart. `stateDir` cannot be changed there. Invalid values or unknown configuration keys prevent startup; the log identifies the key.
+After the first start, edit volatile machine limits in **Settings → Deployment** or the DeepSeek Harness Plugin Manager. Those limits apply without restart. `stateDir` cannot be changed there. Invalid values or unknown configuration keys prevent startup; the log identifies the key.
+
+`brainModel` names a provider and model already configured in DSH. Keep the API key in the DSH credential store (for example, **Settings → Models**), not in `brainModel` or the plugin patch. Setting `brainModel` does not change the DSH default model.
 
 The MyFish management surface has one explicit owner binding inside `channelPolicy`: `managementOwnerId` (default empty). Only that QQ owner may run `myfish …` control commands in an owner DM or use the MyFish panel; the other `ownerIds` stay task participants. With the binding empty, the MyFish routes and the owner-DM management intake fail closed. The panel routes themselves require the host's authenticated browser owner Peer (`ctx.connection.admit`); same-origin headers alone are never identity.
 

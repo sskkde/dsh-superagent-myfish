@@ -1,5 +1,6 @@
 /** Plugin configuration and startup verification for repository access and agent CLI identities. */
 import { LIMITS } from './limits.ts'
+import type { RoleModel } from './policy.ts'
 import { accessSync, constants, statSync } from 'node:fs'
 import { delimiter, isAbsolute, join } from 'node:path'
 import type { Volatile } from '@deepseek-ai/cordis'
@@ -15,6 +16,20 @@ import { isValidRound2Limits } from './app/myfish-round2-text-budget.ts'
 import type { B6ActionGrant } from './app/myfish-b6-action-budget.ts'
 
 const reason = (error: unknown): string => error instanceof Error ? error.message : String(error)
+const boundedRouteIdentity = (value: unknown): value is string => typeof value === 'string' && value.length > 0 && value.length <= 256
+  && value === value.trim() && !/[\s\p{Cc}]/u.test(value)
+function configuredBrainModel(value: unknown): RoleModel | undefined {
+  if (value === undefined) return undefined
+  const invalid = () => new Error('brainModel is incomplete or malformed: provider and model are required; reasoningEffort is optional')
+  if (typeof value !== 'object' || value === null || Array.isArray(value)) throw invalid()
+  const route = value as Record<string, unknown>
+  if (Object.keys(route).some(key => key !== 'provider' && key !== 'model' && key !== 'reasoningEffort')) throw invalid()
+  const { provider, model, reasoningEffort } = route
+  if (provider === undefined && model === undefined && reasoningEffort === undefined) return undefined
+  if (!boundedRouteIdentity(provider) || !boundedRouteIdentity(model)
+    || (reasoningEffort !== undefined && !boundedRouteIdentity(reasoningEffort))) throw invalid()
+  return { provider, model, ...(reasoningEffort === undefined ? {} : { reasoningEffort }) }
+}
 const absolute = (description: string) => s.string().pattern(/^\//).description(`${description} Absolute path.`)
 const B6_AUTHORIZATION_REF = '.verification/r4-r5/approved-ov-b6-20261130/preflight.md#L3'
 const B6_RUN_ID = /^r4r5-\d{8}T\d{6}Z-[0-9a-f]{8}$/u
@@ -23,6 +38,10 @@ const B6_EXPIRES_AT = Date.parse('2026-12-02T18:00:00+08:00')
 /** Plugin configuration of the dsh-superagent entry. Volatile fields apply without a restart because dsh-superagent reads them on each use; changing `stateDir` remounts the plugin. */
 export const Config = s.object({
   stateDir: absolute('Directory for the database, locks, worker shims, the agent\'s git configuration and, by default, the ticket directories.').required(),
+  // Static deployment override: an absent/empty object means no Brain-only route; changes take effect after remount.
+  // Fields remain optional here so machineOf can distinguish an empty object from an invalid populated partial route.
+  brainModel: s.object({ provider: s.string(), model: s.string(), reasoningEffort: s.string() })
+    .description('Optional nonvolatile Brain-only model route; provider and model are required when populated, reasoningEffort is optional.'),
   // Test-run-only safe mode: files remain closed until this run's exact sealed approval binding is configured.
   requireB5FileSupplement: s.boolean().default(false),
   // Run-only round-2 grants. Every inner key is optional in the schema so an absent grant resolves as an empty object;
@@ -101,6 +120,7 @@ export interface JevDeploymentConfig {
 }
 export interface Machine {
   stateDir: string
+  brainModel?: RoleModel
   promptMaxChars: Volatile<number>
   admissionContextMaxPages: Volatile<number>
   admissionContextTimeoutMs: Volatile<number>
@@ -124,6 +144,7 @@ export function machineOf(config: DeploymentConfig): Machine {
   const { stateDir, promptMaxChars, admissionContextMaxPages, admissionContextTimeoutMs, jev, requireB5FileSupplement } = config
   const nonEmpty = <T extends object>(value: T | undefined): T | undefined =>
     value === undefined || Object.keys(value).length === 0 ? undefined : value
+  const brainModel = configuredBrainModel(config.brainModel)
   const textGrantRaw = config.round2TextGrant === undefined ? undefined : (() => {
     const { limits, ...rest } = config.round2TextGrant
     return limits === undefined || Object.keys(limits).length === 0 ? rest : config.round2TextGrant
@@ -208,6 +229,7 @@ export function machineOf(config: DeploymentConfig): Machine {
   if (fileSupplement !== undefined && fileSupplement.priorAttempts !== 4) throw new Error('B5 file supplement requires the historical four-attempt boundary')
   return {
     stateDir, promptMaxChars, admissionContextMaxPages, admissionContextTimeoutMs, jev,
+    ...(brainModel === undefined ? {} : { brainModel }),
     ...(requireB5FileSupplement ? { requireB5FileSupplement: true } : {}),
     ...(fileSupplement === undefined ? {} : { b5FileSupplement: fileSupplement }),
     ...(b5Budget === undefined ? {} : { b5BudgetGrant: b5Budget }),
