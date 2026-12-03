@@ -15,17 +15,20 @@ import { closeSync, existsSync, fsyncSync, mkdirSync, openSync, readFileSync, re
 import { join } from 'node:path'
 import { lockSync } from 'proper-lockfile'
 import {
-    executionRefOf, Engine, key, liveTicket, runningAssignment, latestAssignment, latestReport, reasonText, threadKey, DIRECT_MAX_DISPATCHES, DIRECT_MAX_TOOL_MS,
+    executionRefOf, executionMatches, Engine, key, liveTicket, runningAssignment, latestAssignment, latestReport, reasonText, threadKey, DIRECT_MAX_DISPATCHES, DIRECT_MAX_TOOL_MS,
     type ChannelRef, type DialogueRoleDeliveryBinding, type EngineForSettings, type OutboundMessage, type ReceiveResult, type RoutePlan, type Ticket, type Trigger, UserError
 } from '../core/index.ts'
-import { allowedSender, policyVersion, settingsPolicy } from '../policy.ts'
+import { allowedSender, policyVersion, ProjectNameSchema, settingsPolicy } from '../policy.ts'
 import { SourceRegistry } from '../sources/registry.ts'
 import { eventKeyOf } from '../contract/schema-v1.ts'
 import { Commands } from '../infra/commands.ts'
 import type { Deployment, Machine } from '../deployment.ts'
 import { environmentOf, ticketEnvironment, type Variable } from './execution-environment.ts'
+import { resolveTier, tierRevision as tierRevisionOf, tierToolRefusal, type TierAuthorization } from './local-tiers.ts'
+import { ToolApprovalBroker } from './tool-approvals.ts'
+import type { TierApplyResult } from '../router/tier-management.ts'
 import type { SetupProblem } from '../setup.ts'
-import { DshExecutor, sourceTrigger, ticketOfSession, triggerMessage } from '../executor/dsh.ts'
+import { DshExecutor, sourceTrigger, ticketOfSession, triggerMessage, workerSessionId } from '../executor/dsh.ts'
 import { ticketCard } from './cards.ts'
 import { MasterAssessor } from './assessment.ts'
 import { adjustBrainDecision, environmentReportText, ENVIRONMENT_QUEUE_TEXT, shouldDeliverReportAsText } from './intent.ts'
@@ -378,6 +381,7 @@ export class Runtime extends Service implements SourceHost {
     readonly executor: DshExecutor
     readonly assessor: MasterAssessor
     readonly outbox: Outbox
+    readonly toolApprovals: ToolApprovalBroker
     /** R3 §3.3: the ArtifactPort — controlled immutable sealing, delivery preparation and revocation for task documents. */
     readonly artifacts: Artifacts
     readonly engine: Engine
@@ -463,6 +467,7 @@ export class Runtime extends Service implements SourceHost {
             const report = (error: unknown) => { ctx.logger.warn('dsh-superagent: %s', String(error)) }
             const store = opened = this.store = new Store(join(machine.stateDir, 'orchestrator.sqlite'), report)
             const setup = this.setup = new Setup({ context: ctx, machine, lifetime: this.lifetime, restart })
+            const executionAllowed = (ticket: Ticket): boolean => !setup.configured() || executionMatches(ticket.execution, setup.deployment.mode)
             const deployed = () => setup.configured()
                 ? environmentOf({ deployment: setup.deployment, sources: this.sources, settings: store.settings() }) : undefined
             const feishu = () => setup.configured() && !!setup.deployment.feishu
@@ -494,6 +499,9 @@ export class Runtime extends Service implements SourceHost {
                 lifetime: this.lifetime,
                 closing: () => this.closing(), environment,
                 tools: (agent, ticket, execution) => ticket ? executorTools(this.toolHost, ticket, execution) : mainTools(this.toolHost, agent),
+                get approvalChannel() { return runtime.toolApprovals },
+                tierFor: ticketId => this.tierFor(ticketId),
+                tierRefusal: (ticketId, tool) => this.tierRefusal(ticketId, tool),
                 budgetRefusal: (ticketId, tool, argsDigest) => this.workerBudgetGuard()(ticketId, tool, argsDigest),
                 onTaskUsage: (agentSessionId, tokens) => this.settleTaskUsage(agentSessionId, tokens),
                 bindingRefusal: (ticketId, tool, argsDigest) => {
@@ -509,10 +517,15 @@ export class Runtime extends Service implements SourceHost {
             })
             this.executor = new DshExecutor({
                 context: ctx, get engine() { return runtime.engine }, store, effects, health: board.claim('worker'), machine,
+                get deployment() { return setup.deployment }, executionAllowed,
+                cancelToolApprovals: ticketId => this.toolApprovals.cancelTicket(ticketId),
+                trustedTierOrigin: trigger => this.trustedTierOrigin(trigger),
+                tierRevision: () => tierRevisionOf(store.settings().executor.defaultTier),
                 lifetime: this.lifetime, sessions, closing: () => this.closing(), paused: () => this.paused(), environment, sourceLink: link,
                 repliedTo: trigger => repliedTo({ store, sources }, trigger),
-                onDirectPending: ticketId => this.enqueueTaskExecution(ticketId,
-                    'The host restarted during this direct execution round. Confirm which effects actually completed before continuing; never redo an effect that is already confirmed or reported unresolved.'),
+                onDirectPending: ticketId => { const ticket = store.tickets.get(ticketId); if (ticket === undefined || !executionAllowed(ticket)) return
+                    this.enqueueTaskExecution(ticketId,
+                    'The host restarted during this direct execution round. Confirm which effects actually completed before continuing; never redo an effect that is already confirmed or reported unresolved.') },
                 deliverToDirectTask: async (ticketId, inputId, text) => {
                     // A5: the message goes into the round's own session, behind the same admission barrier the round runs under —
                     // a revoked scope or a fenced session refuses before the model ever sees the input.
@@ -544,7 +557,7 @@ export class Runtime extends Service implements SourceHost {
                 : historicalTextGate ? createRound2TextReservation(store, machine.b5BudgetGrant ?? machine.round2TextGrant,
                     () => runtime.managementOwnerId()) : undefined
             const outbox = this.outbox = new Outbox({
-                store, effects, sources, commands, paused: () => this.paused(), m34Gate: m34.outboxGate,
+                store, effects, sources, commands, paused: () => this.paused(), m34Gate: m34.outboxGate, executionAllowed,
                 // R4/R5: the batch's own bounded owner-private file budget governs artifact delivery. A live M34 permit (the R3
                 // batch's armed/claimed single-task authorization) still takes precedence for its own bound intent; a closed or
                 // absent one never gates a new run's intents again.
@@ -572,6 +585,9 @@ export class Runtime extends Service implements SourceHost {
                     },
                 }
             })
+            this.toolApprovals = new ToolApprovalBroker({ store, outbox: this.outbox, managementOwnerId: () => this.managementOwnerId(),
+                tierRevision: () => tierRevisionOf(store.settings().executor.defaultTier),
+                deploymentMode: () => setup.configured() ? setup.deployment.mode : 'repository' })
             const artifacts = this.artifacts = new Artifacts({
                 store, effects, stateDir: machine.stateDir, now: () => new Date().toISOString(),
                 workspaceOf: ticketId => store.tickets.get(ticketId)?.execution?.directory,
@@ -612,7 +628,9 @@ export class Runtime extends Service implements SourceHost {
             const policy = () => settingsPolicy(store.settings(), sources)
             const engine = this.engine = new Engine({
                 repo: store, scope: sources, policy, assessor, executor,
-                outbox, prepareTicket: (ticket, outcome) => executor.prepare(ticket, outcome),
+                outbox, prepareTicket: (ticket, outcome) => executor.prepare(ticket, outcome), executionAllowed,
+                tierRevision: () => tierRevisionOf(store.settings().executor.defaultTier),
+                tierChanged: ticketId => this.executor.tierChanged(ticketId),
                 // A4: each ticket snapshots the delivery limits in force at its acceptance.
                 deliveryLimits: () => {
                     const delivery = store.settings().delivery; return {
@@ -631,7 +649,7 @@ export class Runtime extends Service implements SourceHost {
                     // B04: a ticket that ended via a pull request is notified through the Dialogue role's closed schema
                     // (one Dialogue turn per trusted target); the mechanical text is only the mouth-failure fallback.
                     const ended = event.type === 'ticket.ended' ? store.tickets.get(event.data.ticketId) : undefined
-                    if (ended && setup.configured()) {
+                    if (ended && setup.configured() && setup.deployment.mode === 'repository' && setup.deployment.repository !== undefined) {
                         const request = store.triggers.get(ended.origin.triggerId)?.text ?? ''
                         runtime.enqueueTicketTerminal(ended.id, pullEndNotices(ended, request, setup.deployment.repository))
                     }
@@ -953,7 +971,8 @@ export class Runtime extends Service implements SourceHost {
     get feishuProblem(): SetupProblem | undefined { return this.setup.feishuProblem }
     links(): LinkTarget {
         const resolved = this.setup.configured() ? this.setup.deployment : undefined
-        const links = resolved ? { repository: resolved.repository, ...(resolved.feishu ? { feishu: resolved.feishu } : {}) } : {}
+        const links = resolved ? { ...resolved.mode === 'repository' && resolved.repository !== undefined ? { repository: resolved.repository } : {},
+          ...(resolved.feishu ? { feishu: resolved.feishu } : {}) } : {}
         return channel => this.sources.link(channel, links)
     }
     ticketEnvironment(ticket: Ticket): Variable[] {
@@ -2113,6 +2132,23 @@ export class Runtime extends Service implements SourceHost {
     private workerBudgetGuard(): (ticketId: string, tool: string, argsDigest?: string) => string | undefined {
         return (ticketId, tool, argsDigest) => this.workerBudgetRefusal(ticketId, tool, argsDigest)
     }
+    /** Effective tier authorization for a live ticket, using the current global default and grant. */
+    private tierFor(ticketId: string): TierAuthorization {
+        const ticket = this.store.tickets.get(ticketId)
+        if (ticket === undefined) return { tier: 'read-only', source: 'global', allowed: false, reason: 'TICKET_MISSING' }
+        if (!executionMatches(ticket.execution, this.setup.deployment.mode)) {
+            return { tier: 'read-only', source: 'global', allowed: false, reason: 'EXECUTION_BACKEND_MISMATCH' }
+        }
+        const settings = this.store.settings()
+        return resolveTier(ticket, settings.executor.defaultTier, tierRevisionOf(settings.executor.defaultTier))
+    }
+    /** Per-call tier guard; blocks every call after grant expiry/revocation, a global narrowing, or a write tool at read-only. */
+    private tierRefusal(ticketId: string, tool: string): string | undefined {
+        const ticket = this.store.tickets.get(ticketId)
+        if (ticket === undefined || !liveTicket(ticket)) return undefined
+        const settings = this.store.settings()
+        return tierToolRefusal(ticket, settings.executor.defaultTier, tierRevisionOf(settings.executor.defaultTier), tool)
+    }
     /** A6: settles provider-reported usage of one model step onto the ticket's durable budget; a superseded or unknown owner's usage is dropped. */
     private settleTaskUsage(agentSessionId: string, tokens: number): void {
         const ticketId = this.taskTicketsByAgent.get(agentSessionId) ?? ticketOfSession(agentSessionId)
@@ -2165,7 +2201,9 @@ export class Runtime extends Service implements SourceHost {
         this.passes.start()
         this.startEnvironmentWatcher()
         this.effects.start()
-        this.runtimeHealth.set({ state: 'ready', detail: 'Orchestrator is ready', at: now() })
+        this.runtimeHealth.set(this.setup.deployment.mode === 'local'
+            ? { ...health('ready', 'localModeReady'), at: now() }
+            : { state: 'ready', detail: 'Orchestrator is ready', at: now() })
     }
     private httpHost(): HttpHost {
         const runtime = this
@@ -2190,6 +2228,58 @@ export class Runtime extends Service implements SourceHost {
     /** R5: the full core service (validated admin/management), re-read per request; never cached across a restart. */
     setMyFishCoreSource(source: () => unknown): void { this.myFishCoreSource = source }
 
+    /** Whether a new ticket's trigger is the bound deployer's own message in an authenticated private conversation. */
+    trustedTierOrigin(trigger: Trigger): boolean {
+      const owner = this.managementOwnerId()
+      if (owner === '' || !trigger.human || trigger.actor.id !== owner) return false
+      const channel = trigger.channel
+      const privateChannel = channel !== undefined && (channel.address.kind === 'private' || channel.address.direct === 'true')
+        ? channel : trigger.privateChannel
+      const privateAddress = privateChannel?.address
+      if (privateAddress === undefined || (privateAddress.kind !== 'private' && privateAddress.direct !== 'true')) return false
+      return true
+    }
+    /** Apply a tier-management global command: only the panel-trusted settings path changes defaultTier. */
+    async applyTierGlobal(tier: import('../core/index.ts').ExecutionTier, revision: string, approvalRef: string): Promise<TierApplyResult> {
+      const settings = this.store.settings()
+      if (revision !== tierRevisionOf(settings.executor.defaultTier)) return { ok: false, code: 'TIER_CONFIGURATION_CHANGED' }
+      try {
+        await this.settings.save('executor', { ...settings.executor, defaultTier: tier }, this.store.blockRevision('executor'), 'panel')
+      } catch { return { ok: false, code: 'TIER_APPLY_FAILED' } }
+      for (const ticket of this.store.tickets.open()) if (!this.setup.configured() || executionMatches(ticket.execution, this.setup.deployment.mode)) {
+        this.toolApprovals.cancelTicket(ticket.id)
+        this.executor.tierPolicyChanged(ticket.id)
+      }
+      void approvalRef
+      return { ok: true }
+    }
+    /** Apply a tier-management ticket command; a running Session is stopped, never upgraded in place. */
+    async applyTierTicket(ticketId: string, tier: import('../core/index.ts').ExecutionTier, revision: string, approvalRef: string): Promise<TierApplyResult> {
+      const ticket = this.store.tickets.get(ticketId)
+      if (ticket === undefined || !liveTicket(ticket) || !executionMatches(ticket.execution, this.setup.deployment.mode)) return { ok: false, code: 'TIER_TARGET_CHANGED' }
+      if (revision !== tierRevisionOf(this.store.settings().executor.defaultTier)) return { ok: false, code: 'TIER_CONFIGURATION_CHANGED' }
+      const current = resolveTier(ticket, this.store.settings().executor.defaultTier, revision)
+      const actual = ticket.execution?.tier ?? 'read-only'
+      if (current.allowed && current.tier === tier && actual === tier) return { ok: true }
+      this.toolApprovals.cancelTicket(ticketId)
+      const assignment = runningAssignment(ticket) ?? latestAssignment(ticket)
+      const running = assignment !== undefined && (assignment.state === 'running'
+        || this.ctx.agents.get(workerSessionId(ticketId, assignment.id) as never) !== undefined)
+      try { this.engine.setTicketTierGrant(ticketId, { tier, approvalRef, revision }) }
+      catch { return { ok: false, code: 'TIER_APPLY_FAILED' } }
+      if (assignment?.state === 'ended') {
+        this.engine.rebuildTicketForTier(ticketId, 'Permission tier changed; this Assignment starts under the new authorization.')
+        return { ok: true, rebuild: 'complete' }
+      }
+      if (!running) return { ok: true }
+      const stopped = await this.executor.stopAndWait(ticket, assignment!, 'permission tier changed')
+      if (!stopped) {
+        this.executor.tierPolicyChanged(ticketId)
+        return { ok: false, code: 'TIER_STOP_UNCONFIRMED' }
+      }
+      this.engine.rebuildTicketForTier(ticketId, 'Permission tier changed; this Assignment starts under the new authorization.')
+      return { ok: true, rebuild: 'complete' }
+    }
     /** R5 §4.2: the volatile single management owner binding (deployment config); empty means unbound. */
     setManagementOwnerIdSource(read: () => string): void { this.managementOwnerIdSource = read }
 
@@ -2540,6 +2630,7 @@ export class Runtime extends Service implements SourceHost {
                 title: z.string().max(200).optional(),
                 scope: z.string().max(500).optional(),
                 worktree_name: z.string().max(64).optional(),
+                project: ProjectNameSchema.optional().describe('Registered local project name in local mode; never a path.'),
                 note: z.string().max(400).optional(),
                 ticket_id: z.string().optional(),
                 reason: z.string().max(500).optional(),
@@ -2599,7 +2690,7 @@ export class Runtime extends Service implements SourceHost {
     /** Executes one Brain decision. The trigger is bound by the Router, never chosen by the model. */
     private brainDecide(session: string, args: {
         trigger_id: string; kind: 'accept' | 'attach' | 'stop' | 'ignore'; title?: string
-        scope?: string; worktree_name?: string; note?: string; ticket_id?: string; reason?: string
+        scope?: string; worktree_name?: string; project?: string; note?: string; ticket_id?: string; reason?: string
     }): Record<string, unknown> {
         const job = this.brainJobs.get(session)
         if (job === undefined) throw new Error('BRAIN_JOB_MISSING')
@@ -2632,8 +2723,8 @@ export class Runtime extends Service implements SourceHost {
                 scope: args.scope ?? args.title ?? job.trigger.text.slice(0, 120), reason: { code: 'explicitRouted' },
                 // R3 §3.1: the Router (never the model) fixes the direct execution mode for a task accepted through this
                 // controlled decision tool — the Brain executes bounded short tasks itself before any Worker exists.
-                executionMode: 'direct',
-                ...(args.worktree_name ? { name: args.worktree_name } : {}), ...(args.note ? { note: args.note } : {})
+                executionMode: this.setup.deployment.mode === 'local' ? 'delegated' : 'direct',
+                ...(args.worktree_name ? { name: args.worktree_name } : {}), ...(args.project ? { project: args.project } : {}), ...(args.note ? { note: args.note } : {})
             })
             decision = decided.kind; ticketId = decided.ticketId; reason = reasonText(decided.reason)
         } else if (args.kind === 'attach') {
@@ -3842,6 +3933,7 @@ export class Runtime extends Service implements SourceHost {
             await Promise.allSettled([passes, this.effects.drain(), ...agents.map(agent => agent.whenIdle())])
             // The workers' jobs and subagents stop too: their ends would start worker turns without the tool limits released below.
             await this.executor.shutdown()
+            this.toolApprovals.dispose()
             this.executor.dispose()
             this.sessions.dispose()
             for (const dispose of this.disposers.reverse()) dispose()

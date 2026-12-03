@@ -1,9 +1,9 @@
 /** Tickets: their lifecycle from an accept to their end, their Subscriptions and their Inputs. */
 import { key } from './ids.ts'
 import { UserError } from './errors.ts'
-import { latestAssignment, latestReport, liveTicket, readUntil, runningAssignment, settled, threadKey, waitsForPerson } from './model.ts'
+import { executionBackend, latestAssignment, latestReport, liveTicket, MAX_TIER_GRANT_MS, readUntil, runningAssignment, settled, threadKey, waitsForPerson } from './model.ts'
 import type { Assignment, ChannelRef, Evaluation, Follow, Mandate, PolicyEffect, ThreadRef, Ticket, TicketEndBy, TicketInput, TicketOutcome,
-  Trigger, TriggerDisposition } from './model.ts'
+  TierGrant, ExecutionTier, Trigger, TriggerDisposition } from './model.ts'
 import type { AssessmentOutcome } from './ports.ts'
 import { EnginePart, type EngineOptions } from './part.ts'
 import type { Replies } from './replies.ts'
@@ -19,6 +19,15 @@ export const automatic = (input: TicketInput | undefined): boolean => input?.kin
 const readBefore = (input: Extract<TicketInput, { kind: 'trigger' }>, until: string): boolean => input.readAt === undefined
   ? (input.deliveredAt && input.deliveredAt > input.at ? input.deliveredAt : input.at) <= until : !!input.readAt && input.readAt < until
 const STATUS_REQUEST = 'Report the current ticket status with orchestrator_report. This is a status-only request: do not resume implementation or perform external actions.'
+
+export interface SetTierGrantInput {
+  tier: ExecutionTier
+  approvalRef: string
+  ttlMs?: number
+  revision?: string
+  grantId?: string
+  now?: string
+}
 
 /**
  * Manages each ticket's lifecycle: creates the ticket for an accept decision with its Mandate, Subscriptions, and first
@@ -76,7 +85,9 @@ export class Tickets extends EnginePart {
    * @throws UserError when the ticket is unknown or has ended.
    */
   bind(ticketId: string, thread: ThreadRef, own: boolean): Ticket {
-    if (!liveTicket(this.require(ticketId))) throw new UserError('ticketEnded')
+    const current = this.require(ticketId)
+    if (!this.executionAllowed(current)) throw new UserError('executionBackendMismatch', { ticket: current.id, backend: executionBackend(current.execution) })
+    if (!liveTicket(current)) throw new UserError('ticketEnded')
     this.subscribe(ticketId, thread)
     const ticket = this.require(ticketId)
     const followed = threadKey(thread)
@@ -94,6 +105,7 @@ export class Tickets extends EnginePart {
   threadClosed(thread: ThreadRef, outcome: 'merged' | 'closed', at: string): void {
     const closed = threadKey(thread)
     for (const ticket of this.repo.tickets.open()) {
+      if (!this.executionAllowed(ticket)) continue
       const follow = ticket.follows?.find(item => item.thread === closed && !item.closed)
       if (!follow) continue
       follow.closed = { at, outcome }
@@ -136,6 +148,8 @@ export class Tickets extends EnginePart {
    * message as its ticket's takes it as a new Input, which wakes an ended ticket as any attached message does.
    */
   attach(ticketId: string, trigger: Trigger, note?: string): void {
+    const ticket = this.require(ticketId)
+    if (!this.executionAllowed(ticket)) throw new UserError('executionBackendMismatch', { ticket: ticket.id, backend: executionBackend(ticket.execution) })
     for (const ref of trigger.threads) this.subscribe(ticketId, ref)
     // A person's sending it to Eval, which routed it here, is over, and so is the ticket's reading it for context only.
     const current: TriggerDisposition = this.repo.triggers.disposition(trigger.id) ?? { fanout: [], at: this.now() }
@@ -143,7 +157,6 @@ export class Tickets extends EnginePart {
     const followed = context?.filter(id => id !== ticketId)
     this.repo.triggers.saveDisposition(trigger.id, { ...disposition, fanout: [...new Set([...disposition.fanout, ticketId])],
       ...followed?.length ? { context: followed } : {} })
-    const ticket = this.require(ticketId)
     const id = key('input', ticketId, 'trigger', trigger.id)
     const existing = ticket.inputs.find(input => input.id === id)
     const at = this.now()
@@ -166,6 +179,7 @@ export class Tickets extends EnginePart {
    */
   requestStatus(ticketId: string): boolean {
     const ticket = this.require(ticketId)
+    if (!this.executionAllowed(ticket)) return false
     if (!liveTicket(ticket) || runningAssignment(ticket)?.report?.state !== 'waiting') return false
     this.addInput(ticket, { id: `status:${ticketId}:${ticket.updatedAt}`, kind: 'text', text: STATUS_REQUEST, at: this.now() })
     return true
@@ -184,6 +198,7 @@ export class Tickets extends EnginePart {
    */
   retry(ticketId: string): Ticket {
     const ticket = this.require(ticketId)
+    if (!this.executionAllowed(ticket)) throw new UserError('executionBackendMismatch', { ticket: ticket.id, backend: executionBackend(ticket.execution) })
     const latest = latestAssignment(ticket)
     if (!canRetry(ticket) || !latest) throw new UserError('notRetryable')
     this.endAssignment(ticket, latest, 'retried')
@@ -194,6 +209,69 @@ export class Tickets extends EnginePart {
     this.repo.tickets.save(ticket)
     this.options.executor.stop(ticket, latest, 'retried')
     this.options.executor.start(ticket, assignment)
+    return ticket
+  }
+  /** Sets a live ticket's per-ticket tier grant, bound to its current Assignment/owner epoch and configuration revision. */
+  setTierGrant(ticketId: string, input: SetTierGrantInput): Ticket {
+    const ticket = this.require(ticketId)
+    if (!this.executionAllowed(ticket)) throw new UserError('executionBackendMismatch', { ticket: ticket.id, backend: executionBackend(ticket.execution) })
+    if (!liveTicket(ticket)) throw new UserError('ticketEnded')
+    const assignment = runningAssignment(ticket) ?? latestAssignment(ticket)
+    if (assignment === undefined) throw new UserError('tierNoAssignment')
+    if (input.approvalRef.trim() === '') throw new UserError('tierApprovalRequired')
+    const currentRevision = this.options.tierRevision?.() ?? input.revision ?? ''
+    if (input.revision !== undefined && input.revision !== currentRevision) throw new UserError('tierConfigurationChanged')
+    const nowMs = input.now === undefined ? Date.now() : Date.parse(input.now)
+    if (!Number.isFinite(nowMs)) throw new UserError('tierConfigurationChanged')
+    const expiresAt = new Date(nowMs + Math.min(Math.max(1, input.ttlMs ?? MAX_TIER_GRANT_MS), MAX_TIER_GRANT_MS)).toISOString()
+    const epoch = ticket.assignments.findIndex(item => item.id === assignment.id) + 1
+    const grant: TierGrant = { id: input.grantId ?? key('tier-grant', ticket.id, String(nowMs)), tier: input.tier,
+      expiresAt, revision: currentRevision, assignmentId: assignment.id, ownerEpoch: epoch, approvalRef: input.approvalRef }
+    ticket.permissionGrant = grant
+    ticket.updatedAt = new Date(nowMs).toISOString()
+    ticket.ledgerRevision = (ticket.ledgerRevision ?? 0) + 1
+    this.repo.tickets.save(ticket)
+    this.options.tierChanged?.(ticket.id)
+    return ticket
+  }
+  /**
+   * Rebuild a ticket after its tier authorization changed: end any old Assignment, requeue untaken inputs, create a new
+   * delegated pending Assignment, rebind the existing grant to that new Assignment/epoch, and queue a note for the new
+   * Worker. execution.tier is deliberately not changed; the new Assignment's first launch adopts the grant tier.
+   */
+  rebuildForTier(ticketId: string, note: string): Ticket {
+    const ticket = this.require(ticketId)
+    if (!this.executionAllowed(ticket)) throw new UserError('executionBackendMismatch', { ticket: ticket.id, backend: executionBackend(ticket.execution) })
+    if (!liveTicket(ticket)) throw new UserError('ticketEnded')
+    const grant = ticket.permissionGrant
+    if (grant === undefined || grant.revokedAt !== undefined) throw new UserError('tierGrantMissing')
+    const old = runningAssignment(ticket) ?? latestAssignment(ticket)
+    if (old !== undefined && old.state !== 'ended') {
+      this.endAssignment(ticket, old, 'tier-changed')
+      this.requeueUntaken(ticket, old)
+    }
+    const assignment = this.newAssignment(ticket, 'delegated')
+    ticket.permissionGrant = { ...grant, assignmentId: assignment.id, ownerEpoch: ticket.assignments.length }
+    ticket.ledgerRevision = (ticket.ledgerRevision ?? 0) + 1
+    const at = this.now()
+    const input: TicketInput = { id: key('input', ticket.id, 'tier-change', assignment.id), kind: 'text', text: note, at }
+    ticket.inputs.push(input); ticket.undelivered.push(input.id); ticket.updatedAt = at
+    this.repo.tickets.save(ticket)
+    if (old !== undefined && old.state === 'ended') this.options.executor.stop(ticket, old, 'tier-changed')
+    this.options.executor.start(ticket, assignment)
+    return ticket
+  }
+  /** Revokes a live ticket's tier grant; the session is not rewritten, only future calls are refused. */
+  revokeTierGrant(ticketId: string, reason = 'tier grant revoked'): Ticket {
+    const ticket = this.require(ticketId)
+    const grant = ticket.permissionGrant
+    if (grant === undefined || grant.revokedAt !== undefined) throw new UserError('tierGrantMissing')
+    grant.revokedAt = new Date().toISOString()
+    ticket.updatedAt = new Date().toISOString()
+    ticket.ledgerRevision = (ticket.ledgerRevision ?? 0) + 1
+    this.repo.tickets.save(ticket)
+    this.options.tierChanged?.(ticket.id)
+    void reason
     return ticket
   }
   /**
@@ -252,6 +330,7 @@ export class Tickets extends EnginePart {
    * Executor's launch and delivery paths are never driven for it.
    */
   addInput(ticket: Ticket, input: TicketInput): void {
+    if (!this.executionAllowed(ticket)) return
     if (ticket.inputs.some(existing => existing.id === input.id)) return
     ticket.inputs.push(input); ticket.updatedAt = this.now()
     // Hold back automated inputs while the worker is waiting on a person.
@@ -276,6 +355,7 @@ export class Tickets extends EnginePart {
   wake(ticketId: string): void {
     const ticket = this.repo.tickets.get(ticketId)
     if (!ticket || liveTicket(ticket) || ticket.ended?.by === 'human' || !ticket.undelivered.length) return
+    if (!this.executionAllowed(ticket)) return
     const policy = this.policy()
     if (policy.paused) return
     if (!policy.revalidate(ticket.mandate)) { this.refuse(ticket); return }
@@ -341,6 +421,7 @@ export class Tickets extends EnginePart {
   }
   /** Replace a ticket's running Assignment with a new one that receives `note` first, and queue it for launch. */
   restart(ticket: Ticket, running: Assignment, reason: string, note: string): void {
+    if (!this.executionAllowed(ticket)) throw new UserError('executionBackendMismatch', { ticket: ticket.id, backend: executionBackend(ticket.execution) })
     this.endAssignment(ticket, running, reason)
     this.requeueUntaken(ticket, running)
     const assignment = this.newAssignment(ticket, 'delegated')
@@ -420,6 +501,7 @@ export class Tickets extends EnginePart {
    * a re-run of the original request.
    */
   handoffToWorker(ticket: Ticket, note?: string): Ticket {
+    if (!this.executionAllowed(ticket)) throw new UserError('executionBackendMismatch', { ticket: ticket.id, backend: executionBackend(ticket.execution) })
     const running = runningAssignment(ticket) ?? latestAssignment(ticket)
     if (!running || running.mode === 'delegated') throw new Error('HANDOFF_NEEDS_DIRECT_OWNER')
     const report = running.report
@@ -455,6 +537,7 @@ export class Tickets extends EnginePart {
   note(ticketId: string, text: string): Ticket {
     const ticket = this.require(ticketId)
     if (!liveTicket(ticket)) throw new UserError('ticketEnded')
+    if (!this.executionAllowed(ticket)) throw new UserError('executionBackendMismatch', { ticket: ticket.id, backend: executionBackend(ticket.execution) })
     const at = this.now()
     this.addInput(ticket, { id: key('input', ticketId, 'note', at, text), kind: 'note', text, at })
     return this.require(ticketId)
@@ -465,7 +548,9 @@ export class Tickets extends EnginePart {
    * @throws UserError when the ticket is unknown or has ended.
    */
   followForContext(ticketId: string, ref: ThreadRef): boolean {
-    if (!liveTicket(this.require(ticketId))) throw new UserError('ticketEnded')
+    const current = this.require(ticketId)
+    if (!this.executionAllowed(current)) throw new UserError('executionBackendMismatch', { ticket: current.id, backend: executionBackend(current.execution) })
+    if (!liveTicket(current)) throw new UserError('ticketEnded')
     if (this.thread(ref).subscriptions.includes(ticketId)) return false
     this.subscribe(ticketId, ref)
     const thread = this.thread(ref)

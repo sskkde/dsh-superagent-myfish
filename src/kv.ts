@@ -36,8 +36,11 @@ export const KV = {
   sessions: { prompts: family<number[], [session: string]>('session-prompts:'),
     /** R2 generation fence: the verified role-session record `Sessions.ensure` writes when it created the session through the setup path. */
     verified: family<{ generation: number; at: string }, [session: string]>('session-verified:') },
-  /** Router: one-time approvals, durably held in the same KV authority as the ticket ledger (R2 §8.3). */
+  /** Router: one-time file approvals, durably held in the same KV authority as the ticket ledger (R2 §8.3). */
   approvals: { request: family<import('./router/approval.ts').StoredApproval, [id: string]>('approval-request:') },
+  /** Router: one-time tier-management codes, stored only by SHA-256 hash. */
+  tierApproval: { request: family<import('./router/tier-management.ts').TierApprovalRecord, [codeHash: string]>('tier-approval:'),
+    management: family<{ owner: string; conversation: string; source: 'qq'; updatedAt: string }, [owner: string]>('tier-management-conversation:') },
   /** R3 artifacts: the immutable manifest view, its independent publication control, staging refs, and the archive quota. */
   artifacts: {
     manifest: family<import('./app/artifacts.ts').ArtifactManifestV1, [id: string]>('artifact-manifest:'),

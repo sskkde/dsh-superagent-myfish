@@ -348,9 +348,11 @@ export class Store implements Repositories {
     settle: (id: string, state: 'sent' | 'unknown' | 'failed' | 'superseded', mayHaveSubmitted: boolean,
       confirmation?: { level: string; channel_message_id?: string }): void => {
       const receipt = this.receipts.get(id)
-      if (receipt?.delivery === undefined) return
+      if (receipt === undefined) return
+      // A pending intent that never started an attempt has no delivery row yet; settle it as superseded from queued.
+      const previous = receipt.delivery ?? { state: 'queued' as const, attempts: 0, may_have_submitted: false, updated_at: new Date().toISOString() }
       this.writeDelivery(id, receipt, {
-        ...receipt.delivery, state, may_have_submitted: mayHaveSubmitted,
+        ...previous, state, may_have_submitted: mayHaveSubmitted,
         ...(confirmation === undefined ? {} : { channel_confirmation: confirmation }),
         updated_at: new Date().toISOString(),
       })

@@ -24,6 +24,7 @@ import { SettingsSchema } from '../src/policy.ts'
 import { feishuKind, feishuTrigger } from '../src/sources/feishu.ts'
 import { githubKind } from '../src/sources/github.ts'
 import { testMachine } from './fixtures/deployment.ts'
+import { fakeSandboxPolicy } from './fixtures/worker-permissions.ts'
 
 type Role = 'orchestrator' | 'worker'
 interface Surface { where: string; owner: string; role: Role | 'both'; text: string }
@@ -38,7 +39,8 @@ interface Skill { name: string; description: string; content: string }
  * Maximum combined character count of system prompt and tool definitions per role (~5% above baseline).
  * Lower this limit when shrinking model-facing text; raise it only intentionally and explain why in the commit message.
  */
-const BUDGET: Record<Role, number> = { orchestrator: 59_000, worker: 40_500 }
+// The worker prompt now carries the local-project completion path (assigned directory, no GitHub commit/push/PR).
+const BUDGET: Record<Role, number> = { orchestrator: 59_000, worker: 41_500 }
 const PROMPTS = 'prompts/, skills/', TOOLS = 'src/app/tools/', SESSIONS = 'src/app/sessions.ts'
 const NOTICES = 'src/app/notices.ts', LINKS = 'src/app/links.ts', ASSESSMENT = 'src/app/assessment.ts'
 const EXECUTOR = 'src/executor/dsh.ts', ERRORS = 'src/core/errors.ts'
@@ -104,7 +106,7 @@ async function start() {
   const skills = new Map<string, Skill[]>()
   const inputs: { sessionId: string; text: string }[] = []
   // Builds one fake Session without publishing it, so `agents.create` can run `setup` before it resolves (RC2 order).
-  const buildSession = (sessionId: string) => {
+  const buildSession = (sessionId: string, cwd?: string) => {
     const agentCtx = new Context()
     const own = new Map<string, Tool>(), registered: Skill[] = []
     tools.set(sessionId, own); skills.set(sessionId, registered)
@@ -126,7 +128,8 @@ async function start() {
     const deliver = (queue: UserMessage[]) => (message: UserMessage) => {
       queue.push(message); record(message); agents.get(sessionId)!.status = 'running'
     }
-    const session = { id: sessionId, snapshotEvents: () => [], requestHeader: () => undefined, append: () => {} }
+    const sessionEvents: { type: string; data: unknown }[] = []
+    const session = { id: sessionId, header: { ...(cwd === undefined ? {} : { cwd }) }, snapshotEvents: () => sessionEvents, requestHeader: () => undefined, append: (type: string, data: unknown) => { sessionEvents.push({ type, data }); return { type, data } } }
     return { id: sessionId, ctx: agentCtx, inbox, followup: deliver(inbox.nextTurn), steer: deliver(inbox.nextStep),
       inject: record, status: 'idle', cancel: () => {}, whenIdle: async () => {}, session }
   }
@@ -136,10 +139,10 @@ async function start() {
   }
   // R2 §8.2 contract change: production `Sessions.ensure` only creates through `ctx.agents.create({setup})`, so the fake
   // implements that API (setup completes before publish) instead of the removed controller fallback.
-  ;(agents as unknown as { create: unknown }).create = async ({ sessionId, setup }: {
-    sessionId: string; setup: (agentCtx: Context, agent: unknown) => Promise<void>
+  ;(agents as unknown as { create: unknown }).create = async ({ sessionId, meta, setup }: {
+    sessionId: string; meta?: { cwd?: string }; setup: (agentCtx: Context, agent: unknown) => Promise<void>
   }) => {
-    const agent = buildSession(sessionId)
+    const agent = buildSession(sessionId, meta?.cwd)
     await setup(agent.ctx, agent)
     agents.set(sessionId, agent as never)
     return { agent, dispose: async () => {} }
@@ -150,7 +153,7 @@ async function start() {
   const services = { agents, llm: { resolveCallConfig: async (value: unknown) => value },
     workspaceRegistry: { create: async (cwd: string) => ({ id: cwd }) },
     sessionController: { create, resolveAgent, selectModel: async () => {}, rename: async () => {}, inspect: async () => ({ events: [] }) },
-    sessionPersistence: { flush: async () => {}, open: async () => history }, permissionPresets: { set: () => {} }, subprocess,
+    sessionPersistence: { flush: async () => {}, open: async () => history }, permissionPresets: { set: () => {} }, sandboxPolicy: fakeSandboxPolicy(), subprocess,
     webServer: { host: '127.0.0.1', port: 3082, register: () => () => {} } }
   for (const [name, service] of Object.entries(services)) ctx.reflect.provide(name, service)
   const seed = new Store(join(directory, 'orchestrator.sqlite'))

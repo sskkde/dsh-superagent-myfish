@@ -8,7 +8,7 @@ import { Assignments, type WorkerReport } from './assignments.ts'
 import { Evals, type Outcome } from './evals.ts'
 import { Intake, type ReceiveResult } from './intake.ts'
 import { Replies, type Reply, type ReplyRequest } from './replies.ts'
-import { Tickets } from './tickets.ts'
+import { Tickets, type SetTierGrantInput } from './tickets.ts'
 
 export type { EngineOptions } from './part.ts'
 export type { WorkerReport } from './assignments.ts'
@@ -182,6 +182,12 @@ export class Engine {
    * @throws UserError when the ticket is unknown, has ended, or is not retryable.
    */
   retryTicket(ticketId: string): Ticket { return this.repo.atomic(() => this.tickets.retry(ticketId)) }
+  /** Set a live ticket's per-ticket tier grant; 4b management commands call this through the Engine. */
+  setTicketTierGrant(ticketId: string, input: SetTierGrantInput): Ticket { return this.repo.atomic(() => this.tickets.setTierGrant(ticketId, input)) }
+  /** Revoke a live ticket's per-ticket tier grant without rewriting its Session. */
+  revokeTicketTierGrant(ticketId: string, reason?: string): Ticket { return this.repo.atomic(() => this.tickets.revokeTierGrant(ticketId, reason)) }
+  /** Rebuild a ticket after a tier change; the caller confirms the old Worker stopped first. */
+  rebuildTicketForTier(ticketId: string, note: string): Ticket { return this.repo.atomic(() => this.tickets.rebuildForTier(ticketId, note)) }
 
   // The Executor
 

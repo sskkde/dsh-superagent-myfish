@@ -18,6 +18,7 @@ import { Commands } from '../../src/infra/commands.ts'
 import { credentialHelper, workerGitConfig } from '../../src/infra/environment.ts'
 import type { Trigger } from '../../src/core/index.ts'
 import { testMachine } from './deployment.ts'
+import { fakeSandboxPolicy } from './worker-permissions.ts'
 
 export const MEMBER = 'ou_alice'
 export const CHAT = 'oc_team'
@@ -138,7 +139,7 @@ export function subagentRuntime(agents: Map<string, FakeAgent>) {
  * @param options.keep - leave the directory on stop, so a later `startRuntime` can reopen the same SQLite/Runtime.
  */
 export async function startRuntime(seed?: (store: Store) => void, options: {
-  directory?: string; keep?: boolean; b6Isolation?: ConstructorParameters<typeof Runtime>[3]
+  directory?: string; keep?: boolean; local?: boolean; localProjects?: Record<string, string>; b6Isolation?: ConstructorParameters<typeof Runtime>[3]
 } = {}) {
   const directory = options.directory ?? mkdtempSync(join(tmpdir(), 'orchestrator-host-'))
   const AGENT = join(directory, 'agent-gh'), BOT = join(directory, 'lark-bot')
@@ -175,7 +176,7 @@ export async function startRuntime(seed?: (store: Store) => void, options: {
   let http!: HttpHandler
   const resolveDefault = async (id: string) => agents.has(id) ? { agent: agents.get(id) } : { error: { code: 'session/not-found' } }
   // Builds one fake Session without publishing it, so `agents.create` can run `setup` before it resolves (RC2 order).
-  const buildSession = (sessionId: string) => {
+  const buildSession = (sessionId: string, cwd?: string) => {
     const agentCtx = new Context()
       const sessionTools = new Map<string, RegisteredTool>()
       tools.set(sessionId, sessionTools)
@@ -216,7 +217,8 @@ export async function startRuntime(seed?: (store: Store) => void, options: {
         turn++
         take(true)
       })
-      const session = { id: sessionId, snapshotEvents: () => [], requestHeader: () => undefined, append: vi.fn() }
+      const sessionEvents: { type: string; data: unknown }[] = []
+      const session = { id: sessionId, header: { ...(cwd === undefined ? {} : { cwd }) }, snapshotEvents: () => sessionEvents, requestHeader: () => undefined, append: vi.fn((type: string, data: unknown) => { sessionEvents.push({ type, data }); return { type, data } }) }
       let status = 'idle'
       const idle: (() => void)[] = []
       // A cancel drops the inbox unless kept, and the turn it stops ends a moment later, which DSH says.
@@ -250,10 +252,10 @@ export async function startRuntime(seed?: (store: Store) => void, options: {
   const webServer = { host: '127.0.0.1', port: 3082, register: (route: { handler: HttpHandler }) => { http = route.handler; return () => {} } }
   // R2 §8.2 contract change: production `Sessions.ensure` only creates through `ctx.agents.create({setup})`, so the fake
   // implements that API (setup completes before publish) instead of the removed controller fallback.
-  ;(agents as unknown as { create: unknown }).create = async ({ sessionId, setup }: {
-    sessionId: string; setup: (agentCtx: Context, agent: unknown) => Promise<void>
+  ;(agents as unknown as { create: unknown }).create = async ({ sessionId, meta, setup }: {
+    sessionId: string; meta?: { cwd?: string }; setup: (agentCtx: Context, agent: unknown) => Promise<void>
   }) => {
-    const agent = buildSession(sessionId)
+    const agent = buildSession(sessionId, meta?.cwd)
     await setup(agent.ctx, agent)
     agents.set(sessionId, agent as never)
     return { agent, dispose: async () => {} }
@@ -265,13 +267,15 @@ export async function startRuntime(seed?: (store: Store) => void, options: {
   const connection = { admit: () => ({ peer: { id: 'owner-peer', principal: { kind: 'owner' } } }) }
   const services = { agents, llm: { resolveCallConfig: vi.fn(async (value: unknown) => value) }, sessionController: controller,
     sessionPersistence: persistence, workspaceRegistry: { create: async (cwd: string) => ({ id: cwd }) }, permissionPresets: { set: () => {} }, subprocess, webServer,
-    jobs: jobs.service, subagents: subagents.service, connection }
+    jobs: jobs.service, subagents: subagents.service, connection, sandboxPolicy: fakeSandboxPolicy() }
   const ctx = new Context()
   for (const [name, service] of Object.entries(services)) ctx.reflect.provide(name, service)
   for (const cli of [AGENT, BOT]) writeFileSync(cli, '#!/bin/sh\n', { mode: 0o755 })
   const seeded = new Store(join(directory, 'orchestrator.sqlite'))
-  const sources = { github: { enabled: true, config: { repository: 'acme/widgets', cli: AGENT } }, feishu: { enabled: true, config: { cli: BOT } } }
-  seeded.saveSettings(SettingsSchema.parse({ ...seeded.settings(), sources }))
+  const sources = options.local === true
+    ? { github: { enabled: true, config: { repository: '', cli: AGENT } }, feishu: { enabled: true, config: {} } }
+    : { github: { enabled: true, config: { repository: 'acme/widgets', cli: AGENT } }, feishu: { enabled: true, config: { cli: BOT } } }
+  seeded.saveSettings(SettingsSchema.parse({ ...seeded.settings(), ...options.localProjects ? { executor: { ...seeded.settings().executor, localProjects: options.localProjects } } : {}, sources }))
   seed?.(seeded)
   seeded.close()
   const runtime = new Runtime(ctx, testMachine({ stateDir: directory }), vi.fn(), options.b6Isolation)
@@ -298,10 +302,10 @@ export async function startRuntime(seed?: (store: Store) => void, options: {
     if (results[0]!.refused) throw new Error(String(results[0]!.refused))
     return results[0]!
   }
-  async function acceptedTicket(trigger: Trigger) {
+  async function acceptedTicket(trigger: Trigger, overrides: Record<string, unknown> = {}) {
     runtime.receive(trigger)
     await runtime.idle()
-    const result = await route({ kind: 'accept', trigger_id: trigger.id, title: `Fix ${trigger.id}`, worktree_name: 'fix-regression' })
+    const result = await route({ kind: 'accept', trigger_id: trigger.id, title: `Fix ${trigger.id}`, worktree_name: 'fix-regression', ...overrides })
     await runtime.idle()
     const ticket = runtime.store.tickets.get((result.ticket as { ticket_id: string }).ticket_id)!
     return { trigger, ticket, sessionId: currentWorkerSessionId(ticket)! }

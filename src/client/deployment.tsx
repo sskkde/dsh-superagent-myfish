@@ -62,9 +62,12 @@ export function DeploymentPage({ setup, form, accounts: showAccounts }: { setup:
       {setup.problem && <div className="dt-row-buttons">
         <p className="dt-error" role="status"><SetupMessage problem={setup.problem} lead /></p><CheckSetupButton />
       </div>}
+      {setup.mode === 'local' && <Hint>{t('deploymentLocalMode')}</Hint>}
       {showAccounts && <Section title={t('deploymentDerived')} hint={t('deploymentDerivedHint')}>
-        <KeyValues rows={[[t('deploymentRepository'), accounts?.repository ?? '—'],
-          [t('deploymentAgent'), accounts ? `@${accounts.agent}` : '—'], [t('deploymentFeishu'), feishu]]} />
+        {setup.mode === 'local'
+          ? <Hint>{t('deploymentLocalModeHint')}</Hint>
+          : <KeyValues rows={[[t('deploymentRepository'), accounts?.repository ?? '—'],
+            [t('deploymentAgent'), accounts ? `@${accounts.agent}` : '—'], [t('deploymentFeishu'), feishu]]} />}
         <Hint>{t('deploymentAccountsWhere')}</Hint>
       </Section>}
       <Section title={t('deploymentMachine')}>

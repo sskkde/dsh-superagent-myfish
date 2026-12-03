@@ -1,6 +1,6 @@
 /** Reliable outbound message delivery backed by persistent receipts and retried reply effects. */
 import { createHash } from 'node:crypto'
-import { latestAssignment, runningAssignment, type DialogueRoleDeliveryBinding, type OutboundMessage, type Outbox as OutboxPort, type ReplyStatus } from '../core/index.ts'
+import { latestAssignment, runningAssignment, type DialogueRoleDeliveryBinding, type OutboundMessage, type Outbox as OutboxPort, type ReplyStatus, type Ticket } from '../core/index.ts'
 import type { Commands } from '../infra/commands.ts'
 import { checkedImText } from '../infra/text.ts'
 import type { SourceRegistry } from '../sources/registry.ts'
@@ -60,6 +60,8 @@ export interface OutboxHost {
   /** A closed-scope run must never fall through to the legacy transport. */
   readonly requireDurableDelivery?: boolean
   readonly commands: Commands
+  /** Current deployment backend gate for ticket-bound intents; absent in minimal hosts. */
+  readonly executionAllowed?: (ticket: Ticket) => boolean
   paused(): boolean
 }
 
@@ -202,6 +204,7 @@ export class Outbox implements OutboxPort {
       }
     }
     if (ticket === undefined) return true
+    if (this.host.executionAllowed !== undefined && !this.host.executionAllowed(ticket)) return true
     const cited = ticket.assignments[execution.ownerEpoch - 1]
     if (cited === undefined || cited.id !== execution.assignmentId) return true
     const current = runningAssignment(ticket) ?? latestAssignment(ticket)
@@ -233,7 +236,7 @@ export class Outbox implements OutboxPort {
     // dispatched. The check runs at the submit entry against the live ledger, not at composition time.
     if (this.stale(receipt)) {
       store.atomic(() => {
-        if (receipt.delivery !== undefined) store.deliveries.settle(receipt.id, 'superseded', receipt.delivery.may_have_submitted)
+        store.deliveries.settle(receipt.id, 'superseded', receipt.delivery?.may_have_submitted === true)
         store.receipts.settle(receipt, 'channelIgnored')
       })
       return

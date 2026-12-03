@@ -370,6 +370,8 @@ export interface Ticket {
   origin: { triggerId: string; triggerIds: string[] }
   /** What its Executor chose: its short name, directory and assignment text. */
   execution?: Execution
+  /** Per-ticket tier grant; separate from the immutable Execution history fields. */
+  permissionGrant?: TierGrant
   /**
    * The private target of a task accepted from a group (R1 §7.1): acknowledgements, answers, results and questions go here
    * instead of the group. Absent for a task a person asked for privately, whose origin channel is already private.
@@ -405,7 +407,50 @@ export interface DeliveryConstraints { maxFilesPerTask: number; maxTaskBytes: nu
  * Thread closed; the ticket then ends unless its work has not finished (see `Tickets.unfinished`).
  */
 export interface Follow { thread: string; own: boolean; closed?: { at: string; outcome: 'merged' | 'closed' } }
-export interface Execution { name: string; directory: string; assignment: string }
+export type ExecutionBackend = 'local' | 'repository'
+export type ExecutionTier = 'read-only' | 'workspace-write' | 'danger-full-access'
+export type TierSource = 'global' | 'grant' | 'system'
+export const MAX_TIER_GRANT_MS = 30 * 60 * 1000
+export interface TierGrant {
+  id: string
+  tier: ExecutionTier
+  expiresAt: string
+  revision: string
+  assignmentId: string
+  ownerEpoch: number
+  approvalRef: string
+  revokedAt?: string
+}
+export interface Execution {
+  name: string
+  directory: string
+  assignment: string
+  /** Execution backend; absent on historical tickets, which are repository tickets. */
+  backend?: ExecutionBackend
+  /** Registered local project name, local backend only. */
+  project?: string
+  /** Revision of the local project registry at acceptance, local backend only. */
+  projectRevision?: string
+  /** Native DSH permission tier to apply when the Worker Session is created; defaults to read-only. */
+  tier?: ExecutionTier
+  /** Global/default tier captured for this ticket at acceptance. */
+  baseTier?: ExecutionTier
+  /** Where the current tier came from. */
+  tierSource?: TierSource
+  /** Expiry of a per-ticket grant, when the effective tier came from one. */
+  tierExpiresAt?: string
+  /** Id of the per-ticket grant, when present. */
+  tierGrantId?: string
+  /** Configuration revision the tier was bound to. */
+  tierRevision?: string
+  /** A system direct ticket (such as a test-directory event), not a repository worktree ticket. */
+  system?: boolean
+}
+/** Historical executions without a backend were repository executions. */
+export const executionBackend = (execution?: Pick<Execution, 'backend'>): ExecutionBackend => execution?.backend ?? 'repository'
+/** Whether one ticket execution belongs to the deployment backend now in force. */
+export const executionMatches = (execution: Pick<Execution, 'backend' | 'system'> | undefined, mode: ExecutionBackend): boolean =>
+  execution?.system === true || executionBackend(execution) === mode
 
 /** Whether a ticket is open: it has not ended. */
 export const liveTicket = (ticket: Pick<Ticket, 'ended'>): boolean => !ticket.ended

@@ -75,7 +75,7 @@ export class Intake extends EnginePart {
         // threads when it resumes), and a human-stopped ticket receives nothing because its Mandate was withdrawn.
         const followed = !!thread.context?.includes(ticketId)
         const resumes = trigger.human && ticket?.ended?.by !== 'human' && !followed
-        if (!ticket || (!liveTicket(ticket) && !resumes)) continue
+        if (!ticket || (!liveTicket(ticket) && !resumes) || !this.executionAllowed(ticket)) continue
         reached.set(ticketId, { ticket, context: followed && (reached.get(ticketId)?.context ?? true) })
       }
     }
@@ -103,6 +103,12 @@ export class Intake extends EnginePart {
   private routed(trigger: Trigger, route: RoutePlan, at: string): ReceiveResult {
     if (route.mode === 'exact') {
       const ticket = this.repo.tickets.get(route.ticketId)
+      if (ticket !== undefined && !this.executionAllowed(ticket)) {
+        this.repo.triggers.saveDisposition(trigger.id, { fanout: [], at })
+        this.queueForEval(trigger)
+        this.emit('trigger.received', { triggerId: trigger.id, threads: trigger.threads.map(threadKey) })
+        return 'stored'
+      }
       // An exact route may resume an ended ticket only when a person's message continues it under its mandate; a
       // human-stopped ticket never resumes.
       const resumes = ticket !== undefined && trigger.human && ticket.ended?.by !== 'human'

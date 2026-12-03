@@ -77,9 +77,14 @@ export function ExecutionSettings() {
   const { blocks, environment, sources } = useSettings().settings
   // Keep raw user text (such as separators between blocked commands) in the draft and parse only on save.
   const executor = blocks.executor.value
-  const saved = { ...executor, maxWorkers: String(executor.maxWorkers), blockedCommands: executor.blockedCommands.join(' ') }
+  const saved = { ...executor, maxWorkers: String(executor.maxWorkers), blockedCommands: executor.blockedCommands.join(' '),
+    localProjects: Object.entries(executor.localProjects).map(([name, directory]) => `${name}=${directory}`).join('\n') }
   const draft = useBlockDraft('executor', saved, blocks.executor.revision,
-    value => ({ ...value, maxWorkers: numberOf(value.maxWorkers), blockedCommands: value.blockedCommands.split(/[\s,]+/).filter(Boolean) }))
+    value => ({ ...value, maxWorkers: numberOf(value.maxWorkers), blockedCommands: value.blockedCommands.split(/[\s,]+/).filter(Boolean),
+      localProjects: Object.fromEntries(value.localProjects.split('\n').flatMap(line => {
+        const at = line.indexOf('=')
+        return at > 0 ? [[line.slice(0, at).trim(), line.slice(at + 1).trim()]] : []
+      })) }))
   const value = draft.value
   const edit = (next: Partial<typeof value>) => draft.edit({ ...value, ...next })
   const prepare = useRef<HTMLTextAreaElement>(null)
@@ -100,6 +105,13 @@ export function ExecutionSettings() {
             <Input type="number" min={LIMITS.maxWorkers.min} max={LIMITS.maxWorkers.max} required value={value.maxWorkers}
               onChange={event => edit({ maxWorkers: event.target.value })} />
           </Field>
+          <Field label={t('defaultTier')} hint={t('defaultTierHint')}>
+            <select className="dt-select" value={value.defaultTier} onChange={event => edit({ defaultTier: event.target.value as typeof value.defaultTier })}>
+              <option value="read-only">{t('tier.readOnly')}</option>
+              <option value="workspace-write">{t('tier.workspaceWrite')}</option>
+              <option value="danger-full-access">{t('tier.dangerFullAccess')}</option>
+            </select>
+          </Field>
         </div>
         <div className="dt-form dt-block">
           <h2 className="dt-block-title">{t('term.environment')}<InfoTip text={t('environmentIntro')} /></h2>
@@ -107,6 +119,10 @@ export function ExecutionSettings() {
             : t('executionDirectoryDefault', { root: environment.root })}>
             <Input className="dt-mono" value={value.directory} placeholder={t('executionDirectoryEmpty')} spellCheck={false} pattern="/.*"
               onChange={event => edit({ directory: event.target.value })} />
+          </Field>
+          <Field label={t('localProjects')} hint={t('localProjectsHint')}>
+            <textarea className="dt-textarea dt-mono" rows={3} spellCheck={false} placeholder={t('localProjectsEmpty')}
+              value={value.localProjects} onChange={event => edit({ localProjects: event.target.value })} />
           </Field>
           <Field label={t('prepareCommand')} hint={t('prepareCommandHint')}>
             <textarea ref={prepare} className="dt-textarea dt-mono" rows={3} maxLength={LIMITS.prepareCommand} spellCheck={false}

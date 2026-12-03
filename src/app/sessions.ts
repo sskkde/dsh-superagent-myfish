@@ -20,6 +20,9 @@ import { SKILL_PREFIX, type PromptVersion, type Prompts } from './prompts.ts'
 import type { Store } from './store.ts'
 import { KV } from '../kv.ts'
 import type { RegisterTool, Tool } from './tools/tool.ts'
+import { DEFAULT_WORKER_PERMISSION_TIER, installWorkerGuards, prepareWorkerPermission, verifyWorkerPermission, type SandboxPolicyResolver, type WorkerPermissionTier } from './worker-permissions.ts'
+import type { TierAuthorization } from './local-tiers.ts'
+import type { ManagedApprovalChannel } from './worker-permissions.ts'
 
 /** Host dependencies used by `Sessions`. */
 export interface SessionsHost {
@@ -32,6 +35,14 @@ export interface SessionsHost {
   readonly health: HealthEntry
   readonly masterId: string
   readonly lifetime: AbortSignal
+  /** Native DSH `ctx.sandboxPolicy`; a Worker session cannot be published without it. */
+  readonly sandboxPolicy?: SandboxPolicyResolver
+  /** Current effective tier for a ticket, used to assemble the Worker tool surface and guard every call. */
+  tierFor?(ticketId: string): TierAuthorization
+  /** Per-call authorization refusal for a worker tool name. */
+  tierRefusal?(ticketId: string, tool: string): string | undefined
+  /** Configured managed approval broker; absent keeps the stage-1 fail-closed answerer. */
+  approvalChannel?: ManagedApprovalChannel
   closing(): boolean
   /** Execution environment variables for `ticket`, rendered into its worker's system prompt. */
   environment(ticket: Ticket): Variable[]
@@ -79,7 +90,11 @@ declare module '@deepseek-ai/cordis' {
  * the worker slots, starts or messages other Sessions, spawns subagents, or edits documents. 未验证能力默认关闭
  * （§8.3/UT19）：web/subagent/写类工具需要后续批次的 scoped grant 与已验证 guard 才能单独启用。
  */
-const WORK_TOOLS = ['read', 'read_image', 'glob', 'grep', 'skill', 'todo_write']
+export const WORK_TOOLS = ['read', 'read_image', 'glob', 'grep', 'skill', 'todo_write']
+export const WORK_WRITE_TOOLS = ['write', 'edit', 'bash', 'pwsh']
+/** The visible work tools for one effective tier; read-only never exposes a write/shell tool. */
+export const workerToolAllowlist = (tier: WorkerPermissionTier, available: (name: string) => boolean): string[] =>
+  (tier === 'read-only' ? WORK_TOOLS : [...WORK_TOOLS, ...WORK_WRITE_TOOLS]).filter(available)
 
 /** Explicit local tool surface for role sessions; unknown tools fail closed rather than bypassing inherited-scope restrictions. */
 export const ALLOWED_LOCAL_TOOLS = Object.freeze([
@@ -105,6 +120,8 @@ export class Sessions {
   private readonly agentDelivery: AgentDelivery
   /** Decorated agents mapped to their registered disposers and skill scope until the agent is disposed or `Sessions.dispose()` runs. */
   private readonly bindings = new Map<Agent, SessionBinding>()
+  /** Worker Agents whose managed approval and `/permission` guards are already installed. */
+  private readonly workerGuards = new WeakSet<Agent>()
   /** Session IDs whose prompt, skill, tool, and model setup is composed inside `ctx.agents.create`. */
   private readonly setupSessions = new Set<string>()
   private readonly retryHealth = new RetryHealth()
@@ -163,13 +180,15 @@ export class Sessions {
   }
   /**
    * Resolves or creates session `id` in workspace `cwd`, initializes its role model and decorates it with
-   * prompts/skills/tools. It grants no permissions preset; the role's visible tools and call guards supply its limits.
+   * prompts/skills/tools. A Worker session gets its native sandbox tier and approval policy before publication; the role's visible tools and call guards supply its limits.
    * R2 fail closed（§8.2）：创建只走 `ctx.agents.create({setup})`（setup 在发布前完成），缺该 API 直接抛错，
    * 不再退回旧 controller 创建路径；复用既有会话必须带有我们 setup 路径写入的已验证代次记录，
    * 否则 fence（不装饰、不投递），由部署侧移除 stale 会话后换代重建。
    */
-  async ensure(id: string, cwd: string, title: string, role: 'orchestrator' | 'worker'): Promise<Agent> {
+  async ensure(id: string, cwd: string, title: string, role: 'orchestrator' | 'worker', tier: WorkerPermissionTier = DEFAULT_WORKER_PERMISSION_TIER): Promise<Agent> {
     const ctx = this.ctx
+    const permission = role === 'worker' ? tier : undefined
+    if (permission !== undefined) this.requireSandboxPolicy()
     let result = await ctx.sessionController.resolveAgent(id as SessionId)
     let agent: Agent
     let createdHandle: AgentHandle | undefined
@@ -181,7 +200,7 @@ export class Sessions {
         // 生产 fail closed：单测需要旧接缝时显式实现 agents.create({setup})（见 tests/runtime.spec.ts 的 fake）。
         throw new Error(`SESSION_SETUP_API_MISSING: cannot create ${id} without ctx.agents.create({setup}); the legacy creation fallback is closed`)
       }
-      createdHandle = await this.createViaAgentsSetup(id, cwd, role, model)
+      createdHandle = await this.createViaAgentsSetup(id, cwd, role, model, permission)
       agent = createdHandle.agent
       // 换代登记：setup 路径创建并验证过的会话记入 KV（同一权威 Store），复用与重启只认这一记录。
       const previous = this.host.store.get(KV.sessions.verified(id))
@@ -195,6 +214,10 @@ export class Sessions {
       }
       const settings = this.host.store.settings()
       agent = result.agent
+      if (permission !== undefined) {
+        this.verifyReusedWorkerPermission(id, agent, cwd, permission)
+        await this.installWorkerGuardsOnce(agent.ctx, agent)
+      }
       await initializeRoleModel(ctx, agent, role === 'orchestrator' ? settings.eval.model : settings.executor.model)
       await this.decorate(agent, agent.ctx)
     }
@@ -212,13 +235,20 @@ export class Sessions {
    * reuse checks. The R2 isolated-host `role_setup_order` check in `tests/fixtures/myfish-isolated-host.mjs --stage r2`
    * demonstrates the create → setup → commit → created order on the production RC2 0.2.1-rc.2 host.
    */
-  private async createViaAgentsSetup(id: string, cwd: string, role: 'orchestrator' | 'worker', model: Parameters<typeof initializeRoleModel>[2]): Promise<AgentHandle> {
+  private async createViaAgentsSetup(id: string, cwd: string, role: 'orchestrator' | 'worker', model: Parameters<typeof initializeRoleModel>[2],
+    permission?: WorkerPermissionTier): Promise<AgentHandle> {
     const ctx = this.ctx
     const setup = async (agentCtx: Context, agent: Agent): Promise<void> => {
       // The setup callback receives the agent's own context, which carries no service injections: flush persistence through
       // the plugin context that owns the injection instead of throwing on `agentCtx.sessionPersistence` (R3 §12.1).
       await initializeRoleModel(agentCtx, agent, model, this.ctx)
       await this.decorate(agent, agentCtx)
+      if (permission !== undefined) {
+        try {
+          prepareWorkerPermission(agent.session, cwd, permission, this.requireSandboxPolicy())
+          await this.installWorkerGuardsOnce(agentCtx, agent)
+        } catch (error) { this.release(agent); throw error }
+      }
     }
     this.setupSessions.add(id)
     try {
@@ -226,6 +256,25 @@ export class Sessions {
         agentPreset: role === 'worker' ? WORKER_PRESET : ROUTER_PRESET }, setup })
     } finally {
       this.setupSessions.delete(id)
+    }
+  }
+  private async installWorkerGuardsOnce(agentCtx: Context, agent: Agent): Promise<void> {
+    if (this.workerGuards.has(agent)) return
+    this.workerGuards.add(agent)
+    try { await installWorkerGuards(agentCtx, agent, this.host.approvalChannel) }
+    catch (error) { this.workerGuards.delete(agent); throw error }
+  }
+  private requireSandboxPolicy(): SandboxPolicyResolver {
+    const policy = this.host.sandboxPolicy ?? (this.ctx.get('sandboxPolicy' as never) as SandboxPolicyResolver | undefined)
+    if (policy === undefined) throw new Error('WORKER_SANDBOX_POLICY_MISSING: ctx.sandboxPolicy is not composed; refusing to publish a Worker Session without verifiable native sandbox policy')
+    return policy
+  }
+  private verifyReusedWorkerPermission(id: string, agent: Agent, cwd: string, tier: WorkerPermissionTier): void {
+    try {
+      verifyWorkerPermission(agent.session, cwd, tier, this.requireSandboxPolicy())
+    } catch (error) {
+      this.ctx.logger.warn('dsh-superagent: refusing to reuse Worker session %s: %s', id, String(error))
+      throw error
     }
   }
   /** Returns whether `sessionId` already holds the message delivered under `requestId`, or `false` if the session does not exist. */
@@ -291,6 +340,8 @@ export class Sessions {
           // A7: a delegated owner's registered tool call cannot redo an effect a PREVIOUS owner bound as unresolved —
           // the guard here has no args, so the registered wrapper is where the digest check lives.
           if (ticketId !== undefined) {
+            const tierRefusal = this.host.tierRefusal?.(ticketId, name)
+            if (tierRefusal !== undefined) throw new Error(tierRefusal)
             const refusal = this.host.bindingRefusal?.(ticketId, name, digestOf(parsed))
             if (refusal !== undefined) throw new Error(refusal)
           }
@@ -354,6 +405,7 @@ export class Sessions {
       } else {
         // An Executor Session keeps the profile's work tools it has, which DSH requires to be known; its own tools are not masked.
         binding.disposers.push(...this.workOnly(agent, ticket!.id, agentCtx))
+        await this.installWorkerGuardsOnce(agentCtx, agent)
       }
       // Check the complete scope-local registration once: restrict() does not mask tools registered in this scope.
       assertLocalToolSurface(localTools.map(tool => tool.name))
@@ -414,10 +466,14 @@ export class Sessions {
   private workOnly(agent: Agent, ticketId: string, agentCtx: Context = agent.ctx): (() => void)[] {
     const store = this.host.store
     const parent = scopeParentOf(agent)
-    const allow = WORK_TOOLS.filter(name => agentCtx.tools.get(name, parent))
-    return [agentCtx.tools.restrict({ allow }), agentCtx.tools.guard(() => {
+    const authority = this.host.tierFor?.(ticketId)
+    const tier = authority?.tier ?? 'read-only'
+    const allow = workerToolAllowlist(tier, name => agentCtx.tools.get(name, parent) !== undefined)
+    return [agentCtx.tools.restrict({ allow }), agentCtx.tools.guard(execution => {
       const current = store.tickets.get(ticketId)
       if (!current || !liveTicket(current)) return 'Ticket ended; new work needs a new authorized ticket'
+      const tierRefusal = execution === undefined ? undefined : this.host.tierRefusal?.(ticketId, execution.name)
+      if (tierRefusal !== undefined) return tierRefusal
       // R3 §3.1: the durable delegated task budget is charged (or refused) on every real dispatch of this Session —
       // built-in work tools included, not only the registered control tools.
       return this.host.budgetRefusal?.(ticketId, 'work') ?? undefined

@@ -13,6 +13,12 @@ export interface EngineOptions {
   executor: Executor
   outbox: Outbox
   prepareTicket?: (ticket: Ticket, outcome: Extract<AssessmentOutcome, { kind: 'accept' }>) => Ticket
+  /** Whether a ticket's recorded execution belongs to the deployment backend now in force. */
+  executionAllowed?: (ticket: Ticket) => boolean
+  /** Current configuration revision used to bind per-ticket tier grants. */
+  tierRevision?: () => string
+  /** Notifies the executor after a per-ticket grant changes, to arm/clear its expiry timer. */
+  tierChanged?: (ticketId: string) => void
   /**
    * A4: the artifact delivery constraints in force at a ticket's acceptance, snapshotted onto the ticket. Absent (or
    * returning `undefined`) leaves the ticket without a per-task snapshot, which the ArtifactPort then serves from the
@@ -32,6 +38,8 @@ export abstract class EnginePart {
   constructor(protected readonly options: EngineOptions) { this.repo = options.repo }
   protected now(): string { return this.options.now?.() ?? new Date().toISOString() }
   protected policy(): Policy { return this.options.policy() }
+  /** Existing tickets whose execution backend does not match this deployment are view-only. */
+  protected executionAllowed(ticket: Ticket): boolean { return this.options.executionAllowed?.(ticket) ?? true }
   /** The tickets whose worker decides a person's follow-up: see `followupOwners`. */
   protected owners(trigger: Trigger): string[] { return followupOwners(trigger, this.repo) }
   /** Refuse a main-Session routing of a follow-up a ticket's worker still decides. */

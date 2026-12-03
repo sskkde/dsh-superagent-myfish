@@ -30,6 +30,7 @@ import { authorize, type ChannelPolicy } from './acl.ts'
 import type { FenceOutcome } from '../router/accept.ts'
 import { NotSubmittedError } from '../sources/kind.ts'
 import type { ManagementIntakeResult, MyFishManagementIntake } from '../router/myfish-management.ts'
+import type { TierManagementIntake } from '../router/tier-management.ts'
 
 export type QqChannelReceipt =
   | { status: 'accepted'; receive_id: string; management?: QqManagementDispatch }
@@ -103,6 +104,8 @@ export interface QqChannelHostDeps {
    * receipt. undefined keeps the legacy behavior byte-for-byte.
    */
   myFishManagement?: MyFishManagementIntake
+  /** Owner-private tier management commands; checked before ordinary management/chat. */
+  tierManagement?: TierManagementIntake
   /**
    * R4 §9: one shadow Jev observation per accepted, non-management input — after the durable receipt and before any
    * role turn. It never changes the decision (the Router already decided deterministically); undefined keeps Jev at 0.
@@ -140,7 +143,7 @@ function authFromSession(session: TransportSession, inbound: { actor: { id: stri
 }
 
 /** Maps the intake result onto the serializable receipt field. */
-function toDispatch(result: ManagementIntakeResult): QqManagementDispatch {
+function toDispatch(result: { kind: 'receipt'; command_id: string; result: unknown } | { kind: 'refused'; code: string }): QqManagementDispatch {
   if (result.kind === 'refused') return { kind: 'refused', command_id: null, code: result.code }
   return { kind: 'receipt', command_id: result.command_id, ...(result.kind === 'receipt' ? { receipt: result.result } : {}) }
 }
@@ -278,7 +281,12 @@ export function createQqChannelHost(deps: QqChannelHostDeps): QqChannelHost {
 
     // R4 §8.4: precise management control is consumed here — after transport auth + ACL, BEFORE normal routing/model
     // assembly. Owner-private human events only (checked inside the intake); anything else falls through untouched.
-    const management = await deps.myFishManagement?.handle({
+    const tierManagement = await deps.tierManagement?.handle({
+      text: inbound.content.text, actorId: inbound.actor.id, channel: inbound.channel, conversationId: inbound.conversation_id,
+      ownerIds: policy.owner_ids, human: !inbound.signals.injected && !inbound.signals.replayed,
+      sourceEventRef: inbound.source_event_id, at: isoTime(new Date(inbound.received_at_ms).toISOString()),
+    })
+    const management = tierManagement ?? await deps.myFishManagement?.handle({
       text: inbound.content.text,
       actorId: inbound.actor.id,
       channel: inbound.channel,

@@ -25,6 +25,8 @@ export interface ExecutorToolsHost {
  */
 export function executorTools(host: ExecutorToolsHost, ticket: Ticket, execution?: ExecutionRef): Tool[] {
     const ticketId = ticket.id
+    const localExecution = ticket.execution?.backend === 'local'
+    const githubLogin = host.github.deployment.mode === 'repository' ? host.github.deployment.github?.login ?? 'the agent account' : 'the agent account'
     /**
      * The trusted ref this Session was opened with, re-validated against the live ledger at EVERY tool call
      * (B05): after a supersede the old Assignment's Session can neither read this ticket's resources nor run
@@ -73,13 +75,17 @@ export function executorTools(host: ExecutorToolsHost, ticket: Ticket, execution
         }),
         tool({
             name: 'orchestrator_report',
-            description: 'Report task status; submit Markdown results for controlled Outbox publication. Never send directly.',
+            description: localExecution
+                ? 'Report task status; submit Markdown results for controlled Outbox publication. Never send directly. This is a local project ticket: implement and verify in the assigned directory; ready means the actual changes and relevant checks passed. No PR, commit or push is required unless the assignment explicitly asks; pr_number is optional.'
+                : 'Report task status; submit Markdown results for controlled Outbox publication. Never send directly.',
             schema: z.object({
                 state: z.enum(['progress', 'ready', 'blocked', 'failed', 'dropped']),
                 summary: z.string().min(1),
                 human_action: z.string().trim().min(1).max(1000).nullish().describe('One concrete question for a person, also with state=progress; omit to keep the pending one, null to clear it.'),
                 question_for_trigger_id: z.string().optional().describe('With human_action: the human message that raised the question, which is asked where that person wrote.'),
-                pr_number: z.number().int().positive().nullish().describe(`The ticket's PR: its source PR, or one by ${host.github.deployment.github.login} from a branch named after this ticket (DSH_SUPERAGENT_NAME).`),
+                pr_number: z.number().int().positive().nullish().describe(localExecution
+                    ? 'Optional for a local project ticket; omit when the assignment does not explicitly require a PR.'
+                    : `The ticket's PR: its source PR, or one by ${githubLogin} from a branch named after this ticket (DSH_SUPERAGENT_NAME).`),
                 reply_to_trigger_id: z.string().optional().describe('The explicit human question this report answers; never for ordinary progress.'),
                 // R3 §3.2: the report's own revision, its input watermark, and the bounded document the publisher seals.
                 report_revision: z.number().int().positive().optional().describe('This report\'s own revision within the assignment: strictly increasing.'),

@@ -4,10 +4,13 @@ import type { SessionId } from '@deepseek-ai/dsh-session'
 import type { Agent } from '@deepseek-ai/dsh-agent'
 import { mkdir, rmdir, stat } from 'node:fs/promises'
 import { dirname, join } from 'node:path'
-import { key, latestAssignment, latestReport, liveTicket, runningAssignment, threadKey, waitsForPerson } from '../core/index.ts'
-import type { AssessmentOutcome, Assignment, EngineForExecutor, Execution, Executor, Mandate, PolicyEffect, Ticket, TicketInput, Trigger }
+import { executionMatches, executionRefOf, key, latestAssignment, latestReport, liveTicket, runningAssignment, threadKey, UserError, waitsForPerson } from '../core/index.ts'
+import type { AssessmentOutcome, Assignment, EngineForExecutor, Execution, ExecutionBackend, Executor, Mandate, PolicyEffect, Ticket, TicketInput, Trigger }
   from '../core/index.ts'
-import type { Machine } from '../deployment.ts'
+import type { Deployment, Machine } from '../deployment.ts'
+import type { ExecutionTier } from '../core/index.ts'
+import { canonicalProjectDirectory, localProjectsRevision } from '../app/local-projects.ts'
+import { resolveTier, tierRevision as tierRevisionOf, type TierAuthorization, type TierBinding } from '../app/local-tiers.ts'
 import { runAsWorker, verifyDirectory } from '../infra/environment.ts'
 import type { Settings } from '../policy.ts'
 import type { Store } from '../app/store.ts'
@@ -75,6 +78,18 @@ const ticketWorktreeName = (name: string, id: string): string => `${WorktreeName
 export interface ExecutorHost {
   /** DSH Cordis context: agents and their events, and the subprocess service used to run prepare commands. */
   readonly context: Context
+  /** Current resolved deployment; absent only in minimal test hosts, where executions default to repository. */
+  readonly deployment?: Deployment
+  /** Unified backend gate supplied by the runtime; absent only in minimal test hosts. */
+  readonly executionAllowed?: (ticket: Ticket) => boolean
+  /** Whether a trigger is the bound deployer writing from an authenticated private chat. */
+  readonly trustedTierOrigin?: (trigger: Trigger) => boolean
+  /** Current executor-tier configuration revision. */
+  readonly tierRevision?: () => string
+  /** Bound for confirming a revoked tier's old Worker has exited before rebuilding; tests may shorten it. */
+  readonly tierStopTimeoutMs?: number
+  /** Cancels pending tool approvals when a ticket stops or its tier changes. */
+  readonly cancelToolApprovals?: (ticketId: string) => void
   /** Where the Executor reports what happened to Assignments and Inputs. */
   readonly engine: Pick<EngineForExecutor, 'assignmentStarted' | 'inputsDelivered' | 'inputsRead' | 'inputsReadAs' | 'turnEnded' | 'deliveryFailed' | 'report'
     | 'assignmentInterrupted'>
@@ -120,9 +135,9 @@ export function mandateInstructions(mandate: Pick<Mandate, 'strength'>): string 
     + 'internal to one module within the accepted rule scope. If it requires public-interface or behavior changes, new interaction, product '
     + 'decisions or clarification, stop and report dropped; do not expand scope.' : ''
 }
-/** Builds a newly accepted ticket's Execution metadata: its worktree name, workspace directory, and assignment text. */
+/** Builds a newly accepted ticket's Execution metadata: its name, workspace directory, assignment text, backend and tier. */
 export function ticketExecution(ticket: Ticket, outcome: Extract<AssessmentOutcome, { kind: 'accept' }>, settings: Settings,
-  stateDir: string): Execution {
+  stateDir: string, backend: ExecutionBackend = 'repository', system = false, authorization?: TierBinding): Execution {
   const name = ticketWorktreeName(outcome.name ?? '', ticket.id)
   const source = ticket.origin.triggerId
   const note = outcome.note ? `\nRouting note (not the source request): ${outcome.note}` : ''
@@ -134,7 +149,20 @@ export function ticketExecution(ticket: Ticket, outcome: Extract<AssessmentOutco
   const assignment = ticket.mandate.strength === 'inferred' && ruleIds
     ? `Proactively accepted under ${ruleIds.join(', ')}. Scope: ${outcome.scope}.${precedence}${note}`
     : note.trim()
-  return { name, directory: join(executionRoot(settings, stateDir), name), assignment }
+  if (backend === 'local') {
+    const project = outcome.project?.trim()
+    if (!project) throw new UserError('localProjectMissing')
+    const projects = settings.executor.localProjects ?? {}
+    const configured = projects[project]
+    if (configured === undefined) throw new UserError('localProjectUnknown', { project })
+    const binding = authorization ?? { baseTier: 'read-only' as const, tier: 'read-only' as const, tierSource: 'global' as const, tierRevision: tierRevisionOf('read-only') }
+    return { name, directory: canonicalProjectDirectory(project, configured), assignment,
+      backend: 'local', project, projectRevision: localProjectsRevision(projects), tier: binding.tier, baseTier: binding.baseTier,
+      tierSource: binding.tierSource, tierRevision: binding.tierRevision, ...(system ? { system: true } : {}) }
+  }
+  const binding = authorization ?? { baseTier: 'read-only' as const, tier: 'read-only' as const, tierSource: 'global' as const, tierRevision: tierRevisionOf('read-only') }
+  return { name, directory: join(executionRoot(settings, stateDir), name), assignment, backend: 'repository', tier: binding.tier,
+    baseTier: binding.baseTier, tierSource: binding.tierSource, tierRevision: binding.tierRevision, ...(system ? { system: true } : {}) }
 }
 /** Character limits for inline assignment and trigger text in worker messages; longer text is read via its resource. */
 const ASSIGNMENT_CHARS = 1500, TRIGGER_CHARS = 600
@@ -251,6 +279,8 @@ export class DshExecutor implements Executor {
   private readonly personal = new Map<string, string>()
   /** The timers of workers that go on after a passing failure, which dispose clears. */
   private readonly timers = new Set<ReturnType<typeof setTimeout>>()
+  /** Per-ticket grant expiry timers; cleared on stop/dispose or a new grant. */
+  private readonly tierTimers = new Map<string, ReturnType<typeof setTimeout>>()
   /** Registers the `launch` and `delivery` effect handlers; both are held (concurrency limit 0) while processing is paused. */
   constructor(private readonly host: ExecutorHost) {
     this.slots = new WorkerSlots(() => host.store.tickets.open().filter(ticket => this.running(ticket)).map(ticket => ticket.id),
@@ -263,7 +293,20 @@ export class DshExecutor implements Executor {
   }
   /** Populates a newly accepted ticket's `execution` attributes (worktree name, workspace directory, and assignment text). */
   prepare(ticket: Ticket, outcome: Extract<AssessmentOutcome, { kind: 'accept' }>): Ticket {
-    return { ...ticket, execution: ticketExecution(ticket, outcome, this.host.store.settings(), this.host.machine.stateDir) }
+    // Repository mode is unchanged. In local mode only accepted local work binds a project; a system direct ticket
+    // (such as a test-directory event) has no project and retains the repository metadata path, while a delegated
+    // ticket without a project stays local and is refused by ticketExecution (localProjectMissing).
+    const settings = this.host.store.settings()
+    const local = this.host.deployment?.mode === 'local'
+    const hasProject = outcome.project !== undefined && outcome.project.trim() !== ''
+    const system = local && !hasProject && outcome.executionMode === 'direct'
+    const backend: ExecutionBackend = !local ? 'repository' : hasProject ? 'local' : outcome.executionMode === 'direct' ? 'repository' : 'local'
+    const origin = sourceTrigger(this.host, ticket)
+    const trusted = !system && origin !== undefined && this.host.trustedTierOrigin?.(origin) === true
+    const baseTier: ExecutionTier = system ? 'read-only' : trusted ? settings.executor.defaultTier : 'read-only'
+    const authorization: TierBinding = { baseTier, tier: baseTier, tierSource: system ? 'system' : 'global',
+      tierRevision: this.host.tierRevision?.() ?? tierRevisionOf(settings.executor.defaultTier) }
+    return { ...ticket, execution: ticketExecution(ticket, outcome, settings, this.host.machine.stateDir, backend, system, authorization) }
   }
   /**
    * Runs the configured `executor.prepare` command for a new ticket workspace in its parent directory with the ticket's
@@ -298,6 +341,10 @@ export class DshExecutor implements Executor {
     const ticket = this.host.store.tickets.get(ticketId)
     const assignment = ticket && latestAssignment(ticket)
     if (!ticket || !liveTicket(ticket) || assignment?.id !== assignmentId || assignment.state !== 'pending') return
+    if (!this.executionAllowed(ticket) || !this.tierStartable(ticket)) {
+      this.host.context.logger.warn('dsh-superagent: skipped launch for ticket %s: its execution backend or tier authorization does not match this deployment', ticketId)
+      return
+    }
     // R3 §3.1: a direct Assignment is the Brain task round's owner — the Worker launch effect must refuse it, whatever
     // queued it (a stale effect row, an older version or a crash window). The refusal records the fact and does not retry.
     if (assignment.mode === 'direct') {
@@ -326,6 +373,9 @@ export class DshExecutor implements Executor {
     const first = this.host.store.tickets.get(ticketId)
     const target = first && liveTicket(first) ? runningAssignment(first) : undefined
     if (!first || !target || !first.undelivered.length) return
+    if (!this.executionAllowed(first)) return
+    const firstTier = this.tierAuthorization(first)
+    if (!firstTier.allowed || firstTier.tier !== (first.execution?.tier ?? 'read-only')) return
     // A5: a direct owner takes its new Inputs in its own task round — the same delivery semantics, a different session.
     if (target.mode === 'direct') return this.deliverDirectInputs(ticketId, target)
     let woken = false
@@ -347,7 +397,7 @@ export class DshExecutor implements Executor {
         try {
           // Recreate the worker session if it was externally deleted.
           if (!this.host.context.agents.get(sessionId as SessionId)) {
-            await this.host.sessions.ensure(sessionId, ticket.execution?.directory ?? '', ticket.title, 'worker')
+            await this.host.sessions.ensure(sessionId, ticket.execution?.directory ?? '', ticket.title, 'worker', firstTier.tier)
           }
           if (input) await this.deliverInput(ticket, assignment, input)
         } catch (error) {
@@ -369,6 +419,8 @@ export class DshExecutor implements Executor {
    * flush delivers them. A Worker launch is never a fallback.
    */
   private async deliverDirectInputs(ticketId: string, assignment: Assignment): Promise<void> {
+    const ticket = this.host.store.tickets.get(ticketId)
+    if (!ticket || !this.executionAllowed(ticket)) return
     for (;;) {
       const ticket = this.host.store.tickets.get(ticketId)
       const current = ticket && liveTicket(ticket) ? runningAssignment(ticket) : undefined
@@ -423,7 +475,25 @@ export class DshExecutor implements Executor {
    * starts after it): ends the look at its background work, cancels its turn unless its last word was a `ready` or `dropped`
    * report with no Input delivered since, and stops its shell jobs and subagents, including jobs it left to a person.
    */
+  /** Cancel and stop the old Worker, then wait bounded for its turn to actually end. */
+  async stopAndWait(ticket: Ticket, assignment: Assignment, reason: string): Promise<boolean> {
+    const sessionId = workerSessionId(ticket.id, assignment.id)
+    const agent = this.host.context.agents.get(sessionId as SessionId)
+    agent?.cancel({ kind: 'user' }, { keepInbox: false })
+    this.stopWork(ticket.id, reason, false, assignment.id)
+    if (agent === undefined) return true
+    const timeoutMs = this.host.tierStopTimeoutMs ?? 1500
+    return await new Promise<boolean>(resolve => {
+      let settled = false
+      const done = (value: boolean): void => { if (settled) return; settled = true; clearTimeout(timer); resolve(value) }
+      const timer = setTimeout(() => done(false), timeoutMs)
+      timer.unref?.()
+      void agent.whenIdle().then(() => done(true), () => done(false))
+    })
+  }
   stop(ticket: Ticket, assignment: Assignment, reason: string): void {
+    this.host.cancelToolApprovals?.(ticket.id)
+    this.clearTierTimer(ticket.id)
     this.transient.delete(assignment.id); this.transient.delete(`launch:${assignment.id}`)
     const report = assignment.report
     const busy = !!assignment.deliveredAt && !!report && assignment.deliveredAt >= report.at
@@ -500,6 +570,28 @@ export class DshExecutor implements Executor {
   }
   private relay({ id, text }: { id: string; text: string }): void { this.host.sessions.relay(id, text) }
   private async launch(ticket: Ticket, assignment: Assignment): Promise<void> {
+    if (ticket.execution?.system === true) throw new UserError('localBackendUnsupported', { ticket: ticket.id, backend: 'system' })
+    if (!this.executionAllowed(ticket)) throw new UserError('executionBackendMismatch', { ticket: ticket.id, backend: ticket.execution?.backend ?? 'repository' })
+    const authorization = this.tierAuthorization(ticket)
+    const storedTier = ticket.execution?.tier ?? 'read-only'
+    if (!authorization.allowed) throw new UserError('tierAuthorizationInvalid', { reason: authorization.reason ?? 'unknown' })
+    const existingSession = this.host.context.agents.get(workerSessionId(ticket.id, assignment.id) as SessionId) !== undefined
+    const liveSession = assignment.state === 'running' || existingSession
+    if (liveSession && authorization.tier !== storedTier) throw new UserError('tierAuthorizationChanged', { tier: authorization.tier })
+    let effectiveTier = authorization.tier
+    if (!liveSession && authorization.tier !== storedTier) {
+      // A pending Assignment with no Worker yet may adopt the grant/current tier as its actual session tier.
+      const stored = this.host.store.tickets.get(ticket.id)
+      if (stored?.execution !== undefined) {
+        stored.execution = { ...stored.execution, tier: authorization.tier,
+          baseTier: stored.execution.baseTier ?? 'read-only', tierSource: authorization.source,
+          ...(authorization.expiresAt === undefined ? {} : { tierExpiresAt: authorization.expiresAt }),
+          ...(stored.permissionGrant === undefined ? {} : { tierGrantId: stored.permissionGrant.id }),
+          tierRevision: this.host.tierRevision?.() ?? tierRevisionOf(this.host.store.settings().executor.defaultTier) }
+        this.host.store.tickets.save(stored)
+        effectiveTier = authorization.tier
+      }
+    }
     const current = () => {
       if (this.host.closing()) throw new Error('dsh-superagent is stopping')
       if (this.host.paused()) throw new Later('Processing is paused')
@@ -507,16 +599,29 @@ export class DshExecutor implements Executor {
       return !!stored && liveTicket(stored) && latestAssignment(stored)?.id === assignment.id
     }
     const source = sourceTrigger(this.host, ticket)
-    const workspace = ticket.execution?.directory ?? ''
-    if (!current()) return
-    // Prepare the workspace directory once; an existing directory counts as already prepared, including worktrees created before `prepare` commands existed.
-    if (!await stat(workspace).then(() => true, () => false)) {
-      await this.prepareDirectory(ticket)
+    const backend = ticket.execution?.backend ?? 'repository'
+    if (this.host.deployment?.mode === 'local' && backend !== 'local') {
+      throw new UserError('localBackendUnsupported', { ticket: ticket.id, backend })
+    }
+    if (backend === 'local' && this.host.deployment?.mode !== 'local') {
+      throw new UserError('localBackendUnsupported', { ticket: ticket.id, backend })
+    }
+    let workspace: string
+    if (backend === 'local') {
+      workspace = this.localWorkspace(ticket)
+    } else {
+      workspace = ticket.execution?.directory ?? ''
       if (!current()) return
+      // Prepare the workspace directory once; an existing directory counts as already prepared, including worktrees created before `prepare` commands existed.
+      if (!await stat(workspace).then(() => true, () => false)) {
+        await this.prepareDirectory(ticket)
+        if (!current()) return
+      }
     }
     if (!current()) return
     const sessionId = workerSessionId(ticket.id, assignment.id)
-    const agent = await this.host.sessions.ensure(sessionId, workspace, ticket.title, 'worker')
+    const agent = await this.host.sessions.ensure(sessionId, workspace, ticket.title, 'worker', effectiveTier)
+    this.scheduleTierExpiry(ticket)
     if (!current()) return
     // The background work of the Assignment this one replaces stops first, so its end does not clear this one's message.
     await this.stopped(ticket.id)
@@ -546,10 +651,108 @@ export class DshExecutor implements Executor {
       () => { this.host.engine.assignmentStarted(ticket.id, assignment.id) })
     this.host.engine.assignmentStarted(ticket.id, assignment.id)
   }
+  /** Validates a local execution against the current project registry and returns its canonical directory. */
+  private localWorkspace(ticket: Ticket): string {
+    const execution = ticket.execution
+    if (!execution || execution.backend !== 'local' || !execution.project || !execution.projectRevision) {
+      throw new UserError('localBackendUnsupported', { ticket: ticket.id, backend: execution?.backend ?? 'repository' })
+    }
+    if (this.host.deployment?.mode !== 'local') {
+      throw new UserError('localBackendUnsupported', { ticket: ticket.id, backend: 'local' })
+    }
+    const projects = this.host.store.settings().executor.localProjects
+    if (localProjectsRevision(projects) !== execution.projectRevision) {
+      throw new UserError('localProjectChanged', { project: execution.project })
+    }
+    const configured = projects[execution.project]
+    if (configured === undefined) throw new UserError('localProjectUnknown', { project: execution.project })
+    const directory = canonicalProjectDirectory(execution.project, configured)
+    if (directory !== execution.directory) throw new UserError('localProjectChanged', { project: execution.project })
+    return directory
+  }
+  /** Whether a ticket may be started/restarted under its stored execution tier; pending tickets without a live Session may adopt a grant. */
+  private tierStartable(ticket: Ticket, assignment = runningAssignment(ticket) ?? latestAssignment(ticket)): boolean {
+    const authorization = this.tierAuthorization(ticket)
+    if (!authorization.allowed) return false
+    const stored = ticket.execution?.tier ?? 'read-only'
+    const existingSession = assignment !== undefined && this.host.context.agents.get(workerSessionId(ticket.id, assignment.id) as SessionId) !== undefined
+    const liveSession = assignment?.state === 'running' || existingSession
+    return !liveSession || authorization.tier === stored
+  }
+  /** Resolves the ticket's effective authorization against the current global default and grant. */
+  private tierAuthorization(ticket: Ticket): TierAuthorization {
+    const settings = this.host.store.settings()
+    return resolveTier(ticket, settings.executor.defaultTier, this.host.tierRevision?.() ?? tierRevisionOf(settings.executor.defaultTier))
+  }
+  /** Called after an authorization change: stop an existing Worker whose actual tier no longer matches. */
+  tierPolicyChanged(ticketId: string): void {
+    const ticket = this.host.store.tickets.get(ticketId)
+    if (ticket === undefined || !liveTicket(ticket)) return
+    const authorization = this.tierAuthorization(ticket)
+    const actual = ticket.execution?.tier ?? 'read-only'
+    if (!authorization.allowed || authorization.tier !== actual) {
+      this.stopForTier(ticket, `TIER_AUTHORIZATION_CHANGED: effective ${authorization.allowed ? authorization.tier : authorization.reason ?? 'invalid'} does not match Worker tier ${actual}; the Worker was stopped.`,
+        'A Worker authorization changed; new calls are blocked for that ticket')
+    }
+  }
+  /** Re-arms the expiry timer after a grant change or a launch; a missing/revoked grant clears it. */
+  tierChanged(ticketId: string): void {
+    const ticket = this.host.store.tickets.get(ticketId)
+    if (ticket?.permissionGrant?.revokedAt !== undefined) { this.tierRevoked(ticket); return }
+    this.scheduleTierExpiry(ticket)
+  }
+  private clearTierTimer(ticketId: string): void { const timer = this.tierTimers.get(ticketId); if (timer !== undefined) clearTimeout(timer); this.tierTimers.delete(ticketId) }
+  private scheduleTierExpiry(ticket: Ticket | undefined): void {
+    if (ticket === undefined) return
+    this.clearTierTimer(ticket.id)
+    const grant = ticket.permissionGrant
+    if (grant === undefined || grant.revokedAt !== undefined) return
+    const delay = Date.parse(grant.expiresAt) - Date.now()
+    if (!Number.isFinite(delay)) return
+    const timer = setTimeout(() => { this.tierTimers.delete(ticket.id); this.tierExpired(ticket.id, grant.id) }, Math.max(0, delay))
+    timer.unref?.()
+    this.tierTimers.set(ticket.id, timer)
+  }
+  /** On grant expiry stop the old worker, block new calls, and report a blocked reason without restarting at a lower tier. */
+  private tierExpired(ticketId: string, grantId: string): void {
+    const ticket = this.host.store.tickets.get(ticketId)
+    const grant = ticket?.permissionGrant
+    if (!ticket || !liveTicket(ticket) || grant === undefined || grant.id !== grantId || grant.revokedAt !== undefined) return
+    if (Date.parse(grant.expiresAt) > Date.now()) { this.scheduleTierExpiry(ticket); return }
+    this.stopForTier(ticket, 'TIER_GRANT_EXPIRED: the ticket tier grant expired; the Worker was stopped. Re-authorize before continuing.',
+      'A Worker tier grant expired; new calls are blocked for that ticket')
+  }
+  /** A revoked grant stops the running Worker immediately; execution.tier remains the actual session tier and can no longer match the authorization. */
+  private tierRevoked(ticket: Ticket): void {
+    if (!liveTicket(ticket)) return
+    this.stopForTier(ticket, 'TIER_GRANT_REVOKED: the ticket tier grant was revoked; the Worker was stopped. Re-authorize before continuing.',
+      'A Worker tier grant was revoked; new calls are blocked for that ticket')
+  }
+  private stopForTier(ticket: Ticket, summary: string, healthDetail: string): void {
+    this.host.cancelToolApprovals?.(ticket.id)
+    this.clearTierTimer(ticket.id)
+    const assignment = runningAssignment(ticket) ?? latestAssignment(ticket)
+    if (assignment === undefined) return
+    const sessionId = workerSessionId(ticket.id, assignment.id)
+    this.host.context.agents.get(sessionId as SessionId)?.cancel({ kind: 'user' }, { keepInbox: false })
+    this.stopWork(ticket.id, 'tier authorization changed', false, assignment.id)
+    try {
+      const updated = this.host.engine.report({ ticketId: ticket.id, assignmentId: assignment.id, ownerEpoch: ticket.assignments.findIndex(item => item.id === assignment.id) + 1 },
+        { state: 'blocked', summary })
+      this.relay(resultRelay(updated, 'blocked', summary))
+    } catch { /* The ticket may have ended or the owner changed; no restart follows. */ }
+    this.host.health.set({ state: 'paused', detail: healthDetail, at: now() })
+  }
   /** Returns the stored ticket for `agent` when it is a worker session, or undefined otherwise. */
   private ticketOf(agent: Agent): Ticket | undefined {
     const ticketId = ticketOfSession(agent.id)
-    return ticketId === undefined ? undefined : this.host.store.tickets.get(ticketId)
+    const ticket = ticketId === undefined ? undefined : this.host.store.tickets.get(ticketId)
+    return ticket === undefined || !this.executionAllowed(ticket) ? undefined : ticket
+  }
+  /** Unified backend gate; a minimal host without an injected predicate uses its deployment, else permits. */
+  private executionAllowed(ticket: Ticket): boolean {
+    if (this.host.executionAllowed !== undefined) return this.host.executionAllowed(ticket)
+    return this.host.deployment === undefined ? true : executionMatches(ticket.execution, this.host.deployment.mode)
   }
   /** Subscribes to host `agent/status`, `agent/inbox/claimed`, `session/event` and `agent/error` events for worker sessions. Call once at startup. */
   install(): void {
@@ -608,6 +811,8 @@ export class DshExecutor implements Executor {
     for (const dispose of this.disposers.splice(0)) dispose()
     for (const timer of this.timers) clearTimeout(timer)
     this.timers.clear()
+    for (const timer of this.tierTimers.values()) clearTimeout(timer)
+    this.tierTimers.clear()
   }
   /**
    * Reconciles running and pending assignments across open tickets after a host restart: notifies Engine of interrupted
@@ -616,7 +821,9 @@ export class DshExecutor implements Executor {
    */
   resume(): void {
     // Launch pending tickets oldest first (in acceptance order).
+    const skipped: string[] = []
     for (const ticket of this.host.store.tickets.open().sort((a, b) => a.createdAt.localeCompare(b.createdAt))) {
+      if (!this.executionAllowed(ticket) || !this.tierStartable(ticket)) { skipped.push(ticket.id); continue }
       const running = runningAssignment(ticket), latest = latestAssignment(ticket)
       if (running) {
         // A restart within this process left DSH's Sessions, jobs and subagents running: they stop first. The inbox keeps an
@@ -631,6 +838,8 @@ export class DshExecutor implements Executor {
       else if (latest?.mode === 'direct' && latest.state === 'pending') this.host.onDirectPending?.(ticket.id, latest.id)
       else if (latest?.state === 'pending' && !waitsForPerson(ticket)) this.start(ticket, latest)
     }
+    if (skipped.length) this.host.context.logger.warn('dsh-superagent: skipped %d ticket(s) from another execution backend: %s',
+      skipped.length, skipped.join(', '))
   }
   /** Runs background worker event handling and updates the `worker` health entry on failure or recovery. */
   private background(work: Promise<void>): Promise<void> {

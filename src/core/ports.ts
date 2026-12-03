@@ -42,7 +42,7 @@ export type AssessmentOutcome =
   | { kind: 'unavailable'; reason: string | Reason; audit?: Record<string, unknown> }
   /** An accept: `rules` the assessment matched, `name` the ticket's requested short name, and `note` a routing note for its worker. */
   | { kind: 'accept'; title: string; scope: string; reason: string | Reason; rules?: string[]; audit?: Record<string, unknown>;
-    name?: string; note?: string;
+    name?: string; note?: string; project?: string;
     /**
      * R3 §3.1: the Router's trusted execution mode for the first Assignment. Absent defaults to `delegated` (the
      * classic Worker launch); the QQ Router fixes `direct` for its accepted short tasks — the deciding model cannot

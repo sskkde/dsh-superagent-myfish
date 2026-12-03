@@ -17,7 +17,11 @@ const missing = (error: unknown): boolean => error instanceof CliError && (error
 /** Posts a comment or review-thread reply with an embedded HTML marker so retries do not create duplicate comments. */
 export async function sendGithub(host: Pick<SourceContext, 'commands'>, message: OutboundMessage): Promise<'sent' | 'gone'> {
   const { commands } = host
-  const { repository, github } = commands.deployment
+  const deployment = commands.deployment
+  if (deployment.mode !== 'repository' || deployment.repository === undefined || deployment.github === undefined) {
+    throw new Error('GitHub is not configured in local mode')
+  }
+  const { repository, github } = deployment
   const number = Number(message.channel.address.number)
   if (!number) throw new Error('Missing GitHub reply target')
   try {

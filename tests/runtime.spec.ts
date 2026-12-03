@@ -10,6 +10,7 @@ import { renderPrompt } from '@deepseek-ai/dsh-system-prompt'
 import { Runtime } from '../src/app/runtime.ts'
 import { ALLOWED_LOCAL_TOOLS, assertLocalToolSurface } from '../src/app/sessions.ts'
 import { jobRegistry } from './fixtures/host.ts'
+import { fakeSandboxPolicy } from './fixtures/worker-permissions.ts'
 import { evalsHealth } from '../src/app/views/overview.ts'
 import { currentWorkerSessionId, mandateInstructions } from '../src/executor/dsh.ts'
 import { reference, testMachine } from './fixtures/deployment.ts'
@@ -179,7 +180,7 @@ beforeEach(async () => {
     restricts = new Map()
     deliveries = vi.fn()
     // Builds one fake Session without publishing it, so `agents.create` can run `setup` before it resolves (RC2 order).
-    const buildSession = (sessionId: string, agentPreset?: string) => {
+    const buildSession = (sessionId: string, agentPreset?: string, cwd?: string) => {
         const agentCtx = new Context()
         const preset = {}
         const inherited = ['bash', 'read', 'read_image', 'skill', 'job_output', 'job_list', 'job_kill', 'grep', 'web_search',
@@ -226,7 +227,7 @@ beforeEach(async () => {
             deliveries({ sessionId, mode, id: message.id, text: message.content.map(block => block.type === 'text' ? block.text : '').join('') })
             agents.get(sessionId)!.status = 'running'
         })
-        const agent = { id: sessionId, ctx: agentCtx, inbox, followup: deliver('queue'), steer: deliver('steer'), status: 'idle', inject: vi.fn(), session: { id: sessionId, header: { agentPreset }, snapshotEvents: () => modelEvents, requestHeader: () => undefined, append: vi.fn((type: string, data: unknown) => { modelEvents.push({ type, data }) }) }, cancel: vi.fn(), whenIdle: async () => { } }
+        const agent = { id: sessionId, ctx: agentCtx, inbox, followup: deliver('queue'), steer: deliver('steer'), status: 'idle', inject: vi.fn(), session: { id: sessionId, header: { agentPreset, ...(cwd === undefined ? {} : { cwd }) }, snapshotEvents: () => modelEvents, requestHeader: () => undefined, append: vi.fn((type: string, data: unknown) => { modelEvents.push({ type, data }) }) }, cancel: vi.fn(), whenIdle: async () => { } }
         return { agent, preset }
     }
     controller = {
@@ -243,9 +244,9 @@ beforeEach(async () => {
         // R2 §8.2 contract change: production `Sessions.ensure` only creates through `ctx.agents.create({setup})`, so the fake
         // implements that API instead of relying on the removed controller fallback. Setup completes before publish, as RC2 does.
         ; (agents as unknown as { create: unknown }).create = vi.fn(async ({ sessionId, meta, setup }: {
-            sessionId: string; meta?: { agentPreset?: string }; setup: (agentCtx: Context, agent: unknown) => Promise<void>
+            sessionId: string; meta?: { agentPreset?: string; cwd?: string }; setup: (agentCtx: Context, agent: unknown) => Promise<void>
         }) => {
-            const built = buildSession(sessionId, meta?.agentPreset)
+            const built = buildSession(sessionId, meta?.agentPreset, meta?.cwd)
             await setup(built.agent.ctx, built.agent)
             agents.set(sessionId, built.agent as never)
             bindScopeParent(built.agent, built.preset)
@@ -264,7 +265,7 @@ beforeEach(async () => {
         })
     jobs = jobRegistry()
     services = {
-        agents, llm: { resolveCallConfig: vi.fn(async value => value) },
+        agents, llm: { resolveCallConfig: vi.fn(async value => value) }, sandboxPolicy: fakeSandboxPolicy(),
         // R5 §5: every management route requires the authenticated owner Peer; the simulated host supplies a fixed local owner.
         connection: { admit: () => ({ peer: { id: 'owner-peer', principal: { kind: 'owner' } } }) },
         sessionController: controller, sessionPersistence: { flush: vi.fn(async () => { }), open: vi.fn(async () => ({ read: async () => ({ events: [] }), [Symbol.asyncDispose]: async () => { } })) }, workspaceRegistry: { create: async (cwd: string) => ({ id: cwd }) }, permissionPresets: { set: () => { } }, subprocess, webServer: { host: '127.0.0.1', port: 3082, register: (route: { handler: HttpHandler }) => { http = route.handler; return () => { } } }, jobs: jobs.service
@@ -380,7 +381,7 @@ it('ends a direct ticket when its round idles with the budget spent and still no
     const agentsFake = agents as unknown as { create: { getMockImplementation(): (args: unknown) => unknown; mockImplementation(fn: unknown): void } }
     const realCreate = agentsFake.create.getMockImplementation()!
     agentsFake.create.mockImplementation(async (rawArgs: unknown) => {
-        const args = rawArgs as { sessionId: string; meta?: { agentPreset?: string }; setup: (agentCtx: Context, agent: unknown) => Promise<void> }
+        const args = rawArgs as { sessionId: string; meta?: { agentPreset?: string; cwd?: string }; setup: (agentCtx: Context, agent: unknown) => Promise<void> }
         const result = await realCreate(args)
         // The round's fake model burns the last dispatch and never reports: whenIdle runs with the budget exhausted.
         const roundAgent = agents.get(args.sessionId) as unknown as { whenIdle: () => Promise<void> }
@@ -1223,7 +1224,6 @@ it('reports each setup problem where the operator fixes it, and checks the agent
     // git older than 2.32 ignores GIT_CONFIG_GLOBAL and reads the operator's configuration.
     answers = { ...valid, [HELPERS]: 'file:/home/me/.gitconfig\0!gh auth git-credential\0' }
     await needs('deployment', 'gitTooOld', {})
-    await needs('github', 'repositoryUnset', {}, { github: { repository: '' } })
     // A broken Feishu bot leaves Feishu out and says why; GitHub work goes on.
     answers = { ...valid, [`${BOT()} config strict-mode`]: 'strict-mode: off (source: profile)' }
     const next = await restart()
@@ -1231,6 +1231,18 @@ it('reports each setup problem where the operator fixes it, and checks the agent
     expect(next.configured()).toBe(true)
     expect(next.deployment.feishu).toBeUndefined()
     expect(next.feishuProblem).toMatchObject({ place: 'feishu', code: 'feishuUserIdentity', values: { mode: 'off' } })
+})
+
+it('starts in local mode when the GitHub Source names no repository', async () => {
+    const next = await restart({}, { github: { repository: '' } })
+    await next.ready
+    expect(next.configured()).toBe(true)
+    expect(next.setupProblem).toBeUndefined()
+    expect(next.deployment).toMatchObject({ mode: 'local' })
+    expect(next.deployment.repository).toBeUndefined()
+    expect(next.deployment.github).toBeUndefined()
+    expect(next.health.runtime).toMatchObject({ state: 'ready', code: 'localModeReady' })
+    expect((await api('GET', 'state')).body).toMatchObject({ setup: { mode: 'local', accounts: null, problem: null } })
 })
 
 it('reports a failure to write the agent environment as environmentFailed and leaves this process\'s environment as it was', async () => {
