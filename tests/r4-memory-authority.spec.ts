@@ -54,8 +54,12 @@ describe('R4 memory authority: owner, epoch and audience', () => {
     const authority = createMyFishMemoryAuthority(source({
       memoryScopeOfSession: (sessionId: string) => (scopes[sessionId] ?? null) as never,
     }))
-    expect(authority.memoryScopeOfSession('group')).toEqual({ kind: 'scoped', allow_self: false, peer_ids: ['qq-group-20001'] })
-    expect(authority.memoryScopeOfSession('private')).toEqual({ kind: 'scoped', allow_self: true, peer_ids: [] })
+    expect(authority.memoryScopeOfSession('group')).toEqual({
+      kind: 'scoped', allow_self: false, peer_ids: ['qq-group-20001'], allow_read: true, allow_capture: true,
+    })
+    expect(authority.memoryScopeOfSession('private')).toEqual({
+      kind: 'scoped', allow_self: true, peer_ids: [], allow_read: true, allow_capture: true,
+    })
     expect(authority.memoryScopeOfSession('disabled')).toEqual({ kind: 'none' })
     expect(authority.memoryScopeOfSession('badPeer')).toBeNull()
     expect(authority.memoryScopeOfSession('emptyGroup')).toBeNull()

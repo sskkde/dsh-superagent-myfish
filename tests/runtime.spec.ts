@@ -411,8 +411,12 @@ it('records a closed per-session memory scope before a role agent opens', () => 
     internals.recordMemoryScope('scope-private', { logicalSessionId: 'dialogue:private:10001', audience: 'private' })
     internals.recordMemoryScope('scope-task', { logicalSessionId: 'task:t-1', audience: 'task' })
     internals.recordMemoryScope('scope-bad', { logicalSessionId: 'brain:group:bad/id', audience: 'group', groupId: 'bad/id' })
-    expect(internals.memoryAuthority.memoryScopeOfSession('scope-group')).toEqual({ kind: 'scoped', allow_self: false, peer_ids: ['qq-group-20001'] })
-    expect(internals.memoryAuthority.memoryScopeOfSession('scope-private')).toEqual({ kind: 'scoped', allow_self: true, peer_ids: [] })
+    expect(internals.memoryAuthority.memoryScopeOfSession('scope-group')).toEqual({
+      kind: 'scoped', allow_self: false, peer_ids: ['qq-group-20001'], allow_read: true, allow_capture: false,
+    })
+    expect(internals.memoryAuthority.memoryScopeOfSession('scope-private')).toEqual({
+      kind: 'scoped', allow_self: true, peer_ids: [], allow_read: false, allow_capture: true,
+    })
     expect(internals.memoryAuthority.memoryScopeOfSession('scope-task')).toEqual({ kind: 'none' })
     expect(internals.memoryAuthority.memoryScopeOfSession('scope-bad')).toEqual({ kind: 'none' })
     expect(internals.memoryAuthority.memoryScopeOfSession('scope-unknown')).toBeNull()
@@ -425,7 +429,9 @@ it('persists a group memory scope across a Runtime restart', async () => {
     internals.recordMemoryScope('scope-restart', { logicalSessionId: 'brain:group:28888', audience: 'group', groupId: '28888' })
     const next = await restart()
     const authority = (next as unknown as { memoryAuthority: { memoryScopeOfSession(sessionId: string): unknown } }).memoryAuthority
-    expect(authority.memoryScopeOfSession('scope-restart')).toEqual({ kind: 'scoped', allow_self: false, peer_ids: ['qq-group-28888'] })
+    expect(authority.memoryScopeOfSession('scope-restart')).toEqual({
+      kind: 'scoped', allow_self: false, peer_ids: ['qq-group-28888'], allow_read: true, allow_capture: false,
+    })
 })
 
 it('turns a revoked group memory scope into none without resurrecting it', () => {
@@ -435,7 +441,9 @@ it('turns a revoked group memory scope into none without resurrecting it', () =>
         admission: { deny(scope: string, reason: string): unknown }
     }
     internals.recordMemoryScope('scope-revoked', { logicalSessionId: 'brain:group:29999', audience: 'group', groupId: '29999' })
-    expect(internals.memoryAuthority.memoryScopeOfSession('scope-revoked')).toEqual({ kind: 'scoped', allow_self: false, peer_ids: ['qq-group-29999'] })
+    expect(internals.memoryAuthority.memoryScopeOfSession('scope-revoked')).toEqual({
+      kind: 'scoped', allow_self: false, peer_ids: ['qq-group-29999'], allow_read: true, allow_capture: false,
+    })
     internals.admission.deny('qq:group:29999', 'revoked in test')
     expect(internals.memoryAuthority.memoryScopeOfSession('scope-revoked')).toEqual({ kind: 'none' })
 })
@@ -449,10 +457,14 @@ it('turns a revoked private memory scope into none after the owner leaves the tr
     runtime.setChannelPolicySource(() => ({ owner_ids: ['10001'], allowed_groups: ['20001'] }))
     runtime.observeChannelPolicy()
     internals.recordMemoryScope('scope-private-revoked', { logicalSessionId: 'dialogue:private:10001', audience: 'private' })
-    expect(internals.memoryAuthority.memoryScopeOfSession('scope-private-revoked')).toEqual({ kind: 'scoped', allow_self: true, peer_ids: [] })
+    expect(internals.memoryAuthority.memoryScopeOfSession('scope-private-revoked')).toEqual({
+      kind: 'scoped', allow_self: true, peer_ids: [], allow_read: false, allow_capture: true,
+    })
     // Brain private sessions use the same parser/scope id, so the same admission deny closes them too.
     internals.recordMemoryScope('scope-brain-private', { logicalSessionId: 'brain:private:10002', audience: 'private' })
-    expect(internals.memoryAuthority.memoryScopeOfSession('scope-brain-private')).toEqual({ kind: 'scoped', allow_self: true, peer_ids: [] })
+    expect(internals.memoryAuthority.memoryScopeOfSession('scope-brain-private')).toEqual({
+      kind: 'scoped', allow_self: true, peer_ids: [], allow_read: true, allow_capture: false,
+    })
     internals.admission.deny('qq:private:10002', 'revoked in test')
     expect(internals.memoryAuthority.memoryScopeOfSession('scope-brain-private')).toEqual({ kind: 'none' })
     runtime.setChannelPolicySource(() => ({ owner_ids: [], allowed_groups: ['20001'] }))
@@ -2155,8 +2167,9 @@ it('gives a subagent only shell-free worker tools and none once the ticket ended
     const { ticket, sessionId } = await acceptedTicket()
     // DSH creates the subagent under the standard preset, with the worker's Session as its parent.
     await (controller.create as (options: { sessionId: string }) => Promise<void>)({ sessionId: 'child-1' })
-    const child = agents.get('child-1')! as unknown as { session: { header: { parentSession?: string } } }
-    child.session.header = { parentSession: sessionId }
+    const child = agents.get('child-1')! as unknown as { session: { header: { parentSession?: string; cwd?: string } } }
+    const parentCwd = (agents.get(sessionId) as unknown as { session: { header: { cwd?: string } } }).session.header.cwd
+    child.session.header = { parentSession: sessionId, ...(parentCwd === undefined ? {} : { cwd: parentCwd }) }
     await (runtime as unknown as { ctx: Context }).ctx.parallel('agent/created', { agent: child } as never)
     expect(restricts.get('child-1')).toEqual([{ allow: ['read', 'read_image', 'grep', 'skill'] }]) // R2 §8.3：web_search 默认关闭
     expect(guards.get('child-1')!()).toBeUndefined()
@@ -2164,7 +2177,7 @@ it('gives a subagent only shell-free worker tools and none once the ticket ended
     expect(guards.get('child-1')!()).toBe('Ticket ended; new work needs a new authorized ticket')
     // Another Session's subagent is left as it is.
     await (controller.create as (options: { sessionId: string }) => Promise<void>)({ sessionId: 'child-2' })
-    const other = agents.get('child-2')! as unknown as { session: { header: { parentSession?: string } } }
+    const other = agents.get('child-2')! as unknown as { session: { header: { parentSession?: string; cwd?: string } } }
     other.session.header = { parentSession: 'someone-else' }
     await (runtime as unknown as { ctx: Context }).ctx.parallel('agent/created', { agent: other } as never)
     expect(restricts.get('child-2')).toBeUndefined()
@@ -2176,8 +2189,9 @@ it('gives a worker subagent only the shell-free work tools and guard — R2 §8.
     const created = (runtime as unknown as { ctx: Context }).ctx
     for (const [id, parent] of [['child-1', sessionId], ['grandchild-1', 'child-1']] as const) {
         await create({ sessionId: id })
-        const agent = agents.get(id)! as unknown as { session: { header: { parentSession?: string } } }
-        agent.session.header = { parentSession: parent }
+        const agent = agents.get(id)! as unknown as { session: { header: { parentSession?: string; cwd?: string } } }
+        const parentCwd = (agents.get(parent) as unknown as { session: { header: { cwd?: string } } }).session.header.cwd
+        agent.session.header = { parentSession: parent, ...(parentCwd === undefined ? {} : { cwd: parentCwd }) }
         await created.parallel('agent/created', { agent } as never)
     }
     expect(restricts.get('grandchild-1')).toEqual([{ allow: ['read', 'read_image', 'grep', 'skill'] }]) // R2 §8.3：web_search 默认关闭

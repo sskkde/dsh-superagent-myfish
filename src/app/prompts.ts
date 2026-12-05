@@ -1,5 +1,6 @@
 /** Manages versioned role prompts, behavioral policies, and operational skills independently of access settings. */
 import { z } from 'zod'
+import { DEFAULT_BRAIN_PROMPT, DEFAULT_DIALOGUE_PROMPT } from 'dsh-my-fish'
 import { UserError, key } from '../core/index.ts'
 import { policyVersion, type Settings, type SettingsOrigin } from '../policy.ts'
 import { masterPrompt, workerPrompt, sharedPrompt, guides, mainAdmissionPolicy, handoffPolicy, teamDefaults, sourceSkills, cliNotes } from './context.ts'
@@ -23,7 +24,8 @@ const SkillNameSchema = z.string().regex(SKILL_NAME).refine(name => !(Object.key
 /** The built-in parts a team may override, by key: both roles' parts, the Source skills, and the generated parts' templates. */
 const PART_KEYS = ['runtime/shared', 'runtime/orchestrator', 'runtime/worker', 'runtime/subscriptions', 'runtime/replies',
   'runtime/dispatch', 'runtime/work', 'runtime/admission', 'runtime/handoff/orchestrator', 'runtime/handoff/worker', 'runtime/environment',
-  'runtime/policy', 'runtime/policy/none', 'skill/feishu', 'skill/github'] as const
+  'runtime/policy', 'runtime/policy/none', 'skill/feishu', 'skill/github', 'myfish/brain', 'myfish/dialogue'] as const
+const MYFISH_PART_KEYS = ['myfish/brain', 'myfish/dialogue'] as const
 export type PartKey = typeof PART_KEYS[number]
 /** A team's text for a built-in part, and `base`, the key of the built-in text it was edited from. */
 const OverrideSchema = z.object({ text: z.string(),
@@ -67,6 +69,8 @@ export const builtInParts = (): Readonly<Record<PartKey, BuiltInPart>> => parts 
     placeholders: ['{version}', '{mode}'] },
   'skill/feishu': { roles: BOTH, text: `${sourceSkills.feishu}\n\n## CLI usage\n${cliNotes}` },
   'skill/github': { roles: BOTH, text: `${sourceSkills.github}\n\n## CLI usage\n${cliNotes}` },
+  'myfish/brain': { roles: MAIN, text: DEFAULT_BRAIN_PROMPT },
+  'myfish/dialogue': { roles: MAIN, text: DEFAULT_DIALOGUE_PROMPT },
 }
 /** The key of a built-in text, which an override's `base` records. */
 export const builtInBase = (text: string): string => key('prompt-built-in', text)
@@ -192,15 +196,34 @@ export class Prompts {
       return [{ part, base, ...previous === undefined ? {} : { previous } }]
     })
   }
+  myFishOverride(config: PromptConfig, role: 'brain' | 'dialogue'): string | undefined {
+    return config.overrides?.[`myfish/${role}`]?.text
+  }
   preview(value: unknown) {
     const config = this.validate(value)
     const environment = environmentSection(config, this.environment()), policy = policySection(this.store.settings(), config)
+    const brain = this.myFishOverride(config, 'brain') ?? DEFAULT_BRAIN_PROMPT
+    const dialogue = this.myFishOverride(config, 'dialogue') ?? DEFAULT_DIALOGUE_PROMPT
     return { orchestrator: composePrompt(config, 'orchestrator', environment, policy), worker: composePrompt(config, 'worker', environment),
-      parts: { orchestrator: promptParts(config, 'orchestrator', environment, policy), worker: promptParts(config, 'worker', environment) },
+      brain, dialogue,
+      parts: {
+        orchestrator: promptParts(config, 'orchestrator', environment, policy),
+        worker: promptParts(config, 'worker', environment),
+        brain: [{ name: 'myfish/brain', kind: 'fixed' as const, key: 'myfish/brain', text: brain }],
+        dialogue: [{ name: 'myfish/dialogue', kind: 'fixed' as const, key: 'myfish/dialogue', text: dialogue }],
+      },
       skills: Object.fromEntries(this.skills(config)), scope: 'Team sections, skills, and overrides of built-in parts, which follow their built-in text until overridden. Workers additionally inherit the host prompt and repository AGENTS.md. Prompt text changes what the agents are told, not what dsh-superagent allows: tool permissions, the gate and account wrappers stay.' }
   }
   save(value: unknown, baseRevision: number, source: SettingsOrigin): PromptVersion {
     const config = this.validate(value)
+    if (source === 'tool') {
+      const previous = this.current().config.overrides ?? {}
+      for (const part of MYFISH_PART_KEYS) {
+        if (JSON.stringify(config.overrides?.[part]) !== JSON.stringify(previous[part])) {
+          throw new Error(`MYFISH_PROMPT_PANEL_ONLY: ${part} can only be changed from the deployment panel`)
+        }
+      }
+    }
     return this.store.atomic(() => {
       const previous = this.current()
       if (previous.revision !== baseRevision) throw new PromptConflict(`Prompt version changed to ${previous.revision}; compare the latest version before saving`)

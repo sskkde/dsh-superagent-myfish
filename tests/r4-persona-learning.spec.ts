@@ -134,10 +134,13 @@ describe('R4 pinned Persona prompt section', () => {
     const sections = new Map<string, string | ((context: never) => string)>()
     let createCount = 0
     const agentContext = {
-      systemPrompt: { section: (section: { name: string; text: string | ((context: never) => string) }) => {
-        sections.set(section.name, section.text)
-        return () => { sections.delete(section.name) }
-      } },
+      systemPrompt: {
+        section: (section: { name: string; text: string | ((context: never) => string) }) => {
+          sections.set(section.name, section.text)
+          return () => { sections.delete(section.name) }
+        },
+        suppressRuntimeContext: () => () => {},
+      },
       tools: { restrict: () => () => {}, guard: () => () => {} },
     }
     const hostPort: RoleSessionHost = {
@@ -167,13 +170,22 @@ describe('R4 pinned Persona prompt section', () => {
       generation: 1, audience: 'private', at: '2026-11-20T06:00:00.000Z',
     }
     const first = await roles.open(input)
-    const sectionName = 'dsh-role-dialogue-persona-behavior'
-    const personaProvider = () => {
+    const sectionName = 'dsh-role-dialogue-complete'
+    const promptProvider = () => {
       const text = sections.get(sectionName)
       return typeof text === 'function' ? text({} as never) : text ?? ''
     }
+    const personaProvider = () => {
+      const text = promptProvider()
+      const marker = '我在与你的交流中会遵循这些已发布的表达偏好'
+      const diaryMarker = '这些是我们共同经历中我记得的片段'
+      const at = text.indexOf(marker)
+      if (at < 0) return ''
+      const diaryAt = text.indexOf(diaryMarker, at)
+      return text.slice(at, diaryAt < 0 ? undefined : diaryAt).trimEnd()
+    }
     expect(personaProvider()).toBe('')
-    const firstTurnText = personaProvider()
+    const firstTurnPrompt = promptProvider()
 
     await core.stores.diary.append({
       schema_version: 1, candidate_id: 'diary-only-change', base_revision: 'diary-empty-v1',
@@ -186,7 +198,9 @@ describe('R4 pinned Persona prompt section', () => {
     expect(diaryOnlyRefresh.agentSessionId).toBe(first.agentSessionId)
     expect(diaryOnlyRefresh.generation).toBe(first.generation)
     expect(createCount).toBe(1)
-    expect(personaProvider()).toBe(firstTurnText)
+    expect(promptProvider()).not.toBe(firstTurnPrompt)
+    expect(promptProvider()).toContain('不影响 Persona revision 的日记变化。')
+    expect(personaProvider()).toBe('')
 
     const learn = async (id: string, at: string, text: string): Promise<void> => {
       await core.observeInteraction({
@@ -198,13 +212,13 @@ describe('R4 pinned Persona prompt section', () => {
     await learn('prompt-1', '2026-11-20T07:00:00.000Z', '我偏好简洁的回答。')
     await learn('prompt-2', '2026-11-20T08:00:00.000Z', '我喜欢简洁的回答。')
     await learn('prompt-3', '2026-11-20T16:30:00.000Z', '我更喜欢简短的回答。')
-    expect(personaProvider()).toBe(firstTurnText)
+    expect(personaProvider()).toBe('')
 
     const next = await roles.open({ ...input, at: '2026-11-21T02:00:00.000Z' })
     expect(next.personaRevision).toBe((await core.stores.persona.activeRulesRecord()).revision)
     expect(next.agentSessionId).toBe(first.agentSessionId)
     expect(createCount).toBe(1)
-    expect(personaProvider()).toBe('我在与你的交流中会遵循这些已发布的表达偏好（共 1 条）：\n· 回答尽量简洁。')
+    expect(personaProvider()).toContain('我在与你的交流中会遵循这些已发布的表达偏好（共 1 条）：\n· 回答尽量简洁。')
     expect(personaProvider()).not.toContain('我偏好简洁的回答。')
     expect(personaProvider()).not.toContain('prompt-1')
 

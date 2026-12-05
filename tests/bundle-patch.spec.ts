@@ -39,8 +39,14 @@ it('defines the worker preset Executor Sessions run under, with a shell that mov
   expect(named('@deepseek-ai/dsh-tool-jobs')).toEqual([{ waitTimeoutMs: 5000, maxWaitTimeoutMs: 5000 }])
   expect(named('@deepseek-ai/dsh-tool-web')).toEqual([expect.objectContaining({ fetch: false })])
   // Spawned subagents run under standard, whose shell moves a command to the background only after 60 s; forked ones, which would run under
-  // this preset, are left out.
-  expect(named('@deepseek-ai/dsh-tool-subagent')).toEqual([expect.objectContaining({ provider: 'spawn', agentPreset: 'standard' })])
+  // this preset, are left out. The config is the exact rc.2 schema, with no obsolete model-selection/background keys.
+  expect(named('@deepseek-ai/dsh-tool-subagent')).toEqual([{
+    provider: 'spawn', toolName: 'subagent', maxDepth: 1, modelSelectionSettings: true, agentPreset: 'standard',
+  }])
+  const subagentConfig = named('@deepseek-ai/dsh-tool-subagent')[0] as Record<string, unknown>
+  for (const obsolete of ['backgroundMode', 'enableRunInBackground', 'modelSelection', 'modelDiscovery']) {
+    expect(subagentConfig).not.toHaveProperty(obsolete)
+  }
   // What a worker needs, and none of what asks a person, presents, plans, changes the profile, schedules, sets goals or runs workflows.
   for (const name of ['@deepseek-ai/dsh-tool-fs', '@deepseek-ai/dsh-tool-fs-search', '@deepseek-ai/dsh-tool-bash', '@deepseek-ai/dsh-tool-skill',
     '@deepseek-ai/dsh-tool-todo', '@deepseek-ai/dsh-tool-subagent', '@deepseek-ai/dsh-tool-subagent-control', '@deepseek-ai/dsh-compaction-basic',

@@ -106,8 +106,8 @@
                 config:
                   provider: spawn
                   toolName: subagent
-                  modelSelection: true
-                  modelDiscovery: true
+                  maxDepth: 1
+                  modelSelectionSettings: true
                   agentPreset: standard
           - id: tool-todo
             name: '@deepseek-ai/dsh-tool-todo'

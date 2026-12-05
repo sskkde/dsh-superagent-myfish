@@ -498,7 +498,7 @@ describe('Runtime maintenanceScopeInputs: durable same-audience tuple', () => {
       expect(authority.maintenanceScopeInputs('role-old-row')).toBeNull()
       expect(authority.maintenanceScopeInputsV2('role-old-row')).toBeNull()
       expect(authority.memoryScopeOfSession('role-old-row'))
-        .toEqual({ kind: 'scoped', allow_self: false, peer_ids: ['qq-group-20001'] })
+        .toEqual({ kind: 'scoped', allow_self: false, peer_ids: ['qq-group-20001'], allow_read: true, allow_capture: false })
     } finally {
       await host.stop()
     }

@@ -150,13 +150,14 @@ function BuiltInEditor({ config, view, part, onEdit }: {
   // The built-in text the override was edited from, when this installation kept that one.
   const base = config.overrides?.[part.key]?.base
   const previous = view.defaultChanged.find(item => item.part === part.key && item.base === base)?.previous
+  const myfish = part.key.startsWith('myfish/')
   const readBy = part.key.startsWith('skill/') ? 'promptReadBy.skill' : part.roles.length > 1 ? 'promptReadBy.both'
     : `promptReadBy.${part.roles[0]!}` as const
   return <div className="dt-prompt-main">
     <div className="dt-subhead"><h3 className="dt-section-title">{sectionLabel(t, view, name)}</h3>
       <span className="dt-actions"><Button variant="outline" size="sm" icon={<Icon name="refresh" />} disabled={!config.overrides?.[part.key]}
         onClick={reset}>{t('promptResetSection')}</Button></span></div>
-    <Hint>{t(readBy)}</Hint>
+    <Hint>{t(myfish ? 'promptMyfishLockHint' : readBy)}</Hint>
     {part.placeholders && <Hint>{t('promptTemplateHint', { placeholders: part.placeholders.join(t('listSeparator')) })}</Hint>}
     {updated(config, part) && <section className="dt-default-updated" aria-label={t('promptDefaultUpdated')}>
       <b>{t('promptDefaultUpdated')}</b>
@@ -175,7 +176,7 @@ function BuiltInEditor({ config, view, part, onEdit }: {
 }
 
 type Preview = ApiResponse<'POST prompts/preview'>
-type Target = 'orchestrator' | 'worker' | `skill/${string}`
+type Target = 'orchestrator' | 'worker' | 'brain' | 'dialogue' | `skill/${string}`
 const KIND_LABEL = { team: 'promptPartTeam', fixed: 'promptPartFixed', generated: 'promptPartGenerated' } as const
 function FullPrompt({ config, view, dirty, revision, onEdit }: {
   config: PromptConfig; view: PromptsView; dirty: boolean; revision: number; onEdit: (name: string) => void
@@ -206,6 +207,8 @@ function FullPrompt({ config, view, dirty, revision, onEdit }: {
         onChange={event => setTarget(event.target.value as Target)}>
         <option value="orchestrator">{valueLabel(t, 'promptRole', 'orchestrator')}</option>
         <option value="worker">{valueLabel(t, 'promptRole', 'worker')}</option>
+        <option value="brain">{valueLabel(t, 'promptRole', 'brain')}</option>
+        <option value="dialogue">{valueLabel(t, 'promptRole', 'dialogue')}</option>
         {Object.keys(preview.value.skills).map(name => <option key={name} value={`skill/${name}`}>{sectionLabel(t, view,
           `skill/${name}`)}</option>)}
       </select>

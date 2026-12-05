@@ -42,7 +42,8 @@ export type AuthorityReceiptStatus = 'sent' | 'pending' | 'dropped' | 'missing'
  * its upstream workspace-peer behavior.
  */
 export type AuthorityMemoryScope =
-  | { readonly kind: 'scoped'; readonly allow_self: boolean; readonly peer_ids: readonly string[] }
+  | { readonly kind: 'scoped'; readonly allow_self: boolean; readonly peer_ids: readonly string[]
+    readonly allow_read?: boolean; readonly allow_capture?: boolean }
   | { readonly kind: 'none' }
 
 /**
@@ -461,7 +462,17 @@ export function createMyFishMemoryAuthority(source: MyFishMemoryAuthoritySource)
         const peerIds = scope.peer_ids.filter((peerId): peerId is string => typeof peerId === 'string' && /^[A-Za-z0-9_.@-]{1,128}$/u.test(peerId))
         if (peerIds.length !== scope.peer_ids.length) return null
         if (!scope.allow_self && peerIds.length === 0) return null
-        return Object.freeze({ kind: 'scoped' as const, allow_self: scope.allow_self, peer_ids: Object.freeze(peerIds) })
+        const allowRead = scope.allow_read === undefined ? true : scope.allow_read
+        const allowCapture = scope.allow_capture === undefined ? true : scope.allow_capture
+        if (typeof allowRead !== 'boolean' || typeof allowCapture !== 'boolean') return null
+        if (!allowRead && !allowCapture) return Object.freeze({ kind: 'none' as const })
+        return Object.freeze({
+          kind: 'scoped' as const,
+          allow_self: scope.allow_self,
+          peer_ids: Object.freeze(peerIds),
+          allow_read: allowRead,
+          allow_capture: allowCapture,
+        })
       } catch {
         return null
       }

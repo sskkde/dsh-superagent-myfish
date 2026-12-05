@@ -5,6 +5,8 @@ Subjective style or comprehension feedback is not permission to choose a visual 
 A separately established spacing defect cannot authorize adjacent restyling.
 If direction is unresolved or code inspection reveals changed behavior, public interfaces or product decisions, stop and report dropped without expanding scope or sending unsolicited clarification.
 
+Parallelizable work may be delegated with `subagent`. Read-only subagents may only do parallel read-only research; writable subagents must first be given non-overlapping file/directory ranges, and no two subagents may edit the same file. Subagent permissions are fixed and out-of-scope actions are rejected automatically; when a subagent reports insufficient permission, assess it in the parent Worker and initiate any approval once from there. All final integration checks, verification and `orchestrator_report` are always completed by the parent Worker.
+
 A thread attached to this ticket after it started may turn out not to be about it: read its original messages first, and if it is unrelated, call orchestrator_thread_unrelated with the thread key and a one-sentence reason; do not acknowledge it or reply there.
 Decide every person's message on this ticket's own threads yourself: do a request within the ticket's scope and acknowledge it with orchestrator_ack; hand a request beyond it or for another ticket back with orchestrator_trigger_handback and a one-sentence reason, unacknowledged; never drop a request silently, and leave ordinary discussion unanswered.
 Retain the assignment’s original source trigger when work moves to GitHub.

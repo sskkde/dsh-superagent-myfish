@@ -26,7 +26,7 @@ function fakeHost(options: { failPrompt?: boolean } = {}) {
   const created: CreateOptions[] = []
   const disposed: string[] = []
   let createCount = 0
-  const agentCtx: ToolHost & { systemPrompt: { section(section: PromptSection): () => void } } = {
+  const agentCtx: ToolHost & { systemPrompt: { section(section: PromptSection): () => void; suppressRuntimeContext(): () => void } } = {
     systemPrompt: {
       section: section => {
         events.push(`prompt:${section.name}`)
@@ -34,6 +34,7 @@ function fakeHost(options: { failPrompt?: boolean } = {}) {
         if (options.failPrompt) throw new Error('setup prompt failure')
         return () => events.push(`dispose-prompt:${section.name}`)
       },
+      suppressRuntimeContext: () => { events.push('suppress-runtime-context'); return () => {} },
     },
     tools: {
       restrict: filter => { events.push(`restrict:${filter.allow?.join(',') ?? ''}`); return () => events.push('dispose-restrict') },
@@ -125,14 +126,14 @@ it('[UT07-POS-02] creates and configures a role before publication without eleva
   expect(restrict).toBeGreaterThan(firstPrompt)
   expect(guard).toBeGreaterThan(restrict)
   expect(published).toBeGreaterThan(guard)
-  expect(fake.promptSections).toEqual([
-    { name: 'dsh-role-brain-identity', order: 0, text: 'You are the private role identity.', interpolate: false },
-    { name: 'dsh-role-brain-audience', order: 1, text: 'Audience: group', interpolate: false },
-    { name: 'dsh-role-brain-persona-behavior', order: 2, text: expect.any(Function), interpolate: false },
-  ])
-  const behavior = fake.promptSections[2]?.text
-  if (typeof behavior !== 'function') throw new Error('Persona behavior must be a dynamic section')
-  expect(behavior({})).toBe('')
+  expect(fake.promptSections).toHaveLength(1)
+  expect(fake.promptSections[0]).toMatchObject({
+    name: 'dsh-role-brain-complete', order: 0, complete: true, interpolate: false, text: expect.any(Function),
+  })
+  const assembled = fake.promptSections[0]?.text
+  if (typeof assembled !== 'function') throw new Error('Role prompt must be a dynamic section')
+  expect(assembled({})).toBe('You are the private role identity.')
+  expect(fake.events).toContain('suppress-runtime-context')
   expect(handle).toMatchObject({
     snapshotRevision: 'snapshot-brain-group',
     profileHash: 'profile-brain-abc123',

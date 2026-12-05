@@ -40,7 +40,7 @@ interface Skill { name: string; description: string; content: string }
  * Lower this limit when shrinking model-facing text; raise it only intentionally and explain why in the commit message.
  */
 // The worker prompt now carries the local-project completion path (assigned directory, no GitHub commit/push/PR).
-const BUDGET: Record<Role, number> = { orchestrator: 59_000, worker: 41_500 }
+const BUDGET: Record<Role, number> = { orchestrator: 59_000, worker: 42_600 }
 const PROMPTS = 'prompts/, skills/', TOOLS = 'src/app/tools/', SESSIONS = 'src/app/sessions.ts'
 const NOTICES = 'src/app/notices.ts', LINKS = 'src/app/links.ts', ASSESSMENT = 'src/app/assessment.ts'
 const EXECUTOR = 'src/executor/dsh.ts', ERRORS = 'src/core/errors.ts'

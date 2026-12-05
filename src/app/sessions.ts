@@ -20,8 +20,8 @@ import { SKILL_PREFIX, type PromptVersion, type Prompts } from './prompts.ts'
 import type { Store } from './store.ts'
 import { KV } from '../kv.ts'
 import type { RegisterTool, Tool } from './tools/tool.ts'
-import { DEFAULT_WORKER_PERMISSION_TIER, installWorkerGuards, prepareWorkerPermission, verifyWorkerPermission, type SandboxPolicyResolver, type WorkerPermissionTier } from './worker-permissions.ts'
-import type { TierAuthorization } from './local-tiers.ts'
+import { DEFAULT_WORKER_PERMISSION_TIER, WORKER_PERMISSION_TIERS, installPermissionCommandDenial, installWorkerGuards, prepareWorkerPermission, verifyWorkerPermission, type SandboxPolicyResolver, type WorkerPermissionTier } from './worker-permissions.ts'
+import { tierRank, type TierAuthorization } from './local-tiers.ts'
 import type { ManagedApprovalChannel } from './worker-permissions.ts'
 
 /** Host dependencies used by `Sessions`. */
@@ -61,7 +61,7 @@ export interface SessionsHost {
    * A6: the provider ACTUALLY reported token usage for one model step of `agentSessionId` — the host settles it onto
    * the ticket's durable task budget. Usage the provider never reported never reaches this (and is never recorded as 0).
    */
-  onTaskUsage?(agentSessionId: string, tokens: number): void
+  onTaskUsage?(agentSessionId: string, tokens: number, ticketId?: string): void
   /**
    * A7: whether `argsDigest` names an unresolved effect a PREVIOUS owner of `ticketId` recorded for `tool` — the host
    * refuses the call before any dispatch. Absent when the host has no binding ledger (tests, hosts without one).
@@ -73,7 +73,7 @@ export interface SessionsHost {
  * What Sessions registered for an agent it decorated: the releases of its prompt section, tools and skill scope, the scope
  * its skills are registered in, and the skills of one prompt revision; for a worker's subagent, only its tool limits.
  */
-interface SessionBinding { disposers: (() => void)[]; scope?: Context; skills?: { revision: number; dispose: () => void }; subagent?: true }
+interface SessionBinding { disposers: (() => void)[]; scope?: Context; skills?: { revision: number; dispose: () => void }; subagent?: true; subagentTicketId?: string }
 
 /** The agent presets Executor Sessions and the main Session are created with, which the bundle's patch defines. */
 export const WORKER_PRESET = 'dsh-superagent-worker', ROUTER_PRESET = 'dsh-superagent-router'
@@ -85,10 +85,11 @@ declare module '@deepseek-ai/cordis' {
 }
 /**
  * The DSH tools an Executor Session works with: read-only local file access, skills and its todo list. It gets no other
- * tool the profile has, whenever it was registered: none that writes or edits files, reaches the network (`web_search`/
- * `web_fetch`), runs a shell, asks or shows a person something, changes the profile, schedules work or starts goals outside
- * the worker slots, starts or messages other Sessions, spawns subagents, or edits documents. 未验证能力默认关闭
- * （§8.3/UT19）：web/subagent/写类工具需要后续批次的 scoped grant 与已验证 guard 才能单独启用。
+ * tool the profile has, whenever it was registered: none that reaches the network (`web_search`/`web_fetch`), asks or
+ * shows a person something, changes the profile, schedules work or starts goals outside the worker slots, or starts or
+ * messages other Sessions. The preset's native `subagent` tool is open only through the controlled delegation profile;
+ * each child is limited to the parent worker's ticket/work tools, `/permission` is denied, and a child sandbox may never
+ * be wider than the parent worker's current tier. 未验证能力默认关闭（§8.3/UT19）。
  */
 export const WORK_TOOLS = ['read', 'read_image', 'glob', 'grep', 'skill', 'todo_write']
 export const WORK_WRITE_TOOLS = ['write', 'edit', 'bash', 'pwsh']
@@ -144,9 +145,12 @@ export class Sessions {
     ctx.on('session/event', (session, event) => {
       const agent = ctx.agents.get(session.id)
       const binding = agent && agent.session === session ? this.bindings.get(agent) : undefined
-      if (!agent || !binding || binding.subagent) return
-      this.retryHealth.observe(agent.id, event)
-      this.updateModelHealth()
+      if (!agent || !binding) return
+      // Subagents do not participate in retry/model health; their reported token usage is charged to the parent worker ticket.
+      if (!binding.subagent) {
+        this.retryHealth.observe(agent.id, event)
+        this.updateModelHealth()
+      }
       // A6: the provider's own token accounting for this step settles onto the ticket's durable task budget. The
       // extraction is mechanical: `totalTokens` when the adapter preserved it, else the aggregate input+output pair;
       // a step without usable accounting never settles anything (unknown usage is absent, never 0).
@@ -154,7 +158,7 @@ export class Sessions {
         const usage = event.data.usage as { totalTokens?: unknown; inputTokens?: unknown; outputTokens?: unknown }
         const total = typeof usage.totalTokens === 'number' ? usage.totalTokens
           : typeof usage.inputTokens === 'number' && typeof usage.outputTokens === 'number' ? usage.inputTokens + usage.outputTokens : undefined
-        if (Number.isSafeInteger(total) && total! > 0) this.host.onTaskUsage?.(agent.id, total!)
+        if (Number.isSafeInteger(total) && total! > 0) this.host.onTaskUsage?.(agent.id, total!, binding.subagentTicketId)
       }
     })
     ctx.on('agent/created', async ({ agent }) => {
@@ -369,7 +373,7 @@ export class Sessions {
     const host = this.host
     const master = agent.id === host.masterId
     const ticket = master ? undefined : this.ticketOf(agent)
-    if (!master && !ticket) { this.limitSubagent(agent, agentCtx); return }
+    if (!master && !ticket) { await this.limitSubagent(agent, agentCtx); return }
     const binding: SessionBinding = { disposers: [] }
     this.bindings.set(agent, binding)
     try {
@@ -484,7 +488,7 @@ export class Sessions {
    * permissions, gets the same work tools as the worker, and none once the worker's ticket ended. Any other agent is left as
    * it is.
    */
-  private limitSubagent(agent: Agent, agentCtx: Context = agent.ctx): void {
+  private async limitSubagent(agent: Agent, agentCtx: Context = agent.ctx): Promise<void> {
     let parent = agent.session.header.parentSession
     // Up the subagents' parents to the worker, which are loaded while their subagents run.
     for (let depth = 0; parent !== undefined && ticketOfSession(parent) === undefined && depth < 8; depth++) {
@@ -492,7 +496,25 @@ export class Sessions {
     }
     const ticketId = parent === undefined ? undefined : ticketOfSession(parent)
     if (ticketId === undefined || !this.host.store.tickets.get(ticketId)) return
-    this.bindings.set(agent, { disposers: this.workOnly(agent, ticketId, agentCtx), subagent: true })
+    await installPermissionCommandDenial(agentCtx)
+    const parentAgent = parent === undefined ? undefined : this.ctx.agents.get(parent as SessionId)
+    const sandboxPolicy = this.host.sandboxPolicy ?? (this.ctx.get('sandboxPolicy' as never) as SandboxPolicyResolver | undefined)
+    const parentTier = this.host.tierFor?.(ticketId)?.tier
+    if (sandboxPolicy !== undefined && parentTier !== undefined) {
+      try {
+        const child = sandboxPolicy.resolve({ session: agent.session })
+        const childTier = WORKER_PERMISSION_TIERS.find(tier => tier === child.mode)
+        if (parentAgent?.session.header.cwd === undefined || agent.session.header.cwd !== parentAgent.session.header.cwd
+          || childTier === undefined || tierRank(childTier) > tierRank(parentTier)) {
+          throw new Error(`WORKER_SUBAGENT_PERMISSION_INVALID: cwd=${String(agent.session.header.cwd)}, child=${String(child.mode)}, parent=${parentTier}`)
+        }
+      } catch (error) {
+        this.ctx.logger.warn('dsh-superagent: rejecting subagent %s: %s', agent.id, String(error))
+        ;(agent as unknown as { cancel?: (cause: unknown) => void }).cancel?.({ kind: 'hook', reason: 'worker-subagent-permission-invalid' })
+        return
+      }
+    }
+    this.bindings.set(agent, { disposers: this.workOnly(agent, ticketId, agentCtx), subagent: true, subagentTicketId: ticketId })
   }
   /** Register the skills of a prompt version in the agent's skill scope, in place of an earlier version's. */
   private bindSkills(binding: SessionBinding, version: PromptVersion): void {

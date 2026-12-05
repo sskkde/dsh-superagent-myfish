@@ -393,8 +393,14 @@ const ROUTES: { [K in keyof Api]: Route<K> } = {
       composeSkill(body, name)])
     // The generated parts from their templates, without variables or rules.
     const environment = environmentSection(body, []), policy = policySection(SettingsSchema.parse({ policy: { rules: [] } }), body)
-    return { parts: { orchestrator: promptParts(body, 'orchestrator', environment, policy), worker: promptParts(body, 'worker', environment) },
-      skills: Object.fromEntries(skills),
+    const brain = body.overrides?.['myfish/brain']?.text ?? builtInParts()['myfish/brain'].text
+    const dialogue = body.overrides?.['myfish/dialogue']?.text ?? builtInParts()['myfish/dialogue'].text
+    return { parts: {
+      orchestrator: promptParts(body, 'orchestrator', environment, policy), worker: promptParts(body, 'worker', environment),
+      brain: [{ name: 'myfish/brain', kind: 'fixed' as const, key: 'myfish/brain', text: brain }],
+      dialogue: [{ name: 'myfish/dialogue', kind: 'fixed' as const, key: 'myfish/dialogue', text: dialogue }],
+    },
+      skills: Object.fromEntries(skills), brain, dialogue,
       orchestrator: composePrompt(body, 'orchestrator'), worker: composePrompt(body, 'worker'), scope: '' }
   } },
   // R5: the MyFish owner page reads only these bounded routes; the fixture returns the empty/default state.

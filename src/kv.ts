@@ -8,6 +8,20 @@ import type { SettingsSave } from './policy.ts'
 import type { Retry } from './sources/github.ts'
 import type { RolePromptMaterialManifest } from './router/role-sessions.ts'
 
+/** One Dialogue reply recorded for the matching Brain logical session, projected once after its Outbox receipt is sent. */
+export interface BrainReplyProjectionEntry {
+  readonly receipt_id: string
+  readonly at: string
+  readonly kind: 'reply' | 'acknowledgement' | 'notice'
+  readonly text: string
+  readonly projected_at?: string
+}
+/** A bounded, ordered reply projection row keyed by the matching `brain:<audience>:<thread>` logical session. */
+export interface BrainReplyProjectionRow {
+  readonly schema_version: 1
+  readonly replies: readonly BrainReplyProjectionEntry[]
+}
+
 /** Key of a KV record whose value has type `V`; a plain string represents an untyped key. */
 export type Key<V> = string & { readonly __value?: V }
 /** Family of KV records sharing a prefix: callable to build a key from its name parts, and exposing `prefix` for listing. */
@@ -73,7 +87,14 @@ export const KV = {
     /** E03: minimal durable source metadata (no slice text), so an end after restart still tombstones the exact revision. */
     sourceMeta: family<{ id: string; owner: string; audience: 'group' | 'private' | 'self'; groupId: string | null; revision: string; generation: number; at: string }, [source: string]>('router-source-meta:'),
     /** E03: retry marker written when a policy-outage generation bump could not be persisted; startup retries it before roles. */
-    policyFence: family<{ at: string }, [logical: string]>('router-policy-fence:') },
+    policyFence: family<{ at: string }, [logical: string]>('router-policy-fence:'),
+    /** Bounded Dialogue replies awaiting append-only projection into the matching Brain logical session. */
+    brainReplies: family<BrainReplyProjectionRow, [logical: string]>('router-brain-replies:'),
+    /** Event-level dedupe for one Worker-callback Brain wake (report revision or endedAt). */
+    brainWake: family<{ readonly schema_version: 1; readonly at: string; readonly kind: 'report' | 'ended' }, [eventId: string]>('myfish:brain:wake:'),
+    /** Event-level dedupe shared by a real progress notice and its fixed fallback. */
+    brainNotify: family<{ readonly schema_version: 1; readonly at: string; readonly kind: 'notify' | 'fallback'; readonly receipt_id?: string },
+      [eventId: string]>('myfish:brain:notify:') },
   /** M34 单任务批次许可（R3 SnowLuma 详案 §5.3）：原 Store/KV 内的一条授权控制记录。 */
   m34: { permit: record<import('./app/m34-run-permit.ts').M34RunPermitV1>('m34-run-permit') },
   /** Schema 11 migration: legacy main-Session queues imported into the effect table. */

@@ -174,6 +174,10 @@ export async function startRuntime(seed?: (store: Store) => void, options: {
   /** Each Session's next step, which takes the messages that wait for one. */
   const steps = new Map<string, () => void>(), claims = new Map<string, () => void>()
   const tools = new Map<string, Map<string, RegisteredTool>>()
+  const toolGuards = new Map<string, ((execution: { tool?: string; name?: string; arguments?: unknown }) => string | undefined)[]>()
+  type PromptSectionSpec = { name: string; order: number; text: string | ((context: unknown) => string); complete?: boolean; interpolate?: boolean }
+  const promptSectionCalls = new Map<string, PromptSectionSpec[]>()
+  const suppressRuntimeContextCalls = new Map<string, number>()
   const createdOptions = new Map<string, { agentOptions?: Record<string, unknown>; meta?: { cwd?: string } }>()
   const deliveries = vi.fn<(request: Delivery) => void>()
   const defaultModel = options.agentDefaultModel === undefined
@@ -187,9 +191,34 @@ export async function startRuntime(seed?: (store: Store) => void, options: {
       const sessionTools = new Map<string, RegisteredTool>()
       tools.set(sessionId, sessionTools)
       const register = (tool: RegisteredTool) => { sessionTools.set(tool.name, tool); return () => sessionTools.delete(tool.name) }
-      agentCtx.reflect.provide('tools', { register, get: () => undefined, restrict: vi.fn(() => () => {}), guard: vi.fn(() => () => {}) })
+      agentCtx.reflect.provide('tools', {
+        register, get: () => undefined, restrict: vi.fn(() => () => {}),
+        guard: (guard: (execution: { tool?: string; name?: string; arguments?: unknown }) => string | undefined) => {
+          const list = toolGuards.get(sessionId) ?? []
+          list.push(guard)
+          toolGuards.set(sessionId, list)
+          return () => {
+            const current = toolGuards.get(sessionId)
+            if (current !== undefined) {
+              const at = current.indexOf(guard)
+              if (at >= 0) current.splice(at, 1)
+            }
+          }
+        },
+      })
       agentCtx.reflect.provide('skills', { register: () => () => {} })
-      agentCtx.reflect.provide('systemPrompt', { section: () => () => {} })
+      agentCtx.reflect.provide('systemPrompt', {
+        section: (spec: PromptSectionSpec) => {
+          const list = promptSectionCalls.get(sessionId) ?? []
+          list.push(spec)
+          promptSectionCalls.set(sessionId, list)
+          return () => {}
+        },
+        suppressRuntimeContext: () => {
+          suppressRuntimeContextCalls.set(sessionId, (suppressRuntimeContextCalls.get(sessionId) ?? 0) + 1)
+          return () => {}
+        },
+      })
       const inbox = { nextTurn: [] as UserMessage[], nextStep: [] as UserMessage[],
         // A pending message taken out, as DSH's inbox does by its id.
         remove: (id: string) => [inbox.nextTurn, inbox.nextStep].some(list => {
@@ -332,7 +361,7 @@ export async function startRuntime(seed?: (store: Store) => void, options: {
   const claim = (sessionId: string) => { claims.get(sessionId)!() }
   /** The session of the Assignment that currently runs `ticket` (R1 §7.2: one session per assignment). */
   const acceptedSession = (ticket: Trigger extends never ? never : Parameters<typeof currentWorkerSessionId>[0]) => currentWorkerSessionId(ticket)!
-  return { runtime, ctx, directory, agents, tools, deliveries, relays, candidates, runTool, route, acceptedTicket, acceptedSession, api, controller, subprocess, hooks, resolveDefault, stop,
-    jobs, subagents, step, claim, createdOptions }
+  return { runtime, ctx, directory, agents, tools, toolGuards, deliveries, relays, candidates, runTool, route, acceptedTicket, acceptedSession, api, controller, subprocess, hooks, resolveDefault, stop,
+    jobs, subagents, step, claim, createdOptions, promptSectionCalls, suppressRuntimeContextCalls }
 }
 export type Host = Awaited<ReturnType<typeof startRuntime>>

@@ -31,6 +31,8 @@ export interface RoleOpenInput {
     readonly logicalSessionId: string
     readonly role: RoleName
     readonly purpose: string
+    /** Per-turn tool lock input; deliberately excluded from roleKey/session id so one physical Session is reused. */
+    readonly turn?: 'decision' | 'progress'
     readonly generation: number
     readonly audience: 'group' | 'private' | 'task'
     /** Trusted group/thread id for a group session; never a model- or prompt-supplied value. */
@@ -67,11 +69,11 @@ export interface RoleSessionHost {
      * task-execution round share the role but never the surface. `undefined` means the host installs its own (already
      * tested) surface instead.
      */
-    profile(input: Pick<RoleOpenInput, 'role' | 'purpose' | 'taskRef'>): { tools: readonly string[]; hash: string } | undefined
+    profile(input: Pick<RoleOpenInput, 'role' | 'purpose' | 'taskRef' | 'turn'>): { tools: readonly string[]; hash: string } | undefined
     /** Optional host decoration inside setup, before the profile is installed (product prompts/tools for the legacy roles). */
     decorate?(agentCtx: unknown, agent: unknown, input: RoleOpenInput): void | Promise<void>
     /** Tools this scope registers itself, which a profile may name although the inherited registry does not know them. */
-    scopeLocal?(input: Pick<RoleOpenInput, 'role' | 'purpose' | 'taskRef'>): readonly string[]
+    scopeLocal?(input: Pick<RoleOpenInput, 'role' | 'purpose' | 'taskRef' | 'turn'>): readonly string[]
     /** The session id the host needs for this role (defaults to a deterministic role id). */
     sessionId?(input: RoleOpenInput): string
     /** Register trusted per-session facts before the Agent is created; throwing aborts the open. */
@@ -111,13 +113,15 @@ export interface RoleSessionHost {
 
 interface RoleAgentContext extends ToolHost {
     readonly systemPrompt: {
-        section(input: { name: string; order: number; text: string | ((context: AssembleContext) => string); interpolate?: boolean }): () => void
+        section(input: { name: string; order: number; text: string | ((context: AssembleContext) => string); complete?: boolean; interpolate?: boolean }): () => void
+        suppressRuntimeContext?(): () => void
     }
 }
 
 interface RoleRecord {
     handle: RoleHandle
-    /** Mutable only between serialized outer role turns; the callback reads this fixed persona projection per assembly. */
+    /** Mutable only between serialized outer role turns; the callback reads this fixed prompt projection per assembly. */
+    basePin: { text: string }
     personaPin: { revision: string; text: string; sourceValid: boolean }
     diaryPin: { text: string }
     expressionPin: { text: string }
@@ -125,6 +129,9 @@ interface RoleRecord {
     promptMaterialFingerprints: string[]
     disposeAgent?: () => Promise<void> | void
     disposers: (() => void)[]
+    /** Live setup context and the current per-turn profile installer; both are replaced on a turn-profile change. */
+    agentCtx?: RoleAgentContext
+    profileDisposer?: () => void
     fenceReason?: string
 }
 
@@ -142,11 +149,6 @@ function roleKey(input: RoleOpenInput): string {
 
 function personaBehaviorText(snapshot: RoleSnapshot): string {
     return snapshot.sections.find((section) => section.id === 'persona-behavior')?.text ?? ''
-}
-
-function personaBehaviorOrder(snapshot: RoleSnapshot): number {
-    const before = snapshot.sections.findIndex((section) => section.id === 'diary' || section.id === 'expression-samples')
-    return before < 0 ? snapshot.sections.length : Math.max(0, before - 0.5)
 }
 
 export function isRolePromptMaterialManifest(value: unknown): value is RolePromptMaterialManifest {
@@ -196,15 +198,6 @@ function sectionText(snapshot: RoleSnapshot, id: 'diary' | 'expression-samples',
         : (snapshot.expressionSamples ?? []).map(sample => `· ${sample.text}`)
     if (rendered.length !== items.length) throw new Error('ROLE_SNAPSHOT_PROMPT_PROJECTION_MISMATCH')
     return `${heading}\n${rendered.join('\n')}`
-}
-
-function dynamicSectionOrder(snapshot: RoleSnapshot, id: 'diary' | 'expression-samples'): number {
-    const section = snapshot.sections.findIndex(candidate => candidate.id === id)
-    if (section >= 0) return section
-    const diaryState = snapshot.sections.findIndex(candidate => candidate.id === 'diary-state')
-    if (id === 'diary') return diaryState >= 0 ? diaryState + 1 : snapshot.sections.length
-    const diary = snapshot.sections.findIndex(candidate => candidate.id === 'diary')
-    return diary >= 0 ? diary + 1 : (diaryState >= 0 ? diaryState + 2 : snapshot.sections.length + 1)
 }
 
 function releaseAll(disposers: (() => void)[]): void {
@@ -257,9 +250,20 @@ export class RoleSessions {
             if (hasWithdrawnMaterial(existing.promptMaterialFingerprints, currentFingerprints)) {
                 this.#withdrawPromptMaterial(input, existing.handle.agentSessionId, key)
             }
+            const nextProfile = this.#host.profile({ role: input.role, purpose: input.purpose, taskRef: input.taskRef, turn: input.turn })
+            if (nextProfile !== undefined && existing.agentCtx !== undefined && existing.handle.profileHash !== nextProfile.hash) {
+                existing.profileDisposer?.()
+                const nextDisposer = this.#installProfile(existing.agentCtx, input, nextProfile)
+                if (nextDisposer !== undefined) {
+                    existing.profileDisposer = nextDisposer
+                    existing.disposers.push(nextDisposer)
+                }
+                existing.handle = Object.freeze({ ...existing.handle, profileHash: nextProfile.hash })
+            }
             const fingerprints = unionFingerprints(existing.promptMaterialFingerprints, currentFingerprints)
             this.#persistPromptMaterialManifest(existing.handle.agentSessionId, fingerprints)
             existing.promptMaterialFingerprints = [...fingerprints]
+            existing.basePin.text = snapshot.sections.find((section) => section.id === 'identity')?.text ?? ''
             existing.diaryPin.text = sectionText(snapshot, 'diary', (snapshot.diary ?? []).map(entry => entry.text))
             existing.expressionPin.text = sectionText(snapshot, 'expression-samples', (snapshot.expressionSamples ?? []).map(sample => sample.text))
             existing.personaPin.revision = snapshot.personaRevision
@@ -405,18 +409,40 @@ export class RoleSessions {
         return Object.freeze([...this.#records.keys()])
     }
 
+    #installProfile(agentCtx: RoleAgentContext, input: RoleOpenInput,
+        profile: NonNullable<ReturnType<RoleSessionHost['profile']>>): () => void {
+        const host = this.#host
+        const expected = {
+            argsDigest: host.expectedArgsDigest(input.logicalSessionId),
+            policyEpoch: host.policyEpoch(input.logicalSessionId),
+            ticketId: input.taskRef ?? input.logicalSessionId,
+        }
+        return installProfile(agentCtx, profile, expected, {
+            expectedEpoch: () => host.policyEpoch(input.logicalSessionId),
+            admissionDenied: () => host.admissionDenied(input.logicalSessionId, input.generation),
+            terminal: () => host.terminal(input.logicalSessionId),
+            // 每次调用都读当前授权摘要，不是装配时的快照（R2 §8.3）。
+            expectedArgsDigest: () => host.expectedArgsDigest(input.logicalSessionId),
+            // R3 §3.1: the host's projection reaches the guard — the approved operation, not the raw payload, is what
+            // the digest binds (a decision tool's payload is the decider's own; a task round's payload is the task).
+            projectArguments: (toolName, args) => host.projectArguments?.(toolName, args),
+            dispatchCount: () => host.dispatchCount(input.logicalSessionId),
+            maxDispatches: () => host.maxDispatches(input.logicalSessionId),
+            elapsedMs: () => host.elapsedMs(input.logicalSessionId),
+            maxElapsedMs: () => host.maxElapsedMs(),
+            reserveDispatch: toolName => host.reserveDispatch?.(input.logicalSessionId, toolName) ?? false,
+            onRefusal: (toolName, reason) => host.toolRefused?.(input.logicalSessionId, toolName, reason),
+        }, { scopeLocal: host.scopeLocal?.({ role: input.role, purpose: input.purpose, taskRef: input.taskRef, turn: input.turn }) })
+    }
     async #create(input: RoleOpenInput, key: string, snapshot: RoleSnapshot, sourceValid: boolean, agentSessionId: string,
         initialFingerprints: readonly string[]): Promise<RoleHandle> {
-        const profile = this.#host.profile({ role: input.role, purpose: input.purpose, taskRef: input.taskRef })
+        const profile = this.#host.profile({ role: input.role, purpose: input.purpose, taskRef: input.taskRef, turn: input.turn })
         const disposers: (() => void)[] = []
+        const basePin = { text: snapshot.sections.find((section) => section.id === 'identity')?.text ?? '' }
         const personaPin = { revision: snapshot.personaRevision, text: sourceValid ? personaBehaviorText(snapshot) : '', sourceValid }
         const diaryPin = { text: sectionText(snapshot, 'diary', (snapshot.diary ?? []).map(entry => entry.text)) }
         const expressionPin = { text: sectionText(snapshot, 'expression-samples', (snapshot.expressionSamples ?? []).map(sample => sample.text)) }
         let materialFingerprints: readonly string[] = Object.freeze([...initialFingerprints])
-        const pinned = (pin: { text: string }): (() => string) => () => {
-            if (this.#fenced.has(key)) throw new Error('ROLE_SESSION_FENCED')
-            return pin.text
-        }
         const refreshPromptProjection = (id: 'diary' | 'expression-samples'): string => {
             if (this.#fenced.has(key)) throw new Error('ROLE_SESSION_FENCED')
             // Prompt providers run at model assembly time: re-read here as well as at open/send barriers, so a
@@ -431,79 +457,30 @@ export class RoleSessions {
             // turn; additions become visible at the next RoleSessions.open(), never halfway through an assembled turn.
             return id === 'diary' ? diaryPin.text : expressionPin.text
         }
-        const pinnedBehavior = pinned(personaPin)
-        const pinnedDiary = (): string => refreshPromptProjection('diary')
-        const pinnedExpression = (): string => refreshPromptProjection('expression-samples')
-        let setupReady = false
-        const expected = {
-            // 没有 Router 提供的"本次操作参数摘录"时，退回会话身份摘要会让每次真实调用都被拒（fail closed 的正确方向），
-            // 因此宿主必须显式提供；缺读取器时上面的循环已经抛 ROLE_HOST_MISSING_LIVE_STATE。
-            argsDigest: this.#host.expectedArgsDigest(input.logicalSessionId),
-            policyEpoch: this.#host.policyEpoch(input.logicalSessionId),
-            ticketId: input.taskRef ?? input.logicalSessionId,
+        const assemblePinnedRolePrompt = (): string => {
+            if (this.#fenced.has(key)) throw new Error('ROLE_SESSION_FENCED')
+            const diary = input.role === 'dialogue' ? refreshPromptProjection('diary') : ''
+            const expression = input.role === 'dialogue' ? refreshPromptProjection('expression-samples') : ''
+            return [basePin.text, personaPin.text, diary, expression].filter((text) => text.length > 0).join('\n\n')
         }
+        let setupReady = false
+        let agentCtxRef: RoleAgentContext | undefined
+        let profileDisposer: (() => void) | undefined
         const setup = async (rawAgentCtx: unknown, rawAgent: unknown) => {
             const agentCtx = rawAgentCtx as RoleAgentContext
             try {
-                let personaSectionRegistered = false
-                let diarySectionRegistered = false
-                let expressionSectionRegistered = false
-                snapshot.sections.forEach((section, index) => {
-                    if (section.id === 'persona-behavior') {
-                        personaSectionRegistered = true
-                        disposers.push(agentCtx.systemPrompt.section({
-                            name: `dsh-role-${input.role}-persona-behavior`,
-                            order: index,
-                            text: pinnedBehavior,
-                            interpolate: false,
-                        }))
-                    } else if (input.role === 'dialogue' && section.id === 'diary') {
-                        diarySectionRegistered = true
-                        disposers.push(agentCtx.systemPrompt.section({
-                            name: `dsh-role-${input.role}-diary`,
-                            order: index,
-                            text: pinnedDiary,
-                            interpolate: false,
-                        }))
-                    } else if (input.role === 'dialogue' && section.id === 'expression-samples') {
-                        expressionSectionRegistered = true
-                        disposers.push(agentCtx.systemPrompt.section({
-                            name: `dsh-role-${input.role}-expression-samples`,
-                            order: index,
-                            text: pinnedExpression,
-                            interpolate: false,
-                        }))
-                    } else {
-                        disposers.push(agentCtx.systemPrompt.section({
-                            name: `dsh-role-${input.role}-${section.id}`,
-                            order: index,
-                            text: section.text,
-                            interpolate: false,
-                        }))
-                    }
-                })
-                if (!personaSectionRegistered) {
-                    // Register an empty provider too: a first future Persona revision can be projected without replacing
-                    // the role/session, while each open pins the provider to that turn's one immutable snapshot.
-                    disposers.push(agentCtx.systemPrompt.section({
-                        name: `dsh-role-${input.role}-persona-behavior`,
-                        order: personaBehaviorOrder(snapshot),
-                        text: pinnedBehavior,
-                        interpolate: false,
-                    }))
+                if (typeof agentCtx.systemPrompt.suppressRuntimeContext === 'function') {
+                    disposers.push(agentCtx.systemPrompt.suppressRuntimeContext())
+                } else {
+                    console.warn('dsh-superagent: systemPrompt.suppressRuntimeContext is unavailable; runtime context is not suppressed')
                 }
-                if (input.role === 'dialogue' && !diarySectionRegistered) {
-                    disposers.push(agentCtx.systemPrompt.section({
-                        name: `dsh-role-${input.role}-diary`, order: dynamicSectionOrder(snapshot, 'diary'),
-                        text: pinnedDiary, interpolate: false,
-                    }))
-                }
-                if (input.role === 'dialogue' && !expressionSectionRegistered) {
-                    disposers.push(agentCtx.systemPrompt.section({
-                        name: `dsh-role-${input.role}-expression-samples`, order: dynamicSectionOrder(snapshot, 'expression-samples'),
-                        text: pinnedExpression, interpolate: false,
-                    }))
-                }
+                disposers.push(agentCtx.systemPrompt.section({
+                    name: `dsh-role-${input.role}-complete`,
+                    order: 0,
+                    text: assemblePinnedRolePrompt,
+                    complete: true,
+                    interpolate: false,
+                }))
                 // 宿主自己的产品装修（现有 Prompt/工具面）先装，再由 profile 的 restrict/guard 收窄。
                 if (this.#host.decorate !== undefined) await this.#host.decorate(agentCtx, rawAgent, input)
                 // 每次真实调用都对着这一轮的实时状态重新核（§8.3）；没有实时状态就拒绝，绝不 fail-open。
@@ -511,23 +488,10 @@ export class RoleSessions {
                 for (const reader of ['admissionDenied', 'terminal', 'dispatchCount', 'maxDispatches', 'elapsedMs', 'maxElapsedMs', 'expectedArgsDigest', 'policyEpoch'] as const) {
                     if (typeof host[reader] !== 'function') throw new Error(`ROLE_HOST_MISSING_LIVE_STATE:${reader}`)
                 }
+                agentCtxRef = agentCtx
                 if (profile !== undefined) {
-                    disposers.push(installProfile(agentCtx, profile, expected, {
-                        expectedEpoch: () => host.policyEpoch(input.logicalSessionId),
-                        admissionDenied: () => host.admissionDenied(input.logicalSessionId, input.generation),
-                        terminal: () => host.terminal(input.logicalSessionId),
-                        // 每次调用都读当前授权摘要，不是装配时的快照（R2 §8.3）。
-                        expectedArgsDigest: () => host.expectedArgsDigest(input.logicalSessionId),
-                        // R3 §3.1: the host's projection reaches the guard — the approved operation, not the raw payload, is what
-                        // the digest binds (a decision tool's payload is the decider's own; a task round's payload is the task).
-                        projectArguments: (toolName, args) => host.projectArguments?.(toolName, args),
-                        dispatchCount: () => host.dispatchCount(input.logicalSessionId),
-                        maxDispatches: () => host.maxDispatches(input.logicalSessionId),
-                        elapsedMs: () => host.elapsedMs(input.logicalSessionId),
-                        maxElapsedMs: () => host.maxElapsedMs(),
-                        reserveDispatch: toolName => host.reserveDispatch?.(input.logicalSessionId, toolName) ?? false,
-                        onRefusal: (toolName, reason) => host.toolRefused?.(input.logicalSessionId, toolName, reason),
-                    }, { scopeLocal: host.scopeLocal?.({ role: input.role, purpose: input.purpose, taskRef: input.taskRef }) }))
+                    profileDisposer = this.#installProfile(agentCtx, input, profile)
+                    disposers.push(profileDisposer)
                 }
                 setupReady = true
                 return { commit: () => undefined }
@@ -559,9 +523,11 @@ export class RoleSessions {
                 agentSessionId,
                 fenced: false,
             })
-            this.#records.set(key, { handle, personaPin, diaryPin, expressionPin,
+            this.#records.set(key, { handle, basePin, personaPin, diaryPin, expressionPin,
                 promptMaterialFingerprints: [...materialFingerprints],
-                ...(created.dispose ? { disposeAgent: created.dispose } : {}), disposers })
+                ...(created.dispose ? { disposeAgent: created.dispose } : {}), disposers,
+                ...(agentCtxRef === undefined ? {} : { agentCtx: agentCtxRef }),
+                ...(profileDisposer === undefined ? {} : { profileDisposer }) })
             return handle
         } catch (error) {
             releaseAllQuietly(disposers)

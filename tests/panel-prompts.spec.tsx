@@ -2,7 +2,15 @@
 // The Prompts settings.
 import { act } from 'react'
 import { builtInBase, builtInParts, defaultPrompts } from '../src/app/prompts.ts'
-import { expect, it } from 'vitest'
+import { expect, it, vi } from 'vitest'
+
+vi.mock('dsh-my-fish', () => ({
+  DEFAULT_BRAIN_PROMPT: 'MyFish brain default prompt',
+  DEFAULT_DIALOGUE_PROMPT: 'MyFish dialogue default prompt',
+}))
+vi.mock('../src/core/ids.ts', () => ({
+  key: (...values: string[]) => values.join(':'),
+}))
 import { zh } from '../src/client/locales.ts'
 import { usePanel, mount, settle, all, tab, click, type, text, field, at } from './fixtures/panel.tsx'
 import { server, promptVersion } from './fixtures/panel-server.ts'
@@ -221,6 +229,44 @@ it('lists the overrides of parts this version no longer has, which the next save
   at({ page: 'settings', query: { group: 'prompts' } })
   await mount()
   expect(text()).toContain(zh.promptRemovedParts.replace('{parts}', 'runtime/retired'))
+})
+
+it('shows and edits the MyFish Brain and Dialogue parts with the panel-only hint', async () => {
+  at({ page: 'settings', query: { group: 'prompts' } })
+  await mount()
+  const brainItem = builtInItem(zh['promptPart.myfish/brain'])
+  const dialogueItem = builtInItem(zh['promptPart.myfish/dialogue'])
+  expect(brainItem.querySelector('span')?.firstChild?.textContent).toBe('MyFish 大脑（Brain）')
+  expect(dialogueItem.querySelector('span')?.firstChild?.textContent).toBe('MyFish 对话（Dialogue）')
+
+  const brainDefault = builtInParts()['myfish/brain'].text
+  const dialogueDefault = builtInParts()['myfish/dialogue'].text
+  await click(brainItem)
+  expect(field<HTMLTextAreaElement>(zh.promptBody).value).toBe(brainDefault)
+  expect(text()).toContain(zh.promptMyfishLockHint)
+  await type(field<HTMLTextAreaElement>(zh.promptBody), '面板编辑的大脑职责')
+  await click(zh.save)
+  expect(server.prompts.current.config.overrides).toEqual({
+    'myfish/brain': { text: '面板编辑的大脑职责', base: builtInBase(brainDefault) },
+  })
+
+  await click(dialogueItem)
+  expect(field<HTMLTextAreaElement>(zh.promptBody).value).toBe(dialogueDefault)
+  expect(text()).toContain(zh.promptMyfishLockHint)
+  await type(field<HTMLTextAreaElement>(zh.promptBody), '面板编辑的对话职责')
+  await click(zh.save)
+  expect(server.prompts.current.config.overrides).toMatchObject({
+    'myfish/brain': { text: '面板编辑的大脑职责' },
+    'myfish/dialogue': { text: '面板编辑的对话职责', base: builtInBase(dialogueDefault) },
+  })
+
+  await click(tab(zh.promptViewFull))
+  const select = field<HTMLSelectElement>(zh.promptPreviewTarget)
+  expect([...select.options].map(option => option.value)).toEqual(expect.arrayContaining(['brain', 'dialogue']))
+  await act(async () => { select.value = 'brain'; select.dispatchEvent(new Event('change', { bubbles: true })) }); await settle()
+  expect(text()).toContain('面板编辑的大脑职责')
+  await act(async () => { select.value = 'dialogue'; select.dispatchEvent(new Event('change', { bubbles: true })) }); await settle()
+  expect(text()).toContain('面板编辑的对话职责')
 })
 
 it('loads a version from the history without its overrides of parts this version no longer has, so it saves', async () => {

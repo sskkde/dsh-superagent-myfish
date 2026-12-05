@@ -2,8 +2,9 @@ import { mkdtempSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join, relative } from 'node:path'
 import { describe, expect, it } from 'vitest'
+import { DEFAULT_BRAIN_PROMPT, DEFAULT_DIALOGUE_PROMPT } from 'dsh-my-fish'
 import { Store } from '../src/app/store.ts'
-import { Prompts, builtInBase, composePrompt, defaultPrompts, policySection, promptParts, type PromptConfig } from '../src/app/prompts.ts'
+import { Prompts, builtInBase, builtInParts, composePrompt, defaultPrompts, policySection, promptParts, type PromptConfig } from '../src/app/prompts.ts'
 import { USER_ERRORS, UserError } from '../src/core/index.ts'
 import { KV } from '../src/kv.ts'
 import { SettingsSchema, policyVersion } from '../src/policy.ts'
@@ -242,6 +243,58 @@ describe('overrides of built-in parts', () => {
     withStore(store => {
       expect(promptsOf(store).compose(defaultPrompts(), 'worker')).toContain('an empty value means that part is not configured here). '
         + `The prepare command of a ticket directory reads the same variables:\n${ENVIRONMENT_LINE}`)
+    })
+  })
+})
+
+describe('MyFish role prompt parts', () => {
+  const config = (overrides: PromptConfig['overrides']) => ({ ...defaultPrompts(), overrides })
+  it('registers the two MyFish built-in parts with the defaults exported by dsh-my-fish', () => {
+    expect(builtInParts()['myfish/brain'].text).toBe(DEFAULT_BRAIN_PROMPT)
+    expect(builtInParts()['myfish/dialogue'].text).toBe(DEFAULT_DIALOGUE_PROMPT)
+    expect(builtInParts()['myfish/brain'].roles).toEqual(['orchestrator'])
+    expect(builtInParts()['myfish/dialogue'].roles).toEqual(['orchestrator'])
+  })
+  it('returns panel overrides through myFishOverride', () => {
+    withStore(store => {
+      const prompts = promptsOf(store)
+      expect(prompts.myFishOverride(defaultPrompts(), 'brain')).toBeUndefined()
+      expect(prompts.myFishOverride(defaultPrompts(), 'dialogue')).toBeUndefined()
+      const saved = prompts.save(config({
+        'myfish/brain': { text: '面板大脑职责' },
+        'myfish/dialogue': { text: '面板对话职责' },
+      }), 0, 'panel')
+      expect(prompts.myFishOverride(saved.config, 'brain')).toBe('面板大脑职责')
+      expect(prompts.myFishOverride(saved.config, 'dialogue')).toBe('面板对话职责')
+    })
+  })
+  it('previews Brain and Dialogue as single fixed parts without adding them to orchestrator or worker prompts', () => {
+    withStore(store => {
+      const preview = promptsOf(store).preview(config({
+        'myfish/brain': { text: '面板大脑职责' },
+      }))
+      expect(preview.brain).toBe('面板大脑职责')
+      expect(preview.dialogue).toBe(DEFAULT_DIALOGUE_PROMPT)
+      expect(preview.parts.brain).toEqual([{ name: 'myfish/brain', kind: 'fixed', key: 'myfish/brain', text: '面板大脑职责' }])
+      expect(preview.parts.dialogue).toEqual([{ name: 'myfish/dialogue', kind: 'fixed', key: 'myfish/dialogue', text: DEFAULT_DIALOGUE_PROMPT }])
+      expect(preview.orchestrator).not.toContain('面板大脑职责')
+      expect(preview.worker).not.toContain('面板大脑职责')
+    })
+  })
+  it('refuses tool additions, edits and deletions of MyFish parts while the panel can save them', () => {
+    withStore(store => {
+      const prompts = promptsOf(store)
+      expect(() => prompts.save(config({ 'myfish/brain': { text: '工具不能改' } }), 0, 'tool'))
+        .toThrow('MYFISH_PROMPT_PANEL_ONLY')
+      const panel = prompts.save(config({ 'myfish/brain': { text: '面板版本一' } }), 0, 'panel')
+      expect(() => prompts.save(config({ 'myfish/brain': { text: '面板版本二' } }), panel.revision, 'tool'))
+        .toThrow('MYFISH_PROMPT_PANEL_ONLY')
+      expect(() => prompts.save(config({ 'myfish/dialogue': { text: '工具新增对话' } }), panel.revision, 'tool'))
+        .toThrow('MYFISH_PROMPT_PANEL_ONLY')
+      expect(() => prompts.save(defaultPrompts(), panel.revision, 'tool'))
+        .toThrow('MYFISH_PROMPT_PANEL_ONLY')
+      const reset = prompts.save(defaultPrompts(), panel.revision, 'panel')
+      expect(reset.config).toEqual(defaultPrompts())
     })
   })
 })

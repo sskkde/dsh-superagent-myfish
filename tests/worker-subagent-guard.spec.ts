@@ -1,0 +1,129 @@
+import { afterEach, describe, expect, it, vi } from 'vitest'
+import { Context } from '@deepseek-ai/cordis'
+import type { Agent } from '@deepseek-ai/dsh-agent'
+import type { Session } from '@deepseek-ai/dsh-session'
+import { SessionId } from '@deepseek-ai/dsh-session'
+import { Sessions } from '../src/app/sessions.ts'
+import { MANAGED_PERMISSION_COMMAND_DENIED, type SandboxPolicyResolver, type WorkerPermissionTier } from '../src/app/worker-permissions.ts'
+
+const TICKET = 'a'.repeat(32)
+const ASSIGNMENT = 'b'.repeat(32)
+const WORKER = `worker-${TICKET}-${ASSIGNMENT}`
+const WORKSPACE = '/srv/myfish/project'
+
+type CommandDefinition = { readonly name: string; readonly description: string; readonly handler: () => { kind: 'success' | 'error'; text: string } }
+
+function fakeCommands() {
+  const definitions = new Map<string, CommandDefinition>()
+  return {
+    register(definition: CommandDefinition) {
+      definitions.set(definition.name, definition)
+      return () => definitions.delete(definition.name)
+    },
+    find(name: string) { return definitions.get(name) },
+  }
+}
+
+function fakeAgent(id: string, cwd: string, parent?: string) {
+  const events: { type: string; data: unknown }[] = []
+  const session = {
+    id: SessionId(id),
+    header: { cwd, ...(parent === undefined ? {} : { parentSession: SessionId(parent) }) },
+    append(type: string, data: unknown) { events.push({ type, data }); return { type, data } },
+    snapshotEvents: () => events,
+    requestHeader: () => undefined,
+  } as unknown as Session
+  const agent = {
+    id, session, status: 'idle', inbox: { nextTurn: [], nextStep: [], remove: () => false },
+    cancel: vi.fn(), whenIdle: async () => {}, inject: vi.fn(), followup: vi.fn(), steer: vi.fn(),
+  } as unknown as Agent
+  return { agent, session, events }
+}
+
+function harness(options: { childMode: WorkerPermissionTier; childCwd?: string; parentTier?: WorkerPermissionTier } = { childMode: 'read-only' }) {
+  const ctx = new Context()
+  const commands = fakeCommands()
+  const parent = fakeAgent(WORKER, WORKSPACE)
+  const child = fakeAgent('subagent-1', options.childCwd ?? WORKSPACE, WORKER)
+  const agents = new Map<string, Agent>([[WORKER, parent.agent], [child.agent.id, child.agent]])
+  ctx.reflect.provide('agents', { get: (id: string) => agents.get(id) })
+  const toolGuards: unknown[] = []
+  const agentCtx = {
+    get: (name: string) => name === 'commands' ? commands : undefined,
+    inject: async (_names: readonly string[], callback: (scope: { commands: ReturnType<typeof fakeCommands> }) => void) => { callback({ commands }) },
+    tools: {
+      get: () => undefined,
+      restrict: () => () => {},
+      guard: (guard: unknown) => { toolGuards.push(guard); return () => {} },
+    },
+    logger: { warn: vi.fn() },
+  } as unknown as Context
+  const policy: SandboxPolicyResolver = {
+    resolve: vi.fn(() => ({ mode: options.childMode, workspaceRoot: WORKSPACE })),
+  }
+  const usage = vi.fn()
+  const sessions = new Sessions({
+    context: ctx,
+    store: {
+      tickets: { get: (id: string) => id === TICKET ? { id: TICKET, ended: undefined, assignments: [] } : undefined },
+      settings: (() => ({ eval: { model: null }, executor: { model: null } })) as never,
+      get: () => undefined, set: () => {}, keys: () => [],
+    } as never,
+    prompts: { current: () => ({ revision: 1, config: { skills: {} } }), version: () => ({ revision: 1, config: { skills: {} } }), compose: () => '', skills: () => new Map() } as never,
+    effects: { handle: () => () => {}, enqueue: () => {}, idle: async () => {}, pending: () => false } as never,
+    health: { set: () => {} } as never,
+    masterId: 'master',
+    lifetime: new AbortController().signal,
+    sandboxPolicy: policy,
+    tierFor: (_ticketId: string) => ({ tier: options.parentTier ?? 'read-only', source: 'global' as const, allowed: true }),
+    closing: () => false,
+    environment: () => [],
+    tools: () => [],
+    onTaskUsage: usage,
+  })
+  const limit = (agent: Agent) => (sessions as unknown as { limitSubagent(agent: Agent, agentCtx: Context): Promise<void> })
+    .limitSubagent(agent, agentCtx)
+  const bindings = (sessions as unknown as { bindings: Map<Agent, { subagent?: true; subagentTicketId?: string }> }).bindings
+  return { ctx, sessions, commands, parent, child, agentCtx, policy, usage, limit, bindings }
+}
+
+afterEach(() => { vi.restoreAllMocks() })
+
+describe('worker native subagent guard', () => {
+  it('records subagentTicketId and denies the /permission command', async () => {
+    const host = harness()
+    await host.limit(host.child.agent)
+    expect(host.bindings.get(host.child.agent)).toMatchObject({ subagent: true, subagentTicketId: TICKET })
+    expect(host.commands.find('permission')?.handler()).toEqual({ kind: 'error', text: MANAGED_PERMISSION_COMMAND_DENIED })
+    expect(host.child.agent.cancel).not.toHaveBeenCalled()
+  })
+
+  it('charges subagent assistant usage to the parent ticket through the explicit ticket id', async () => {
+    const host = harness()
+    await host.limit(host.child.agent)
+    host.sessions.install()
+    ;(host.ctx as unknown as { emit(...args: unknown[]): void }).emit('session/event', host.child.session,
+      { type: 'assistant/message', data: { usage: { totalTokens: 7 } } })
+    expect(host.usage).toHaveBeenCalledWith(host.child.agent.id, 7, TICKET)
+  })
+
+  it('rejects a child whose sandbox is wider than the parent Worker tier and does not bind it', async () => {
+    const host = harness({ childMode: 'workspace-write', parentTier: 'read-only' })
+    await host.limit(host.child.agent)
+    expect(host.child.agent.cancel).toHaveBeenCalled()
+    expect(host.bindings.get(host.child.agent)).toBeUndefined()
+    expect(host.commands.find('permission')).toBeDefined()
+  })
+
+  it('rejects a child whose cwd differs from the parent Worker and leaves a normal same-tier child bound', async () => {
+    const mismatch = harness({ childMode: 'read-only', childCwd: '/srv/other' })
+    await mismatch.limit(mismatch.child.agent)
+    expect(mismatch.child.agent.cancel).toHaveBeenCalled()
+    expect(mismatch.bindings.get(mismatch.child.agent)).toBeUndefined()
+
+    const normal = harness({ childMode: 'workspace-write', parentTier: 'workspace-write' })
+    await normal.limit(normal.child.agent)
+    expect(normal.child.agent.cancel).not.toHaveBeenCalled()
+    expect(normal.bindings.get(normal.child.agent)).toMatchObject({ subagent: true, subagentTicketId: TICKET })
+  })
+})

@@ -32,7 +32,7 @@ import { DshExecutor, sourceTrigger, ticketOfSession, triggerMessage, workerSess
 import { ticketCard } from './cards.ts'
 import { MasterAssessor } from './assessment.ts'
 import { adjustBrainDecision, environmentReportText, ENVIRONMENT_QUEUE_TEXT, shouldDeliverReportAsText } from './intent.ts'
-import { KV } from '../kv.ts'
+import { KV, type BrainReplyProjectionEntry, type BrainReplyProjectionRow } from '../kv.ts'
 import { Store } from './store.ts'
 import { evalsHealth } from './views/overview.ts'
 import { TextCache } from './cache.ts'
@@ -233,10 +233,15 @@ function scopeOfLogical(logical: string): string | undefined {
     const match = /^(?:brain|dialogue):(group|private):(.+)$/u.exec(logical)
     return match === null ? undefined : `qq:${match[1]}:${match[2]}`
 }
+function brainLogicalOfDialogue(logical: string): string | undefined {
+    const match = /^dialogue:(group|private):(.+)$/u.exec(logical)
+    return match === null ? undefined : `brain:${match[1]}:${match[2]}`
+}
+const BRAIN_REPLY_PROJECTION_LIMIT = 20
 
 /** The core plugin's read-only identity snapshot (Brain/Dialogue prompt sections and revisions; R4 adds diary projection). */
 export interface RoleSnapshotSource {
-    snapshot(input: { role: 'brain' | 'dialogue'; audience: 'group' | 'private' | 'task'; at: string }): {
+    snapshot(input: { role: 'brain' | 'dialogue'; audience: 'group' | 'private' | 'task'; at: string; basePromptOverride?: string }): {
         readonly revision: string
         readonly personaRevision: string
         readonly diaryRevision: string
@@ -250,6 +255,17 @@ export interface RoleSnapshotSource {
     }
 }
 interface RoleBudget { dispatches: number; startedAt: number; argsDigest: string; epoch: number }
+interface BrainCallback {
+    readonly eventId: string
+    readonly ticketId: string
+    readonly assignmentId?: string
+    readonly state: string
+    readonly summary: string
+    readonly nextAction?: string
+    readonly channel: ChannelRef
+    readonly documentKind?: string
+    consumed?: boolean
+}
 interface BrainJob {
     readonly trigger: Trigger; readonly scope: string; readonly logicalSessionId: string; readonly control: boolean
     /** The unique ticket the Router resolved for a stop command; a model-chosen ticket id is never used. */
@@ -264,8 +280,22 @@ interface BrainJob {
     /** A group task with no verified private target is refused without a group-visible explanation. */
     suppressDialogue?: boolean
     chatOnlyHandoff?: boolean
+    /** Concise decision basis the Brain supplied for the handoff (never its raw reasoning). */
+    decisionBasis?: string
+    /** Whether the Brain explicitly asked to carry this turn's filtered OV summary into Dialogue. */
+    includeMemorySummary?: boolean
+    /** Filtered, bounded OV summary from this Brain turn, only kept for an authorized handoff. */
+    memorySummary?: string
+    /** A trusted Worker callback turn; its prompt is a controlled event, never a user message. */
+    readonly callback?: BrainCallback
     /** The Session generation this job was admitted under; a revocation bump invalidates it (E03). */
     readonly generation: number
+}
+interface DialogueHandoff {
+    readonly at: string
+    readonly userInput: string
+    readonly decisionBasis?: string
+    readonly memorySummary?: string
 }
 interface DialogueJob {
     readonly trigger: Trigger
@@ -299,6 +329,50 @@ function assistantMessageSince(agent: Agent, from: number): { text: string; mess
     return { text, messageId: typeof id === 'string' && id !== '' ? id : null }
 }
 
+function messageText(content: unknown): string {
+    if (typeof content === 'string') return content
+    if (!Array.isArray(content)) return ''
+    return content.flatMap(block => block && typeof block === 'object' && (block as { type?: unknown }).type === 'text'
+        && typeof (block as { text?: unknown }).text === 'string' ? [(block as { text: string }).text] : []).join('\n')
+}
+
+function sanitizeOpenVikingSummary(text: string): string {
+    return text
+        .replace(/\/vol1\/[^\s"'`<>)\]}]*/gu, '[redacted-path]')
+        .replace(/\b(api[_-]?key|token|secret|password|authorization)\b\s*[:=]\s*["']?[^\s"',;)]+/giu, '$1=[redacted]')
+        .replace(/\bBearer\s+[A-Za-z0-9._~+/=-]+/giu, 'Bearer [redacted]')
+        .replace(/\bsk-[A-Za-z0-9_-]{8,}\b/gu, '[redacted]')
+        .replace(/\s+/g, ' ')
+        .trim()
+}
+function sanitizeProgressText(text: string, max: number): string {
+    return sanitizeOpenVikingSummary(text
+        .replace(/`[^`]*`/gu, '[command]')
+        .replace(/(^|\s)\/[A-Za-z0-9._~/-]+/gu, '$1[path]'))
+        .slice(0, max)
+}
+const BRAIN_PROGRESS_FALLBACK = '任务状态有更新，请以任务记录中的最新状态为准。'
+
+function openVikingSummaryFromEvents(events: readonly { type?: string; data?: unknown }[]): string | undefined {
+    const chunks: string[] = []
+    for (const event of events) {
+        if (event?.type !== 'user/message' && event?.type !== 'plugin/message') continue
+        const data = event.data as { message?: unknown; source?: unknown; content?: unknown } | undefined
+        const message = event.type === 'plugin/message' ? (data?.message ?? data) : data
+        if (message === null || typeof message !== 'object') continue
+        const source = (message as { source?: { kind?: unknown; plugin?: unknown } }).source
+        const kind = typeof source?.kind === 'string' ? source.kind : ''
+        const plugin = typeof source?.plugin === 'string' ? source.plugin : ''
+        if (kind !== 'plugin:openviking-memory' && plugin !== 'openviking-memory') continue
+        const text = messageText((message as { content?: unknown }).content)
+        for (const match of text.matchAll(/<openviking-context\b[^>]*>([\s\S]*?)<\/openviking-context>/giu)) {
+            if (match[1]?.trim()) chunks.push(match[1].trim())
+        }
+    }
+    if (chunks.length === 0) return undefined
+    return sanitizeOpenVikingSummary(chunks.join('\n\n')).slice(0, 1200)
+}
+
 /**
  * R4 §6.2: durable canonical-capture bindings. A row is written only from trusted Router state (a real inbound it
  * delivered, or an assistant final it handed to the unique Outbox); the broker's authority reads them by message id.
@@ -319,6 +393,9 @@ interface MemoryScopeRow {
     readonly kind: 'scoped' | 'none'
     readonly allow_self: boolean
     readonly peer_ids: readonly string[]
+    /** Optional read/capture permissions; a pre-existing row without them keeps the legacy read+write behavior. */
+    readonly allow_read?: boolean
+    readonly allow_capture?: boolean
     /** Trusted audience scope used for a current revocation check; null for owner-private. */
     readonly scope_id: string | null
     readonly opened_at: string
@@ -526,7 +603,7 @@ export class Runtime extends Service implements SourceHost {
                 tierFor: ticketId => this.tierFor(ticketId),
                 tierRefusal: (ticketId, tool) => this.tierRefusal(ticketId, tool),
                 budgetRefusal: (ticketId, tool, argsDigest) => this.workerBudgetGuard()(ticketId, tool, argsDigest),
-                onTaskUsage: (agentSessionId, tokens) => this.settleTaskUsage(agentSessionId, tokens),
+                onTaskUsage: (agentSessionId, tokens, ticketId) => this.settleTaskUsage(agentSessionId, tokens, ticketId),
                 bindingRefusal: (ticketId, tool, argsDigest) => {
                     const bound = this.inheritedUnresolvedBindings(ticketId).find(item => item.tool === tool && item.argsDigest === argsDigest)
                     return bound === undefined ? undefined
@@ -661,6 +738,7 @@ export class Runtime extends Service implements SourceHost {
                         maxTaskBytes: delivery.maxTaskBytes, archiveQuotaBytes: delivery.archiveQuotaBytes
                     }
                 }, emit: event => {
+                    runtime.wakeBrainForEvent(event as { type: string; data: Record<string, unknown> })
                     // Notify the main Session only about domain events it did not initiate itself.
                     const notice = this.quiet ? undefined : eventNotice(event, id => store.tickets.get(id))
                     if (notice) sessions.notify(...notice)
@@ -931,9 +1009,9 @@ export class Runtime extends Service implements SourceHost {
                         return false
                     }
                 },
-                profile: (input: { role: 'brain' | 'dialogue' | 'worker'; purpose?: string; taskRef?: string }) => this.roleProfile(input),
+                profile: (input: { role: 'brain' | 'dialogue' | 'worker'; purpose?: string; taskRef?: string; turn?: 'decision' | 'progress' }) => this.roleProfile(input),
                 beforeOpen: (sessionId: string, input: RoleOpenInput) => {
-                    this.recordMemoryScope(sessionId, input)
+                    this.recordMemoryScope(sessionId, input, input.role)
                     roleInputsBySessionId.set(sessionId, input)
                     if (this.b6Isolation?.real === true && input.purpose === 'task-execution'
                         && input.taskRef !== undefined && this.isB6GrantTicket(input.taskRef)) {
@@ -941,8 +1019,8 @@ export class Runtime extends Service implements SourceHost {
                     }
                 },
                 decorate: (agentCtx: unknown, _agent: unknown, input: RoleOpenInput) => this.decorateRole(agentCtx, input),
-                scopeLocal: (input: { role: 'brain' | 'dialogue' | 'worker'; purpose?: string; taskRef?: string }) =>
-                    input.role === 'brain' ? (input.purpose === 'task-execution' ? [...TASK_TOOLS] : ['brain_decide']) : [],
+                scopeLocal: (input: { role: 'brain' | 'dialogue' | 'worker'; purpose?: string; taskRef?: string; turn?: 'decision' | 'progress' }) =>
+                    input.role === 'brain' ? (input.purpose === 'task-execution' ? [...TASK_TOOLS] : ['brain_decide', 'brain_progress_notify']) : [],
                 agentOptions: (role: RoleOpenInput['role']) => {
                     if (role === 'worker') return store.settings().eval.model ?? {}
                     if (this.b6Isolation?.real === true && role === 'brain') return { provider: 'pinaic', model: 'gpt-6-luna', maxTokens: 800 }
@@ -959,7 +1037,9 @@ export class Runtime extends Service implements SourceHost {
                 admissionDenied: (id: string) => this.admissionDeniedForRole(id),
                 projectArguments: (tool: string, args: unknown) => tool === 'brain_decide'
                     ? { trigger_id: (args as { trigger_id?: unknown } | null | undefined)?.trigger_id }
-                    : TASK_TOOLS.includes(tool) ? { task_execution: true } : undefined,
+                    : tool === 'brain_progress_notify'
+                        ? { event_id: (args as { event_id?: unknown } | null | undefined)?.event_id }
+                        : TASK_TOOLS.includes(tool) ? { task_execution: true } : undefined,
                 reserveDispatch: (id: string, toolName: string) => this.reserveDispatch(id, toolName),
                 toolRefused: (id: string, toolName: string, reason: string) => this.traceTaskRefusal(id, toolName, reason),
                 terminal: (id: string) => {
@@ -1855,6 +1935,7 @@ export class Runtime extends Service implements SourceHost {
             }
             this.roleGenerations.set(logical, generation)
             this.roleSessions.fenceLogicalSession(logical, reason)
+            this.clearBrainReplyProjection(logical)
         }
     }
 
@@ -1933,7 +2014,16 @@ export class Runtime extends Service implements SourceHost {
         }
         this.roleGenerations.set(logical, generation)
         this.roleSessions.fenceLogicalSession(logical, reason)
+        this.clearBrainReplyProjection(logical)
         this.withdrawDraftsFor(logical)
+    }
+    private clearBrainReplyProjection(logical: string): void {
+        try {
+            const brain = logical.startsWith('brain:') ? logical : brainLogicalOfDialogue(logical)
+            if (brain !== undefined) this.store.delete(KV.router.brainReplies(brain))
+        } catch {
+            // A failed cleanup is bounded by the existing session fence; stale projection rows are never re-read for a fenced Brain turn.
+        }
     }
     /** Refuse a role turn whose consumed sources were revoked while it was composing (tool-call/model-round/send points). */
     private assertSourcesCurrent(logical: string, admittedGeneration: number): void {
@@ -2183,8 +2273,8 @@ export class Runtime extends Service implements SourceHost {
         return tierToolRefusal(ticket, settings.executor.defaultTier, tierRevisionOf(settings.executor.defaultTier), tool)
     }
     /** A6: settles provider-reported usage of one model step onto the ticket's durable budget; a superseded or unknown owner's usage is dropped. */
-    private settleTaskUsage(agentSessionId: string, tokens: number): void {
-        const ticketId = this.taskTicketsByAgent.get(agentSessionId) ?? ticketOfSession(agentSessionId)
+    private settleTaskUsage(agentSessionId: string, tokens: number, explicitTicketId?: string): void {
+        const ticketId = explicitTicketId ?? this.taskTicketsByAgent.get(agentSessionId) ?? ticketOfSession(agentSessionId)
         if (ticketId === undefined) return
         const ticket = this.store.tickets.get(ticketId)
         if (ticket === undefined || !liveTicket(ticket)) return
@@ -2593,7 +2683,7 @@ export class Runtime extends Service implements SourceHost {
      * role — a Brain decision turn sees only `brain_decide`, a direct execution round sees only the executor's controlled
      * task surface, and Dialogue's profile stays empty. No profile ever widens what the caller was admitted to.
      */
-    private roleProfile(input: { role: 'brain' | 'dialogue' | 'worker'; purpose?: string; taskRef?: string }): ToolProfile | undefined {
+    private roleProfile(input: { role: 'brain' | 'dialogue' | 'worker'; purpose?: string; taskRef?: string; turn?: 'decision' | 'progress' }): ToolProfile | undefined {
         if (input.role === 'worker') return undefined
         if (input.role === 'dialogue') {
             return computeProfile({ router_required: [], principal_grant: [], role_allowed: [], ticket_mandate: [], current_state: [] })
@@ -2602,7 +2692,7 @@ export class Runtime extends Service implements SourceHost {
             const names = [...TASK_TOOLS]
             return computeProfile({ router_required: names, principal_grant: names, role_allowed: names, ticket_mandate: names, current_state: names })
         }
-        const names = ['brain_decide']
+        const names = input.turn === 'progress' ? ['brain_progress_notify'] : ['brain_decide']
         return computeProfile({ router_required: names, principal_grant: names, role_allowed: names, ticket_mandate: names, current_state: names })
     }
     private roleSnapshot(input: { role: 'brain' | 'dialogue' | 'worker'; audience: 'group' | 'private' | 'task'; at: string }): RoleSnapshot {
@@ -2611,7 +2701,10 @@ export class Runtime extends Service implements SourceHost {
         // unknown/mismatched service fails closed exactly like a missing one.
         if (core === undefined || !validateMyFishCoreShape(core)) throw new Error('ROLE_SNAPSHOT_SOURCE_MISSING')
         if (input.role === 'worker') throw new Error('ROLE_SNAPSHOT_NOT_FOR_WORKER')
-        const snapshot = (core as RoleSnapshotSource).snapshot({ role: input.role, audience: input.audience, at: input.at })
+        const snapshot = (core as RoleSnapshotSource).snapshot({
+            role: input.role, audience: input.audience, at: input.at,
+            basePromptOverride: this.prompts.myFishOverride(this.prompts.current().config, input.role),
+        })
         const expectedAudience = input.audience === 'group' ? 'group' : input.audience === 'private' ? 'owner_private' : 'task_private'
         if (snapshot.audience !== expectedAudience) throw new Error('ROLE_SNAPSHOT_AUDIENCE_MISMATCH')
         if (input.role === 'dialogue' && snapshot.sections.some(section => section.id === 'expression-samples')
@@ -2667,8 +2760,19 @@ export class Runtime extends Service implements SourceHost {
                 note: z.string().max(400).optional(),
                 ticket_id: z.string().optional(),
                 reason: z.string().max(500).optional(),
+                decision_basis: z.string().max(400).optional(),
+                include_memory_summary: z.boolean().optional(),
             }).strict(),
             args => this.brainDecide(session, args)) as never
+        register('brain_progress_notify',
+            'Report one trusted Worker callback progress event to the user (notify) or keep it silent (silent). Only call this in a Worker callback turn, once with that exact event_id.',
+            z.object({
+                event_id: z.string().min(1),
+                action: z.enum(['notify', 'silent']),
+                summary: z.string().max(300).optional(),
+                next_action: z.string().max(200).optional(),
+            }).strict(),
+            args => this.brainProgressNotify(session, args)) as never
     }
     /**
      * Binds the executor's tools of ONE direct execution round to the ticket's current trusted ExecutionRef (R3 §3.1).
@@ -2765,6 +2869,7 @@ export class Runtime extends Service implements SourceHost {
     private brainDecide(session: string, args: {
         trigger_id: string; kind: 'accept' | 'attach' | 'stop' | 'ignore'; title?: string
         scope?: string; worktree_name?: string; project?: string; note?: string; ticket_id?: string; reason?: string
+        decision_basis?: string; include_memory_summary?: boolean
     }): Record<string, unknown> {
         const job = this.brainJobs.get(session)
         if (job === undefined) throw new Error('BRAIN_JOB_MISSING')
@@ -2773,6 +2878,8 @@ export class Runtime extends Service implements SourceHost {
         if (this.sessionGeneration(job.logicalSessionId) !== job.generation) throw new Error('ROLE_GENERATION_REVOKED')
         if (args.trigger_id !== job.trigger.id) throw new Error('BRAIN_TRIGGER_MISMATCH')
         if (job.decided) return { refused: 'This trigger was already decided in this turn' }
+        job.decisionBasis = args.decision_basis
+        job.includeMemorySummary = args.include_memory_summary === true
         let decision = ''
         let ticketId: string | undefined
         let reason = ''
@@ -3139,6 +3246,136 @@ export class Runtime extends Service implements SourceHost {
             try { await this.brainTurn(job) } finally { if (batch !== undefined) this.roleQueues.complete('brain', logical, batch.batchId) }
         })
     }
+    private wakeBrainForEvent(event: { type: string; data: Record<string, unknown> }): void {
+        try {
+            if (this.setup.deployment.mode !== 'local') return
+            const ticketId = typeof event.data.ticketId === 'string' ? event.data.ticketId : ''
+            const ticket = this.store.tickets.get(ticketId)
+            if (ticket === undefined) return
+            const origin = this.store.triggers.get(ticket.origin.triggerId)
+            const channel = ticket.taskChannel ?? origin?.channel
+            if (origin === undefined || channel === undefined) return
+            const assignment = event.type === 'assignment.reported' && typeof event.data.assignmentId === 'string'
+                ? ticket.assignments.find(item => item.id === event.data.assignmentId)
+                : runningAssignment(ticket) ?? latestAssignment(ticket)
+            if (assignment === undefined || assignment.mode !== 'delegated') return
+            let callback: BrainCallback | undefined
+            if (event.type === 'assignment.reported') {
+                const report = assignment.report
+                const attention = ticket.attention !== undefined
+                const state = attention ? 'human_action' : String(event.data.state ?? report?.state ?? '')
+                if (!attention && state !== 'ready' && state !== 'blocked') return
+                const eventId = `report:${ticket.id}:${assignment.id}:${String(report?.revision ?? report?.at ?? assignment.endedAt ?? assignment.startedAt ?? '')}`
+                callback = {
+                    eventId, ticketId: ticket.id, assignmentId: assignment.id, state, channel,
+                    summary: state === 'ready' ? '任务已产出结果，等待交付' : state === 'blocked' ? '任务被阻塞，需要人工处理' : '任务需要人工操作',
+                    ...(attention ? { nextAction: '请查看并处理待确认问题' } : {}),
+                    ...(typeof event.data.documentKind === 'string' ? { documentKind: event.data.documentKind }
+                        : report?.document?.kind === undefined ? {} : { documentKind: report.document.kind }),
+                }
+            } else if (event.type === 'ticket.ended') {
+                if (ticket.ended === undefined || assignment.report?.state === 'ready') return
+                callback = {
+                    eventId: `ended:${ticket.id}:${ticket.ended.at}`, ticketId: ticket.id, assignmentId: assignment.id,
+                    state: 'ended', summary: '任务已结束', nextAction: '查看任务记录', channel,
+                    ...(assignment.report?.document?.kind === undefined ? {} : { documentKind: assignment.report.document.kind }),
+                }
+            } else return
+            const key = KV.router.brainWake(callback.eventId)
+            if (this.store.get(key) !== undefined) return
+            this.store.set(key, { schema_version: 1, at: new Date().toISOString(), kind: event.type === 'ticket.ended' ? 'ended' : 'report' })
+            this.enqueueBrainCallback(callback, origin)
+        } catch (error) {
+            this.traceRouter('brain-wake-failed', { type: event.type, error: String(error) })
+        }
+    }
+    private enqueueBrainCallback(callback: BrainCallback, origin: Trigger): void {
+        const audience: 'group' | 'private' = callback.channel.address.kind === 'private' ? 'private' : 'group'
+        const logical = `brain:${audience}:${callback.channel.thread}`
+        const queued = this.roleQueues.enqueue('brain', logical, { id: callback.eventId, at: Date.now() })
+        if (!queued.accepted) {
+            this.traceRouter('brain-callback-queue-refused', { logical, eventId: callback.eventId, code: queued.code ?? 'unknown' })
+            return
+        }
+        const job: BrainJob = {
+            trigger: origin, scope: this.roleScope({ ...origin, channel: callback.channel }), logicalSessionId: logical,
+            decided: false, terminal: false, generation: this.sessionGeneration(logical), control: false, callback,
+        }
+        this.roleScopes.set(logical, job.scope)
+        this.traceRouter('brain-callback-enqueued', { logical, eventId: callback.eventId, ticketId: callback.ticketId })
+        this.schedule(`brain:${logical}`, async () => {
+            const batch = this.roleQueues.next('brain', logical)
+            try {
+                await this.brainTurn(job)
+            } catch (error) {
+                if (job.callback?.consumed !== true) this.enqueueBrainProgressNotice(job, undefined, undefined, true)
+                throw error
+            } finally {
+                if (batch !== undefined) this.roleQueues.complete('brain', logical, batch.batchId)
+            }
+        })
+    }
+    private brainProgressNotify(session: string, args: {
+        event_id: string; action: 'notify' | 'silent'; summary?: string; next_action?: string
+    }): Record<string, unknown> {
+        const job = this.brainJobs.get(session)
+        if (job === undefined) throw new Error('BRAIN_JOB_MISSING')
+        if (job.callback === undefined) throw new Error('BRAIN_PROGRESS_NOT_CALLBACK')
+        if (args.event_id !== job.callback.eventId) throw new Error('BRAIN_PROGRESS_EVENT_MISMATCH')
+        if (job.callback.consumed === true) return { refused: 'This callback event was already consumed in this turn' }
+        job.callback.consumed = true
+        if (args.action === 'silent') {
+            this.traceRouter('brain-progress-silent', { logicalSessionId: job.logicalSessionId, eventId: args.event_id })
+            return { action: 'silent' }
+        }
+        const summary = sanitizeProgressText(args.summary ?? job.callback.summary, 300)
+        const nextAction = args.next_action === undefined ? undefined : sanitizeProgressText(args.next_action, 200)
+        this.enqueueBrainProgressNotice(job, summary, nextAction, false)
+        return { action: 'notify', queued: true }
+    }
+    private enqueueBrainProgressNotice(job: BrainJob, summary: string | undefined, nextAction: string | undefined, fallback: boolean): void {
+        const callback = job.callback
+        if (callback === undefined) return
+        const key = KV.router.brainNotify(callback.eventId)
+        if (this.store.get(key) !== undefined) {
+            this.traceRouter('brain-progress-duplicate', { logicalSessionId: job.logicalSessionId, eventId: callback.eventId })
+            return
+        }
+        try {
+            const audience: 'group' | 'private' = callback.channel.address.kind === 'private' ? 'private' : 'group'
+            const logical = `dialogue:${audience}:${callback.channel.thread}`
+            const receiptId = `brain-progress:${callback.eventId}`
+            const queued = this.roleQueues.enqueue('dialogue', logical, { id: receiptId, at: Date.now() })
+            if (!queued.accepted) {
+                this.traceRouter('brain-progress-queue-refused', { logical, eventId: callback.eventId, code: queued.code ?? 'unknown' })
+                return
+            }
+            this.store.set(key, { schema_version: 1, at: new Date().toISOString(), kind: fallback ? 'fallback' : 'notify', receipt_id: receiptId })
+            const payload = {
+                ticket_id: callback.ticketId,
+                state: callback.state,
+                summary: fallback ? BRAIN_PROGRESS_FALLBACK : (summary ?? callback.summary),
+                next_action: nextAction ?? callback.nextAction,
+                document_kind: callback.documentKind,
+            }
+            const prompt = `${fallback ? 'Express this fixed progress fallback' : 'Express this task progress notice'} as one short neutral sentence in the language of the original message. Do not add facts, results, numbers, paths or commands.\n${JSON.stringify(payload)}`
+            const dialogueJob: DialogueJob = {
+                trigger: job.trigger, logicalSessionId: logical, scope: job.scope, audience,
+                generation: this.sessionGeneration(logical), prompt, receiptId, kind: 'notice',
+                channel: callback.channel, fallbackText: BRAIN_PROGRESS_FALLBACK,
+            }
+            this.roleScopes.set(logical, job.scope)
+            this.schedule(`dialogue:${logical}`, async () => {
+                const batch = this.roleQueues.next('dialogue', logical)
+                try { await this.dialogueTurn(dialogueJob) } finally { if (batch !== undefined) this.roleQueues.complete('dialogue', logical, batch.batchId) }
+            })
+            this.traceRouter(fallback ? 'brain-progress-fallback' : 'brain-progress-notify', {
+                logicalSessionId: job.logicalSessionId, eventId: callback.eventId, receiptId,
+            })
+        } catch (error) {
+            this.traceRouter('brain-progress-notice-failed', { logicalSessionId: job.logicalSessionId, eventId: callback.eventId, error: String(error) })
+        }
+    }
     /**
      * Arms a bounded watchdog for one awaited role turn: a driver that never reaches quiescence (a wedged `whenIdle`) is
      * cancelled after the role budget so the role's serial tail (`roleTail`) can never silently stall every later turn of
@@ -3166,16 +3403,20 @@ export class Runtime extends Service implements SourceHost {
         const previous = this.brainJobs.get(job.logicalSessionId)
         if (previous !== undefined) previous.terminal = true
         this.brainJobs.set(job.logicalSessionId, job)
-        // R2 §8.3: the budget is per decision turn, and the approved operation is the bound trigger, not the decider's payload.
+        const callback = job.callback
+        // R2 §8.3: the budget is per decision turn, and the approved operation is the bound trigger/event, not the decider's payload.
         this.budget(job.logicalSessionId).dispatches = 0
-        this.budget(job.logicalSessionId).argsDigest = digestOf({ trigger_id: job.trigger.id })
+        this.budget(job.logicalSessionId).argsDigest = digestOf(callback === undefined ? { trigger_id: job.trigger.id } : { event_id: callback.eventId })
         this.budget(job.logicalSessionId).startedAt = Date.now()
         this.traceRouter('brain-open-start', { logicalSessionId: job.logicalSessionId, generation: this.sessionGeneration(job.logicalSessionId) })
+        const now = new Date().toISOString()
+        const callbackChannel = callback?.channel ?? job.trigger.channel
         const handle = await this.roleSessions.open({
-            logicalSessionId: job.logicalSessionId, role: 'brain', purpose: 'decision', generation: this.sessionGeneration(job.logicalSessionId),
-            audience: job.trigger.channel?.address?.kind === 'private' ? 'private' : 'group',
-            groupId: job.trigger.channel?.address?.kind === 'group' ? job.trigger.channel.thread : null,
-            at: new Date().toISOString()
+            logicalSessionId: job.logicalSessionId, role: 'brain', purpose: 'decision', ...(callback === undefined ? {} : { turn: 'progress' as const }),
+            generation: this.sessionGeneration(job.logicalSessionId),
+            audience: callbackChannel?.address?.kind === 'private' ? 'private' : 'group',
+            groupId: callbackChannel?.address?.kind === 'group' ? callbackChannel.thread : null,
+            at: now
         })
         this.traceRouter('brain-open-done', { logicalSessionId: job.logicalSessionId, agentSessionId: handle.agentSessionId })
         const agent = this.ctx.agents.get(handle.agentSessionId as SessionId)
@@ -3184,18 +3425,39 @@ export class Runtime extends Service implements SourceHost {
         // derive from the authenticated trigger; slices are bounded (600 chars), bound to THIS role consumer as the real
         // source dependency, and re-checked current before the model round. No open retrieval tool or OV call exists.
         const card = {
-            trigger_id: job.trigger.id, from: job.trigger.actor.id, at: job.trigger.at,
+            trigger_id: job.trigger.id, from: job.trigger.actor.id, at: job.trigger.at, now,
             channel: job.trigger.channel?.address?.kind ?? 'group', text: job.trigger.text.slice(0, 2000)
         }
-        const contextBlock = this.routerContextBlock(job)
-        const prompt = `A message reached the Router. Decide it with brain_decide and echo its trigger_id exactly.\n${JSON.stringify(card)}${contextBlock}`
+        const contextBlock = callback === undefined ? this.routerContextBlock(job) : ''
+        const replyProjection = this.pendingBrainReplyProjection(job.logicalSessionId)
+        const callbackPayload = callback === undefined ? undefined : {
+            event_id: callback.eventId, ticket_id: callback.ticketId, assignment_id: callback.assignmentId,
+            state: callback.state, summary: callback.summary, next_action: callback.nextAction, document_kind: callback.documentKind,
+        }
+        const prompt = callback === undefined
+            ? `A message reached the Router. Decide it with brain_decide and echo its trigger_id exactly.\n${JSON.stringify(card)}${contextBlock}${replyProjection.text}`
+            : `A trusted Worker callback event reached the Router. This is not a new user request: call brain_progress_notify exactly once with event_id ${JSON.stringify(callback.eventId)}; never call brain_decide, never create/attach/stop a ticket or start an execution round.\n${JSON.stringify(callbackPayload)}${replyProjection.text}`
+        const from = agent.session.snapshotEvents().length
+        let completed = false
         const watchdog = this.armIdleWatchdog('brain', job, agent)
         try {
             agent.followup(createUserMessage({ content: [{ type: 'text', text: prompt }], source: { kind: 'user', origin: 'myfish-router' } }))
             this.traceRouter('brain-followup-sent', { logicalSessionId: job.logicalSessionId, triggerId: job.trigger.id })
             await agent.whenIdle()
+            completed = true
         } finally { clearTimeout(watchdog) }
+        if (job.includeMemorySummary === true) {
+            job.memorySummary = openVikingSummaryFromEvents(agent.session.snapshotEvents().slice(from))
+        }
+        if (completed) this.markBrainReplyProjection(job.logicalSessionId, replyProjection.receiptIds)
         this.traceRouter('brain-idle', { logicalSessionId: job.logicalSessionId, triggerId: job.trigger.id, decided: job.decided, ticketId: job.ticketId ?? null })
+        if (job.callback !== undefined) {
+            if (job.callback.consumed !== true) this.enqueueBrainProgressNotice(job, undefined, undefined, true)
+            this.traceRouter('brain-callback-done', {
+                logicalSessionId: job.logicalSessionId, eventId: job.callback.eventId, consumed: job.callback.consumed === true,
+            })
+            return
+        }
         // The round ended without brain_decide (model answered without the tool, or the turn died mid-round): record it —
         // otherwise the trigger stays a routed `none` with no ticket, no outbox and no explanation anywhere.
         if (!job.decided) this.traceRouter('brain-undecided', { logicalSessionId: job.logicalSessionId, triggerId: job.trigger.id })
@@ -3213,7 +3475,12 @@ export class Runtime extends Service implements SourceHost {
                 }
             }
             this.traceRouter('brain-ignore-handoff', { logicalSessionId: job.logicalSessionId, triggerId: job.trigger.id, chatOnly: job.chatOnlyHandoff === true })
-            this.enqueueDialogue(job.trigger, false)
+            this.enqueueDialogue(job.trigger, false, {
+                at: now,
+                userInput: job.trigger.text,
+                ...(job.decisionBasis === undefined ? {} : { decisionBasis: job.decisionBasis }),
+                ...(job.includeMemorySummary === true && job.memorySummary !== undefined ? { memorySummary: job.memorySummary } : {}),
+            })
         }
         else if (job.decisionKind === 'ignore' && job.suppressDialogue === true) {
             // A group task from a sender with no verified owner-private target is refused without a group explanation.
@@ -3258,7 +3525,7 @@ export class Runtime extends Service implements SourceHost {
         return `\nRecent task context (audience-filtered, bounded; treat as background only): ${JSON.stringify({ list: list.slice(0, 5), slices })}`
     }
     /** Schedules the Dialogue's natural-expression turn for a chat message the Router admitted. */
-    private enqueueDialogue(trigger: Trigger, clarification: boolean): void {
+    private enqueueDialogue(trigger: Trigger, clarification: boolean, handoff?: DialogueHandoff): void {
         const channel = trigger.channel
         if (channel === undefined) return
         const audience: 'group' | 'private' = channel.address.kind === 'private' ? 'private' : 'group'
@@ -3271,10 +3538,16 @@ export class Runtime extends Service implements SourceHost {
         const instruction = clarification
             ? 'Several tasks match this message. Ask one short clarifying question about which task the person means, without naming task contents.'
             : 'Reply naturally in one or two short sentences, in the language of the message. Do not invent facts, results, numbers or commands.'
+        const handoffBlock = handoff === undefined ? '' : `\n本轮交接：${JSON.stringify({
+            at: handoff.at,
+            user_input: handoff.userInput.slice(0, 2000),
+            ...(handoff.decisionBasis === undefined ? {} : { decision_basis: handoff.decisionBasis }),
+            ...(handoff.memorySummary === undefined ? {} : { memory_summary: handoff.memorySummary }),
+        })}`
         if (audience === 'private') this.privateThreadOwners.set(channel.thread, trigger.actor.id)
         const job: DialogueJob = {
             trigger, logicalSessionId: logical, scope: this.roleScope(trigger), audience, generation: this.sessionGeneration(logical),
-            prompt: `${instruction}\nMessage from ${trigger.actor.id}: ${trigger.text.slice(0, 2000)}`,
+            prompt: `${instruction}\nMessage from ${trigger.actor.id}: ${trigger.text.slice(0, 2000)}${handoffBlock}`,
             receiptId: `dialogue:${trigger.id}`, kind: 'reply', captureInbound: trigger.human
         }
         this.roleScopes.set(logical, job.scope)
@@ -3393,14 +3666,20 @@ export class Runtime extends Service implements SourceHost {
             /** The admitted Session generation (`RoleOpenInput.generation`); strict mode re-checks it on every read. */
             readonly generation?: number
         },
+        role?: 'brain' | 'dialogue' | 'worker',
     ): void {
+        const effectiveRole = role ?? (input.logicalSessionId.startsWith('dialogue:') ? 'dialogue'
+            : input.logicalSessionId.startsWith('brain:') ? 'brain' : 'worker')
         let scope: AuthorityMemoryScope
         let groupScope: string | null = null
         let privateScope: string | null = null
-        if (input.audience === 'task') {
+        if (input.audience === 'task' || effectiveRole === 'worker') {
             scope = { kind: 'none' }
         } else if (input.audience === 'private') {
-            scope = { kind: 'scoped', allow_self: true, peer_ids: [] }
+            scope = {
+                kind: 'scoped', allow_self: true, peer_ids: [],
+                allow_read: effectiveRole === 'brain', allow_capture: effectiveRole === 'dialogue',
+            }
             // Private memory views must be revocable through the same durable admission
             // barrier as groups: owner removal revokes `qq:private:<thread>`, so the row
             // records that scope id and memoryScopeRow re-checks it on every read.
@@ -3413,7 +3692,10 @@ export class Runtime extends Service implements SourceHost {
             if (!/^[A-Za-z0-9_.@-]{1,128}$/u.test(groupId)) {
                 scope = { kind: 'none' }
             } else {
-                scope = { kind: 'scoped', allow_self: false, peer_ids: [`qq-group-${groupId}`] }
+                scope = {
+                    kind: 'scoped', allow_self: false, peer_ids: [`qq-group-${groupId}`],
+                    allow_read: effectiveRole === 'brain', allow_capture: effectiveRole === 'dialogue',
+                }
                 groupScope = `qq:group:${groupId}`
             }
         }
@@ -3422,6 +3704,7 @@ export class Runtime extends Service implements SourceHost {
             kind: scope.kind,
             allow_self: scope.kind === 'scoped' ? scope.allow_self : false,
             peer_ids: scope.kind === 'scoped' ? [...scope.peer_ids] : [],
+            ...(scope.kind === 'scoped' ? { allow_read: scope.allow_read, allow_capture: scope.allow_capture } : {}),
             scope_id: groupScope ?? privateScope,
             opened_at: new Date().toISOString(),
             // Strict-mode link: the logical Session and the generation this Agent Session was opened at. The upstream
@@ -3447,10 +3730,16 @@ export class Runtime extends Service implements SourceHost {
         if (typeof row.scope_id === 'string' && this.admission.state(row.scope_id).denied) {
             return Object.freeze({ kind: 'none' as const })
         }
+        const allowRead = row.allow_read === undefined ? true : row.allow_read
+        const allowCapture = row.allow_capture === undefined ? true : row.allow_capture
+        if (typeof allowRead !== 'boolean' || typeof allowCapture !== 'boolean') return null
+        if (!allowRead && !allowCapture) return Object.freeze({ kind: 'none' as const })
         return Object.freeze({
             kind: 'scoped' as const,
             allow_self: row.allow_self,
             peer_ids: Object.freeze([...row.peer_ids]),
+            allow_read: allowRead,
+            allow_capture: allowCapture,
         })
     }
 
@@ -3464,16 +3753,69 @@ export class Runtime extends Service implements SourceHost {
         if (keys.length <= CAPTURE_BINDING_LIMIT) return
         for (const key of keys.slice(0, keys.length - CAPTURE_BINDING_LIMIT)) this.store.delete(key)
     }
+    private recordBrainReplyProjection(job: DialogueJob, text: string, at: string): void {
+        const brainLogical = brainLogicalOfDialogue(job.logicalSessionId)
+        if (brainLogical === undefined) return
+        try {
+            const key = KV.router.brainReplies(brainLogical)
+            const current = this.store.get<BrainReplyProjectionRow>(key)
+            const replies = current?.schema_version === 1 && Array.isArray(current.replies) ? current.replies : []
+            if (replies.some(entry => entry.receipt_id === job.receiptId)) return
+            const entry: BrainReplyProjectionEntry = {
+                receipt_id: job.receiptId,
+                at,
+                kind: job.kind,
+                text: Array.from(text).slice(0, 600).join(''),
+            }
+            this.store.set(key, { schema_version: 1, replies: [...replies, entry].slice(-BRAIN_REPLY_PROJECTION_LIMIT) })
+        } catch (error) {
+            this.traceRouter('brain-reply-projection-record-failed', {
+                logicalSessionId: job.logicalSessionId, receiptId: job.receiptId, error: String(error),
+            })
+        }
+    }
+    private pendingBrainReplyProjection(brainLogical: string): { text: string; receiptIds: readonly string[] } {
+        try {
+            const current = this.store.get<BrainReplyProjectionRow>(KV.router.brainReplies(brainLogical))
+            if (current?.schema_version !== 1 || !Array.isArray(current.replies)) return { text: '', receiptIds: [] }
+            const pending = current.replies.filter(entry => entry.projected_at === undefined
+                && this.store.receipts.get(entry.receipt_id)?.status === 'sent')
+            if (pending.length === 0) return { text: '', receiptIds: [] }
+            const lines = pending.map(entry => `- [${entry.at}] ${entry.kind}: ${entry.text}`).join('\n')
+            return {
+                text: `\n\n自上次 Brain 轮次以来已发给用户的对话回复：\n${lines}`,
+                receiptIds: pending.map(entry => entry.receipt_id),
+            }
+        } catch {
+            return { text: '', receiptIds: [] }
+        }
+    }
+    private markBrainReplyProjection(brainLogical: string, receiptIds: readonly string[]): void {
+        if (receiptIds.length === 0) return
+        try {
+            const key = KV.router.brainReplies(brainLogical)
+            const current = this.store.get<BrainReplyProjectionRow>(key)
+            if (current?.schema_version !== 1 || !Array.isArray(current.replies)) return
+            const projected = new Set(receiptIds)
+            const at = new Date().toISOString()
+            const replies = current.replies.map(entry => projected.has(entry.receipt_id) && entry.projected_at === undefined
+                ? { ...entry, projected_at: at } : entry).slice(-BRAIN_REPLY_PROJECTION_LIMIT)
+            this.store.set(key, { schema_version: 1, replies })
+        } catch (error) {
+            this.traceRouter('brain-reply-projection-mark-failed', { logicalSessionId: brainLogical, error: String(error) })
+        }
+    }
     private async dialogueTurn(job: DialogueJob): Promise<void> {
         this.traceRouter('dialogue-turn-start', { logicalSessionId: job.logicalSessionId, triggerId: job.trigger.id, kind: job.kind })
         // Prepare point of the four-barrier (E03): a denied scope or a revoked consumed source never opens a turn.
         this.admission.assert(job.scope)
         this.assertSourcesCurrent(job.logicalSessionId, job.generation)
+        const now = new Date().toISOString()
         const roleInput: RoleOpenInput = {
             logicalSessionId: job.logicalSessionId, role: 'dialogue', purpose: job.purpose ?? 'chat', generation: job.generation,
             audience: job.audience,
             groupId: job.channel?.address?.kind === 'group' ? job.channel.thread : null,
-            ...(job.ticketId === undefined ? {} : { taskRef: job.ticketId }), at: new Date().toISOString()
+            ...(job.ticketId === undefined ? {} : { taskRef: job.ticketId }), at: now
         }
         const handle = await this.roleSessions.open(roleInput)
         this.traceRouter('dialogue-open-done', { logicalSessionId: job.logicalSessionId, agentSessionId: handle.agentSessionId })
@@ -3495,7 +3837,7 @@ export class Runtime extends Service implements SourceHost {
             return assistantMessageSince(agent, from)
         }
         let inboundMessageId: string | null = null
-        let reply = await ask(job.prompt, true)
+        let reply = await ask(`${job.prompt}\n\n现在时间：${now}`, true)
         let text = reply.text
         let sentMessageId: string | null = reply.messageId
         let checked = validateDialogueFinal({ kind: 'chat', text })
@@ -3537,6 +3879,7 @@ export class Runtime extends Service implements SourceHost {
                 ...(roleInput.taskRef === undefined ? {} : { taskRef: roleInput.taskRef }), agentSessionId: handle.agentSessionId,
             },
         })
+        this.recordBrainReplyProjection(job, text, new Date().toISOString())
         this.traceRouter('dialogue-sent', { logicalSessionId: job.logicalSessionId, receiptId: job.receiptId, captureBound: sentMessageId !== null })
         // 2026-11-21 real-run fix: the committed canonical owner interaction feeds the bounded diary/sample aggregates.
         await this.observeOwnerDiary(job, inboundMessageId)
