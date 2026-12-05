@@ -71,7 +71,7 @@ describe('R2 product Runtime composition', () => {
   })
 
   it('expresses an admitted chat message through the Dialogue role, and only through the Outbox', async () => {
-    h.runtime.setCoreSource(() => ({ revision: 'stub-core', snapshot: () => snapshot, management: { parse: () => ({ ok: false as const, code: 'NOT_A_COMMAND' }), execute: async () => ({ ok: false as const, code: 'NOT_A_COMMAND' }) } }))
+    h.runtime.setCoreSource(() => ({ revision: 'stub-core', snapshot: roleCore, management: { parse: () => ({ ok: false as const, code: 'NOT_A_COMMAND' }), execute: async () => ({ ok: false as const, code: 'NOT_A_COMMAND' }) } }))
     const trigger = feishu('21', '@bot 你好')
     h.runtime.receive(trigger)
     h.runtime.afterReceive(trigger, { action: 'dialogue', reason: 'chat', ticketId: null, needsClarification: false })
@@ -140,6 +140,39 @@ describe('R2 product Runtime composition', () => {
       generation: 1, audience: 'task', taskRef: decision.ticketId!, at: '2026-12-03T12:10:00.000Z' })
     expect(h.createdOptions.get(task.agentSessionId)?.agentOptions)
       .toEqual({ provider: 'brain-provider', model: 'brain-model', reasoningEffort: 'high' })
+  })
+
+  it('uses dialogueModel for Dialogue only while Brain keeps its configured route and shared Eval is unchanged', async () => {
+    await h.stop()
+    h = await startRuntime(undefined, {
+      brainModel: { provider: 'brain-provider', model: 'brain-model', reasoningEffort: 'high' },
+      dialogueModel: { provider: 'dialogue-provider', model: 'dialogue-model', reasoningEffort: 'low' },
+    })
+    setRoleCore(h)
+    const settings = h.runtime.store.settings()
+    h.runtime.store.saveSettings({ ...settings, eval: { ...settings.eval,
+      model: { provider: 'eval-provider', model: 'eval-model', reasoningEffort: 'medium' } } })
+
+    const brain = await h.runtime.roleSessions.open({ logicalSessionId: 'brain:dialogue-model-route', role: 'brain', purpose: 'decision',
+      generation: 1, audience: 'group', at: '2026-12-04T00:10:00.000Z' })
+    const dialogue = await h.runtime.roleSessions.open({ logicalSessionId: 'dialogue:dialogue-model-route', role: 'dialogue', purpose: 'chat',
+      generation: 1, audience: 'group', at: '2026-12-04T00:10:00.000Z' })
+    expect(h.createdOptions.get(brain.agentSessionId)?.agentOptions)
+      .toEqual({ provider: 'brain-provider', model: 'brain-model', reasoningEffort: 'high' })
+    expect(h.createdOptions.get(dialogue.agentSessionId)?.agentOptions)
+      .toEqual({ provider: 'dialogue-provider', model: 'dialogue-model', reasoningEffort: 'low' })
+    expect(h.runtime.store.settings().eval.model).toEqual({ provider: 'eval-provider', model: 'eval-model', reasoningEffort: 'medium' })
+  })
+
+  it('fails closed instead of falling back when dialogueModel is populated but partial', async () => {
+    await h.stop()
+    h = await startRuntime(undefined, { dialogueModel: { provider: 'dialogue-provider' } as never })
+    setRoleCore(h)
+    await expect(h.runtime.roleSessions.open({ logicalSessionId: 'dialogue:partial-route', role: 'dialogue', purpose: 'chat',
+      generation: 1, audience: 'group', at: '2026-12-04T00:10:00.000Z' }))
+      .rejects.toThrow('ROLE_MODEL_ROUTE_UNAVAILABLE:dialogueModel:provider-model')
+    expect(roleSessions()).toHaveLength(0)
+    expect([...h.createdOptions.keys()].filter(id => id.startsWith('role-'))).toHaveLength(0)
   })
 
   it('keeps Brain and Dialogue on the shared Eval route when brainModel is absent', async () => {
@@ -217,7 +250,7 @@ describe('R2 product Runtime composition', () => {
   })
 
   it('acknowledges a group task through Dialogue, into the owner private channel, bound to its Assignment', async () => {
-    h.runtime.setCoreSource(() => ({ revision: 'stub-core', snapshot: () => snapshot, management: { parse: () => ({ ok: false as const, code: 'NOT_A_COMMAND' }), execute: async () => ({ ok: false as const, code: 'NOT_A_COMMAND' }) } }))
+    h.runtime.setCoreSource(() => ({ revision: 'stub-core', snapshot: roleCore, management: { parse: () => ({ ok: false as const, code: 'NOT_A_COMMAND' }), execute: async () => ({ ok: false as const, code: 'NOT_A_COMMAND' }) } }))
     allowQqOwner()
     const trigger = qqGroup()
     h.runtime.receive(trigger)
@@ -332,7 +365,7 @@ describe('R2 product Runtime composition', () => {
   })
 
   it('[B04-POS-01] a PR terminal notice is expressed by Dialogue into the owner-private channel with the fixed text only as mouth-failure fallback', async () => {
-    h.runtime.setCoreSource(() => ({ revision: 'stub-core', snapshot: () => snapshot, management: { parse: () => ({ ok: false as const, code: 'NOT_A_COMMAND' }), execute: async () => ({ ok: false as const, code: 'NOT_A_COMMAND' }) } }))
+    h.runtime.setCoreSource(() => ({ revision: 'stub-core', snapshot: roleCore, management: { parse: () => ({ ok: false as const, code: 'NOT_A_COMMAND' }), execute: async () => ({ ok: false as const, code: 'NOT_A_COMMAND' }) } }))
     allowQqOwner()
     const accepted = await h.acceptedTicket(qqGroup({ id: 'qq-event-pr-terminal' }))
     const ticket = accepted.ticket
@@ -372,7 +405,7 @@ describe('R2 product Runtime composition', () => {
   })
 
   it('[E03-POS-01] the Brain turn consumes the audience-filtered SessionIndex with bounded slices bound as source dependencies', async () => {
-    h.runtime.setCoreSource(() => ({ revision: 'stub-core', snapshot: () => snapshot, management: { parse: () => ({ ok: false as const, code: 'NOT_A_COMMAND' }), execute: async () => ({ ok: false as const, code: 'NOT_A_COMMAND' }) } }))
+    h.runtime.setCoreSource(() => ({ revision: 'stub-core', snapshot: roleCore, management: { parse: () => ({ ok: false as const, code: 'NOT_A_COMMAND' }), execute: async () => ({ ok: false as const, code: 'NOT_A_COMMAND' }) } }))
     allowQqOwner()
     // Two group entries in DIFFERENT groups and one private entry of the same owner.
     h.runtime.sessionIndex.add({ id: 'ticket:other-group', owner: 'owner-1', audience: 'group', groupId: 'qq:group:30002', topic: '别的群任务', at: '2026-11-12T09:00:00.000Z', revision: 'r1', generation: 1, text: 'other group content'.repeat(40) })
@@ -393,7 +426,7 @@ describe('R2 product Runtime composition', () => {
   })
 
   it('[E03-NEG-01] revokeSourceScope denies durably first, swaps the Session generation, withdraws drafts and tears the projection down', async () => {
-    h.runtime.setCoreSource(() => ({ revision: 'stub-core', snapshot: () => snapshot, management: { parse: () => ({ ok: false as const, code: 'NOT_A_COMMAND' }), execute: async () => ({ ok: false as const, code: 'NOT_A_COMMAND' }) } }))
+    h.runtime.setCoreSource(() => ({ revision: 'stub-core', snapshot: roleCore, management: { parse: () => ({ ok: false as const, code: 'NOT_A_COMMAND' }), execute: async () => ({ ok: false as const, code: 'NOT_A_COMMAND' }) } }))
     allowQqOwner()
     const trigger = qqGroup({ id: 'qq-event-revoke' })
     h.runtime.receive(trigger)
@@ -415,7 +448,7 @@ describe('R2 product Runtime composition', () => {
   })
 
   it('[E03-POS-02] ending a ticket revokes its exact source for every real consumer, persists the tombstone/watermark and withdraws the unsent draft', async () => {
-    h.runtime.setCoreSource(() => ({ revision: 'stub-core', snapshot: () => snapshot, management: { parse: () => ({ ok: false as const, code: 'NOT_A_COMMAND' }), execute: async () => ({ ok: false as const, code: 'NOT_A_COMMAND' }) } }))
+    h.runtime.setCoreSource(() => ({ revision: 'stub-core', snapshot: roleCore, management: { parse: () => ({ ok: false as const, code: 'NOT_A_COMMAND' }), execute: async () => ({ ok: false as const, code: 'NOT_A_COMMAND' }) } }))
     allowQqOwner()
     const trigger = qqGroup({ id: 'qq-event-e03-source-end' })
     h.runtime.receive(trigger)
@@ -448,7 +481,7 @@ describe('R2 product Runtime composition', () => {
   })
 
   it('[E03-NEG-02] a trusted policy snapshot that drops a group is revoked from the production tick, including other Sessions and current-policy filtering', async () => {
-    h.runtime.setCoreSource(() => ({ revision: 'stub-core', snapshot: () => snapshot, management: { parse: () => ({ ok: false as const, code: 'NOT_A_COMMAND' }), execute: async () => ({ ok: false as const, code: 'NOT_A_COMMAND' }) } }))
+    h.runtime.setCoreSource(() => ({ revision: 'stub-core', snapshot: roleCore, management: { parse: () => ({ ok: false as const, code: 'NOT_A_COMMAND' }), execute: async () => ({ ok: false as const, code: 'NOT_A_COMMAND' }) } }))
     const policy = { owner_ids: ['owner-1'], allowed_groups: ['20001'] }
     h.runtime.setChannelPolicySource(() => policy)
     expect(h.runtime.observeChannelPolicy().revoked).toEqual([])
@@ -557,7 +590,7 @@ describe('R2 product Runtime composition', () => {
   })
 
   it('[R2-3] rechecks the conversation admission scope on every role call', async () => {
-    h.runtime.setCoreSource(() => ({ revision: 'stub-core', snapshot: () => snapshot, management: { parse: () => ({ ok: false as const, code: 'NOT_A_COMMAND' }), execute: async () => ({ ok: false as const, code: 'NOT_A_COMMAND' }) } }))
+    h.runtime.setCoreSource(() => ({ revision: 'stub-core', snapshot: roleCore, management: { parse: () => ({ ok: false as const, code: 'NOT_A_COMMAND' }), execute: async () => ({ ok: false as const, code: 'NOT_A_COMMAND' }) } }))
     const trigger = qqGroup({ id: 'qq-event-admission', threads: [{ source: 'qq', id: '20001' }],
       channel: { source: 'qq', thread: '20001', address: { conversation_id: '20001', kind: 'group' } } })
     h.runtime.receive(trigger)

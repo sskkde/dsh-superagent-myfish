@@ -146,7 +146,7 @@ function hasExactObjectKeys(value: unknown, keys: readonly string[]): value is R
 
 interface HostDefaultModelService { readonly currentSelection: () => unknown }
 
-function trustedModelRoute(value: unknown, source: 'eval' | 'host' | 'brainModel'): { provider: string; model: string; reasoningEffort?: string } {
+function trustedModelRoute(value: unknown, source: 'eval' | 'host' | 'brainModel' | 'dialogueModel'): { provider: string; model: string; reasoningEffort?: string } {
     if (!isPlainObject(value)) throw new Error(`ROLE_MODEL_ROUTE_UNAVAILABLE:${source}:selection`)
     const { provider, model, reasoningEffort } = value
     if (!isBoundedIdentity(provider) || !isBoundedIdentity(model)) throw new Error(`ROLE_MODEL_ROUTE_UNAVAILABLE:${source}:provider-model`)
@@ -946,10 +946,10 @@ export class Runtime extends Service implements SourceHost {
                 agentOptions: (role: RoleOpenInput['role']) => {
                     if (role === 'worker') return store.settings().eval.model ?? {}
                     if (this.b6Isolation?.real === true && role === 'brain') return { provider: 'pinaic', model: 'gpt-6-luna', maxTokens: 800 }
-                    const brainModel = role === 'brain' ? this.machine.brainModel : undefined
+                    const roleModel = role === 'brain' ? this.machine.brainModel : this.machine.dialogueModel
                     const configured = store.settings().eval.model
-                    const route = brainModel !== undefined
-                        ? trustedModelRoute(brainModel, 'brainModel')
+                    const route = roleModel !== undefined
+                        ? trustedModelRoute(roleModel, role === 'brain' ? 'brainModel' : 'dialogueModel')
                         : configured === null || configured === undefined
                             ? hostDefaultModelRoute(ctx)
                             : trustedModelRoute(configured, 'eval')

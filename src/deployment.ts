@@ -18,9 +18,9 @@ import type { B6ActionGrant } from './app/myfish-b6-action-budget.ts'
 const reason = (error: unknown): string => error instanceof Error ? error.message : String(error)
 const boundedRouteIdentity = (value: unknown): value is string => typeof value === 'string' && value.length > 0 && value.length <= 256
   && value === value.trim() && !/[\s\p{Cc}]/u.test(value)
-function configuredBrainModel(value: unknown): RoleModel | undefined {
+function configuredRoleModel(value: unknown, field: 'brainModel' | 'dialogueModel'): RoleModel | undefined {
   if (value === undefined) return undefined
-  const invalid = () => new Error('brainModel is incomplete or malformed: provider and model are required; reasoningEffort is optional')
+  const invalid = () => new Error(`${field} is incomplete or malformed: provider and model are required; reasoningEffort is optional`)
   if (typeof value !== 'object' || value === null || Array.isArray(value)) throw invalid()
   const route = value as Record<string, unknown>
   if (Object.keys(route).some(key => key !== 'provider' && key !== 'model' && key !== 'reasoningEffort')) throw invalid()
@@ -42,6 +42,8 @@ export const Config = s.object({
   // Fields remain optional here so machineOf can distinguish an empty object from an invalid populated partial route.
   brainModel: s.object({ provider: s.string(), model: s.string(), reasoningEffort: s.string() })
     .description('Optional nonvolatile Brain-only model route; provider and model are required when populated, reasoningEffort is optional.'),
+  dialogueModel: s.object({ provider: s.string(), model: s.string(), reasoningEffort: s.string() })
+    .description('Optional nonvolatile Dialogue-only model route; provider and model are required when populated, reasoningEffort is optional.'),
   // Test-run-only safe mode: files remain closed until this run's exact sealed approval binding is configured.
   requireB5FileSupplement: s.boolean().default(false),
   // Run-only round-2 grants. Every inner key is optional in the schema so an absent grant resolves as an empty object;
@@ -121,6 +123,7 @@ export interface JevDeploymentConfig {
 export interface Machine {
   stateDir: string
   brainModel?: RoleModel
+  dialogueModel?: RoleModel
   promptMaxChars: Volatile<number>
   admissionContextMaxPages: Volatile<number>
   admissionContextTimeoutMs: Volatile<number>
@@ -144,7 +147,8 @@ export function machineOf(config: DeploymentConfig): Machine {
   const { stateDir, promptMaxChars, admissionContextMaxPages, admissionContextTimeoutMs, jev, requireB5FileSupplement } = config
   const nonEmpty = <T extends object>(value: T | undefined): T | undefined =>
     value === undefined || Object.keys(value).length === 0 ? undefined : value
-  const brainModel = configuredBrainModel(config.brainModel)
+  const brainModel = configuredRoleModel(config.brainModel, 'brainModel')
+  const dialogueModel = configuredRoleModel(config.dialogueModel, 'dialogueModel')
   const textGrantRaw = config.round2TextGrant === undefined ? undefined : (() => {
     const { limits, ...rest } = config.round2TextGrant
     return limits === undefined || Object.keys(limits).length === 0 ? rest : config.round2TextGrant
@@ -230,6 +234,7 @@ export function machineOf(config: DeploymentConfig): Machine {
   return {
     stateDir, promptMaxChars, admissionContextMaxPages, admissionContextTimeoutMs, jev,
     ...(brainModel === undefined ? {} : { brainModel }),
+    ...(dialogueModel === undefined ? {} : { dialogueModel }),
     ...(requireB5FileSupplement ? { requireB5FileSupplement: true } : {}),
     ...(fileSupplement === undefined ? {} : { b5FileSupplement: fileSupplement }),
     ...(b5Budget === undefined ? {} : { b5BudgetGrant: b5Budget }),

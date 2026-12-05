@@ -141,7 +141,7 @@ export function subagentRuntime(agents: Map<string, FakeAgent>) {
  */
 export async function startRuntime(seed?: (store: Store) => void, options: {
   directory?: string; keep?: boolean; local?: boolean; localProjects?: Record<string, string>; b6Isolation?: ConstructorParameters<typeof Runtime>[3]
-  agentDefaultModel?: (() => unknown) | null; brainModel?: Machine['brainModel']
+  agentDefaultModel?: (() => unknown) | null; brainModel?: Machine['brainModel']; dialogueModel?: Machine['dialogueModel']
 } = {}) {
   const directory = options.directory ?? mkdtempSync(join(tmpdir(), 'orchestrator-host-'))
   const AGENT = join(directory, 'agent-gh'), BOT = join(directory, 'lark-bot')
@@ -286,7 +286,7 @@ export async function startRuntime(seed?: (store: Store) => void, options: {
   seeded.saveSettings(SettingsSchema.parse({ ...seeded.settings(), ...options.localProjects ? { executor: { ...seeded.settings().executor, localProjects: options.localProjects } } : {}, sources }))
   seed?.(seeded)
   seeded.close()
-  const runtime = new Runtime(ctx, testMachine({ stateDir: directory, ...(options.brainModel === undefined ? {} : { brainModel: options.brainModel }) }), vi.fn(), options.b6Isolation)
+  const runtime = new Runtime(ctx, testMachine({ stateDir: directory, ...(options.brainModel === undefined ? {} : { brainModel: options.brainModel }), ...(options.dialogueModel === undefined ? {} : { dialogueModel: options.dialogueModel }) }), vi.fn(), options.b6Isolation)
   await runtime.ready
   runtime.sources.register(feishuKind); runtime.sources.register(githubKind)
   const settings = runtime.store.settings()

@@ -485,6 +485,38 @@ it('resumes an existing role session after a restart instead of failing on Sessi
     agentsFake.create = realCreate
 })
 
+it('resumes an existing Dialogue session with the new dialogueModel after a remount', async () => {
+    const core = () => ({
+        revision: 'stub-core',
+        snapshot: () => ({ revision: "core-r1", personaRevision: "p1", diaryRevision: "d1", moodRevision: "m1", moodAsOf: null, audience: "owner_private" as const, diary: [], sections: [] }),
+        management: { parse: () => ({ ok: false as const, code: 'NOT_A_COMMAND' }), execute: async () => ({ ok: false as const, code: 'NOT_A_COMMAND' }) }
+    })
+    const open = () => (runtime as unknown as { roleSessions: { open(input: Record<string, unknown>): Promise<{ agentSessionId: string }> } })
+        .roleSessions.open({
+            logicalSessionId: 'dialogue:restart-route', role: 'dialogue', purpose: 'chat', generation: 1, audience: 'private', at: new Date().toISOString()
+        })
+    runtime = await restart({ dialogueModel: { provider: 'dialogue-provider', model: 'dialogue-model-old', reasoningEffort: 'low' } })
+    runtime.setCoreSource(core)
+    const first = await open()
+    runtime = await restart({ dialogueModel: { provider: 'dialogue-provider', model: 'dialogue-model-new', reasoningEffort: 'high' } })
+    runtime.setCoreSource(core)
+    const agentsFake = agents as unknown as { create: unknown; resume: ReturnType<typeof vi.fn> }
+    const realCreate = agentsFake.create
+    agentsFake.create = vi.fn(async () => {
+        const error = new Error('session already exists')
+        ;(error as { name?: string }).name = 'SessionAlreadyExistsError'
+        throw error
+    })
+    const handle = await open()
+    expect(first.agentSessionId).toBe(handle.agentSessionId)
+    expect(agentsFake.resume.mock.calls[0]![0]).toMatchObject({
+        resumeSessionId: handle.agentSessionId,
+        agentOptions: { provider: 'dialogue-provider', model: 'dialogue-model-new', reasoningEffort: 'high' },
+    })
+    expect(agents.has(handle.agentSessionId)).toBe(true)
+    agentsFake.create = realCreate
+})
+
 it('does not offer an old idle private QQ task as an implicit attach target for a new owner request', () => {
     const id = 'task-private-new-intent'
     const at = '2026-11-21T15:49:30.150Z'

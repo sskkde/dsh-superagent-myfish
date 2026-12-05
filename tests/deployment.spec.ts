@@ -74,6 +74,35 @@ describe('configuration schema', () => {
         .toThrow('brainModel is incomplete or malformed: provider and model are required; reasoningEffort is optional')
     }
   })
+  it('normalizes absent and empty Dialogue-only routes while keeping a configured route nonvolatile', () => {
+    expect(machineOf(Config(minimal())).dialogueModel).toBeUndefined()
+    expect(machineOf(Config(minimal({ dialogueModel: {} }))).dialogueModel).toBeUndefined()
+
+    const config = Config(minimal({ dialogueModel: { provider: 'dialogue-provider', model: 'dialogue-model', reasoningEffort: 'high' } }))
+    expect(config.dialogueModel).not.toHaveProperty('get')
+    expect(machineOf(config).dialogueModel).toEqual({ provider: 'dialogue-provider', model: 'dialogue-model', reasoningEffort: 'high' })
+    const withoutReasoningEffort = machineOf(Config(minimal({ dialogueModel: { provider: 'dialogue-provider', model: 'dialogue-model' } })))
+    expect(withoutReasoningEffort.dialogueModel).toEqual({ provider: 'dialogue-provider', model: 'dialogue-model' })
+    const withBoth = machineOf(Config(minimal({
+      brainModel: { provider: 'brain-provider', model: 'brain-model' },
+      dialogueModel: { provider: 'dialogue-provider', model: 'dialogue-model' },
+    })))
+    expect(withBoth.brainModel).toEqual({ provider: 'brain-provider', model: 'brain-model' })
+    expect(withBoth.dialogueModel).toEqual({ provider: 'dialogue-provider', model: 'dialogue-model' })
+  })
+  it('fails explicitly on populated partial or malformed Dialogue-only routes', () => {
+    for (const dialogueModel of [
+      { provider: 'dialogue-provider' },
+      { provider: ' ', model: 'dialogue-model' },
+      { provider: 'dialogue-provider', model: 'dialogue-model', reasoningEffort: '' },
+      { provider: 'dialogue-provider', model: 'model with spaces' },
+      { provider: 'p'.repeat(257), model: 'dialogue-model' },
+      { provider: 'dialogue-provider', model: 'dialogue-model', apiKey: 'fixture-not-a-credential' },
+    ]) {
+      expect(() => machineOf(Config(minimal({ dialogueModel }))))
+        .toThrow('dialogueModel is incomplete or malformed: provider and model are required; reasoningEffort is optional')
+    }
+  })
   it('keeps owner Persona learning behind an explicit false-by-default deployment opt-in', () => {
     const defaults = Config(minimal({ channelPolicy: { ownerIds: ['owner-1'] } }))
     const defaultPolicy = (defaults.channelPolicy as unknown as { get(): { personaLearningEnabled: boolean; managementOwnerId: string } }).get()
