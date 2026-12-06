@@ -24,8 +24,10 @@ import { eventKeyOf } from '../contract/schema-v1.ts'
 import { Commands } from '../infra/commands.ts'
 import type { Deployment, Machine } from '../deployment.ts'
 import { environmentOf, ticketEnvironment, type Variable } from './execution-environment.ts'
+import { canonicalProjectDirectory, canonicalProjectsRoot, projectsRootRevision, resolveManagedProjectTarget } from './local-projects.ts'
 import { resolveTier, tierRevision as tierRevisionOf, tierToolRefusal, type TierAuthorization } from './local-tiers.ts'
 import { ToolApprovalBroker } from './tool-approvals.ts'
+import { issueProjectApproval, type ProjectApprovalRecord } from '../router/project-management.ts'
 import type { TierApplyResult } from '../router/tier-management.ts'
 import type { SetupProblem } from '../setup.ts'
 import { DshExecutor, sourceTrigger, ticketOfSession, triggerMessage, workerSessionId } from '../executor/dsh.ts'
@@ -276,7 +278,7 @@ interface BrainJob {
     /** The ticket this decision created, when it was an accept that produced one; the Router drives its direct execution round. */
     ticketId?: string
     /** The decision kind the model recorded via brain_decide; `ignore` of a human chat hands expression to Dialogue. */
-    decisionKind?: 'accept' | 'attach' | 'stop' | 'ignore'
+    decisionKind?: 'accept' | 'attach' | 'stop' | 'ignore' | 'request_project'
     /** A group task with no verified private target is refused without a group-visible explanation. */
     suppressDialogue?: boolean
     chatOnlyHandoff?: boolean
@@ -1190,6 +1192,7 @@ export class Runtime extends Service implements SourceHost {
                 this.sourceDependencies.clear(bump.logical)
                 drafts += this.withdrawDraftsFor(bump.logical)
             }
+            this.revokeStaleProjectApprovals()
             for (const tombstone of tombstones) {
                 this.sourceTombstones.set(tombstone.id, { generation: tombstone.generation, revision: tombstone.revision })
                 if (this.sessionIndex.revoke(tombstone.id)) indexEntries++
@@ -1216,6 +1219,7 @@ export class Runtime extends Service implements SourceHost {
         // group scope alone does not name its owner, so withdrawals for a scope with no source would be unprovable.
         // `null` means the owner cannot be proven: no row is written and the relay fails closed for that scope.
         this.rememberScopeWithdrawal(scope, ownerHint)
+        this.revokeProjectApprovalsForScope(scope)
         try { this.admission.deny(scope, reason) }
         catch (error) {
             durable = false
@@ -1938,6 +1942,7 @@ export class Runtime extends Service implements SourceHost {
             this.roleSessions.fenceLogicalSession(logical, reason)
             this.clearBrainReplyProjection(logical)
         }
+        this.revokeStaleProjectApprovals()
     }
 
     /** Number of unsent drafts waiting for this logical consumer's conversation. */
@@ -2017,6 +2022,7 @@ export class Runtime extends Service implements SourceHost {
         this.roleSessions.fenceLogicalSession(logical, reason)
         this.clearBrainReplyProjection(logical)
         this.withdrawDraftsFor(logical)
+        this.revokeStaleProjectApprovals()
     }
     private clearBrainReplyProjection(logical: string): void {
         try {
@@ -2131,6 +2137,7 @@ export class Runtime extends Service implements SourceHost {
                 this.roleGenerations.set(logical, generation)
             }
         }
+        this.revokeStaleProjectApprovals()
     }
     /** E03 restart recovery: durable source tombstones/watermarks and the last trusted policy load before roles open. */
     private recoverSourceMeta(): void {
@@ -2165,6 +2172,7 @@ export class Runtime extends Service implements SourceHost {
             this.roleGenerations.set(String(logical), generation)
         }
         unlinkSync(path)
+        this.revokeStaleProjectApprovals()
     }
     private recoverPolicyFenceMarkers(): void {
         for (const fullKey of this.store.keys(KV.router.policyFence.prefix)) {
@@ -2175,6 +2183,7 @@ export class Runtime extends Service implements SourceHost {
             this.roleGenerations.set(logical, generation)
             try { this.store.delete(KV.router.policyFence(logical)) } catch { /* tombstone remains authoritative */ }
         }
+        this.revokeStaleProjectApprovals()
     }
     private recoverSourceRevocations(): void {
         for (const fullKey of this.store.keys(KV.router.sourceTombstone.prefix)) {
@@ -2198,6 +2207,7 @@ export class Runtime extends Service implements SourceHost {
             // The bump is durable now; release the retry record so the next restart does not bump again.
             try { this.store.delete(KV.router.sourceConsumers(id)) } catch { /* the tombstone still fences */ }
         }
+        this.revokeStaleProjectApprovals()
     }
     /**
      * Consume an approval referenced by a message. The current ExecutionRef is read from the ticket ledger here, so the
@@ -2750,10 +2760,10 @@ export class Runtime extends Service implements SourceHost {
             }) as never
         }
         register('brain_decide',
-            'Record the routing decision for the trigger in your prompt. kind=accept creates the authorized ticket; kind=attach adds it to an existing ticket; kind=stop stops that ticket; kind=ignore records why no work is needed.',
+            'Record the routing decision for the trigger in your prompt. kind=accept creates the authorized ticket; kind=attach adds it to an existing ticket; kind=stop stops that ticket; kind=ignore records why no work is needed; kind=request_project asks the deployer to approve creating a new local project.',
             z.object({
                 trigger_id: z.string().min(1),
-                kind: z.enum(['accept', 'attach', 'stop', 'ignore']),
+                kind: z.enum(['accept', 'attach', 'stop', 'ignore', 'request_project']),
                 title: z.string().max(200).optional(),
                 scope: z.string().max(500).optional(),
                 worktree_name: z.string().max(64).optional(),
@@ -2868,7 +2878,7 @@ export class Runtime extends Service implements SourceHost {
     }
     /** Executes one Brain decision. The trigger is bound by the Router, never chosen by the model. */
     private brainDecide(session: string, args: {
-        trigger_id: string; kind: 'accept' | 'attach' | 'stop' | 'ignore'; title?: string
+        trigger_id: string; kind: 'accept' | 'attach' | 'stop' | 'ignore' | 'request_project'; title?: string
         scope?: string; worktree_name?: string; project?: string; note?: string; ticket_id?: string; reason?: string
         decision_basis?: string; include_memory_summary?: boolean
     }): Record<string, unknown> {
@@ -2879,6 +2889,7 @@ export class Runtime extends Service implements SourceHost {
         if (this.sessionGeneration(job.logicalSessionId) !== job.generation) throw new Error('ROLE_GENERATION_REVOKED')
         if (args.trigger_id !== job.trigger.id) throw new Error('BRAIN_TRIGGER_MISMATCH')
         if (job.decided) return { refused: 'This trigger was already decided in this turn' }
+        if (args.kind === 'request_project') return this.requestProjectApproval(job, args)
         job.decisionBasis = args.decision_basis
         job.includeMemorySummary = args.include_memory_summary === true
         let decision = ''
@@ -2958,6 +2969,125 @@ export class Runtime extends Service implements SourceHost {
             })
         }
         return { decision, ticket: ticketId ?? null, reason }
+    }
+    /** Minimal local-project facts exposed to the Brain: names only, never an absolute directory. */
+    private canCreateProject(job: BrainJob): boolean {
+        if (job.callback !== undefined || job.control || job.attachTarget !== undefined) return false
+        if (!this.configured() || this.deployment.mode !== 'local' || this.processingPaused) return false
+        const owner = this.managementOwnerId()
+        const trigger = job.trigger
+        const channel = trigger.channel
+        if (owner === '' || trigger.source !== QQ_SOURCE || trigger.human !== true || trigger.actor.id !== owner) return false
+        if (channel === undefined || channel.source !== QQ_SOURCE || channel.address.kind !== 'private') return false
+        if (channel.thread !== trigger.actor.id) return false
+        if (trigger.meta?.injected === true || trigger.meta?.replayed === true) return false
+        try { canonicalProjectsRoot(this.store.settings().executor.projectsRoot) } catch { return false }
+        return true
+    }
+    /** Records a pending project approval bound to this trigger; the original trigger waits for the deployer's one-time code. */
+    private requestProjectApproval(job: BrainJob, args: {
+        project?: string; title?: string; scope?: string; worktree_name?: string; note?: string
+    }): Record<string, unknown> {
+        if (!this.canCreateProject(job)) return { refused: 'Project creation is not available for this message' }
+        const project = args.project?.trim() ?? ''
+        if (!ProjectNameSchema.safeParse(project).success) return { refused: 'Invalid project name' }
+        const settings = this.store.settings()
+        if (settings.executor.localProjects[project] !== undefined) return { refused: 'Project is already registered' }
+        let target: { root: string; directory: string }
+        try {
+            target = resolveManagedProjectTarget(settings.executor.projectsRoot, project)
+        } catch {
+            return { refused: 'Project target is unavailable' }
+        }
+        const channel = job.trigger.channel!
+        try {
+            const issued = issueProjectApproval({ store: this.store, outbox: this.outbox }, {
+                owner: this.managementOwnerId(), conversation: channel.thread, project,
+                projectsRoot: target.root, targetDirectory: target.directory,
+                projectsRootRevision: projectsRootRevision(target.root),
+                pendingTask: {
+                    triggerId: job.trigger.id,
+                    title: args.title ?? job.trigger.text.slice(0, 60),
+                    scope: args.scope ?? args.title ?? job.trigger.text.slice(0, 120),
+                    ...(args.worktree_name === undefined ? {} : { worktreeName: args.worktree_name }),
+                    ...(args.note === undefined ? {} : { note: args.note }),
+                    policyEpoch: this.admission.epoch(job.scope), sessionGeneration: job.generation,
+                    logicalSessionId: job.logicalSessionId,
+                },
+            })
+            if (!issued.ok) return { refused: 'A project approval is already pending for this message' }
+        } catch {
+            return { refused: 'Project approval could not be issued' }
+        }
+        job.decided = true
+        job.decisionKind = 'request_project'
+        return { decision: 'request_project', project, approval_sent: true }
+    }
+    /** Creates the ticket for a consumed project approval and dispatches the real Worker; called only after the directory is registered. */
+    dispatchApprovedProjectTask(record: ProjectApprovalRecord): { ok: true; ticketId: string } | { ok: false; code: string } {
+        if (!this.configured() || this.deployment.mode !== 'local') return { ok: false, code: 'PROJECT_MODE_CHANGED' }
+        if (this.processingPaused) return { ok: false, code: 'PROJECT_PROCESSING_PAUSED' }
+        const trigger = this.store.triggers.get(record.pendingTask.triggerId)
+        if (trigger === undefined) return { ok: false, code: 'PROJECT_TRIGGER_MISSING' }
+        const settings = this.store.settings()
+        const configured = settings.executor.localProjects[record.project]
+        if (configured === undefined) return { ok: false, code: 'PROJECT_NOT_REGISTERED' }
+        try {
+            if (canonicalProjectDirectory(record.project, configured) !== record.targetDirectory) return { ok: false, code: 'PROJECT_TARGET_CHANGED' }
+        } catch {
+            return { ok: false, code: 'PROJECT_TARGET_CHANGED' }
+        }
+        try {
+            const decided = this.engine.decide(record.pendingTask.triggerId, {
+                kind: 'accept', title: record.pendingTask.title, scope: record.pendingTask.scope,
+                reason: { code: 'explicitRouted' }, executionMode: 'delegated', project: record.project,
+                ...(record.pendingTask.worktreeName === undefined ? {} : { name: record.pendingTask.worktreeName }),
+                ...(record.pendingTask.note === undefined ? {} : { note: record.pendingTask.note }),
+            })
+            if (decided.kind !== 'accept' || decided.ticketId === undefined) return { ok: false, code: 'PROJECT_DISPATCH_REFUSED' }
+            const consumer = `ticket:${decided.ticketId}`
+            try { this.rememberSourceConsumer(record.pendingTask.triggerId, consumer) } catch (error) {
+                this.ctx.logger.warn('dsh-superagent: origin consumer persist failed for %s: %s', record.pendingTask.triggerId, String(error))
+            }
+            this.sourceDependencies.bind(consumer, {
+                id: record.pendingTask.triggerId,
+                revision: trigger.meta?.event_key === undefined ? 'qq' : String(trigger.meta.event_key),
+                generation: 1, audience: 'private', purpose: 'origin',
+            })
+            return { ok: true, ticketId: decided.ticketId }
+        } catch (error) {
+            return { ok: false, code: error instanceof UserError ? error.code : 'PROJECT_DISPATCH_FAILED' }
+        }
+    }
+    /** Fail closed every unconsumed approval whose owning role session no longer matches its admitted generation. */
+    private revokeStaleProjectApprovals(): void {
+        try {
+            const at = new Date().toISOString()
+            for (const fullKey of this.store.keys(KV.projectApproval.request.prefix)) {
+                const codeHash = fullKey.slice(KV.projectApproval.request.prefix.length)
+                const record = this.store.get(KV.projectApproval.request(codeHash))
+                if (record === undefined || record.consumedAt !== null || record.revokedAt !== null) continue
+                if (this.sessionGeneration(record.pendingTask.logicalSessionId) !== record.pendingTask.sessionGeneration) {
+                    this.store.set(KV.projectApproval.request(codeHash), { ...record, revokedAt: at })
+                }
+            }
+        } catch { /* a cleanup failure must never undo a revocation or block startup */ }
+    }
+    /** Revoke pending approvals bound to a revoked private conversation, even when no role session is live anymore. */
+    private revokeProjectApprovalsForScope(scope: string): void {
+        const parsed = parseRevocationScope(scope)
+        if (parsed?.kind !== 'private') return
+        try {
+            const at = new Date().toISOString()
+            for (const fullKey of this.store.keys(KV.projectApproval.request.prefix)) {
+                const codeHash = fullKey.slice(KV.projectApproval.request.prefix.length)
+                const record = this.store.get(KV.projectApproval.request(codeHash))
+                if (record === undefined || record.consumedAt !== null || record.revokedAt !== null) continue
+                if (record.conversation === parsed.thread || record.pendingTask.logicalSessionId === `brain:private:${parsed.thread}`) {
+                    this.store.set(KV.projectApproval.request(codeHash), { ...record, revokedAt: at })
+                }
+            }
+        } catch { /* the scope denial remains authoritative */ }
     }
     /**
      * R4 real-run diagnosability: a durable Router trace in the same orchestrator store as the ledger. A routed `none`
@@ -3474,7 +3604,10 @@ export class Runtime extends Service implements SourceHost {
         // source dependency, and re-checked current before the model round. No open retrieval tool or OV call exists.
         const card = {
             trigger_id: job.trigger.id, from: job.trigger.actor.id, at: job.trigger.at, now,
-            channel: job.trigger.channel?.address?.kind ?? 'group', text: job.trigger.text.slice(0, 2000)
+            channel: job.trigger.channel?.address?.kind ?? 'group', text: job.trigger.text.slice(0, 2000),
+            ...(this.configured() && this.deployment.mode === 'local'
+                ? { registered_projects: Object.keys(this.store.settings().executor.localProjects).sort(), can_create_project: this.canCreateProject(job) }
+                : { registered_projects: [], can_create_project: false }),
         }
         const contextBlock = callback === undefined ? this.routerContextBlock(job) : ''
         const replyProjection = this.pendingBrainReplyProjection(job.logicalSessionId)

@@ -97,6 +97,8 @@ export const ExecutorConfigSchema = z.object({
   /** Deployment-wide default tier for newly accepted Worker tickets; only trusted deployer private messages inherit it. */
   defaultTier: ExecutionTierSchema.default('read-only'),
   directory: z.string().trim().refine(path => path === '' || path.startsWith('/'), 'An absolute path, or empty for <stateDir>/work').default(''),
+  /** Managed root for Brain-requested local projects; empty disables project creation entirely. */
+  projectsRoot: z.string().trim().refine(path => path === '' || path.startsWith('/'), 'An absolute path, or empty to disable Brain project creation').default(''),
   /** Deployment-registered local projects: a safe project name to an absolute directory; accepting a local ticket binds one. */
   localProjects: LocalProjectsSchema.default({}),
   prepare: z.string().max(LIMITS.prepareCommand).default(''),
@@ -133,7 +135,7 @@ export const SettingsSchema = z.object({
 export type Settings = z.infer<typeof SettingsSchema>
 export type SettingsBlock = 'policy' | 'eval' | 'executor' | `source:${string}`
 export type SettingsSave = SettingsBlock | 'pause'
-export type SettingsOrigin = 'panel' | 'tool' | 'sync'
+export type SettingsOrigin = 'panel' | 'tool' | 'sync' | 'system'
 
 export const POLICY_REVISION = 'mandate-v3'
 /**

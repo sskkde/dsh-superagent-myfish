@@ -30,6 +30,7 @@ import { authorize, type ChannelPolicy } from './acl.ts'
 import type { FenceOutcome } from '../router/accept.ts'
 import { NotSubmittedError } from '../sources/kind.ts'
 import type { ManagementIntakeResult, MyFishManagementIntake } from '../router/myfish-management.ts'
+import type { ProjectManagementIntake } from '../router/project-management.ts'
 import type { TierManagementIntake } from '../router/tier-management.ts'
 
 export type QqChannelReceipt =
@@ -106,6 +107,8 @@ export interface QqChannelHostDeps {
   myFishManagement?: MyFishManagementIntake
   /** Owner-private tier management commands; checked before ordinary management/chat. */
   tierManagement?: TierManagementIntake
+  /** Owner-private project-creation commands; checked after tier management and before MyFish management. */
+  projectManagement?: ProjectManagementIntake
   /**
    * R4 §9: one shadow Jev observation per accepted, non-management input — after the durable receipt and before any
    * role turn. It never changes the decision (the Router already decided deterministically); undefined keeps Jev at 0.
@@ -286,7 +289,12 @@ export function createQqChannelHost(deps: QqChannelHostDeps): QqChannelHost {
       ownerIds: policy.owner_ids, human: !inbound.signals.injected && !inbound.signals.replayed,
       sourceEventRef: inbound.source_event_id, at: isoTime(new Date(inbound.received_at_ms).toISOString()),
     })
-    const management = tierManagement ?? await deps.myFishManagement?.handle({
+    const projectManagement = tierManagement ?? await deps.projectManagement?.handle({
+      text: inbound.content.text, actorId: inbound.actor.id, channel: inbound.channel, conversationId: inbound.conversation_id,
+      ownerIds: policy.owner_ids, human: !inbound.signals.injected && !inbound.signals.replayed,
+      sourceEventRef: inbound.source_event_id, at: isoTime(new Date(inbound.received_at_ms).toISOString()),
+    })
+    const management = projectManagement ?? await deps.myFishManagement?.handle({
       text: inbound.content.text,
       actorId: inbound.actor.id,
       channel: inbound.channel,

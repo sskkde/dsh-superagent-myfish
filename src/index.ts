@@ -8,6 +8,7 @@ import type { ChannelPolicy } from './channel/acl.ts'
 import type { RoleSnapshotSource } from './app/runtime.ts'
 import { Config, machineOf, type DeploymentConfig } from './deployment.ts'
 import { createMyFishManagementIntake, validateManagementSurface } from './router/myfish-management.ts'
+import { createManagedProjectDispatch, createProjectManagementIntake } from './router/project-management.ts'
 import { createTierManagementIntake } from './router/tier-management.ts'
 import { tierRevision as tierRevisionOf } from './app/local-tiers.ts'
 import { checkB5BudgetPin, installRound2ModelBudget } from './app/myfish-round2-model-budget.ts'
@@ -165,9 +166,20 @@ export async function apply(ctx: Context, config: DeploymentConfig): Promise<voi
         applyTicketTier: (ticketId, tier, revision, approvalRef) => runtime.applyTierTicket(ticketId, tier, revision, approvalRef),
         consumeToolApproval: async record => runtime.toolApprovals.consume(record),
       })
+      const projectManagement = createProjectManagementIntake({
+        store: runtime.store, outbox: runtime.outbox, managementOwnerId: currentManagementOwnerId,
+        deploymentMode: () => runtime.configured() ? runtime.deployment.mode : 'repository',
+        processingPaused: () => runtime.processingPaused,
+        policyEpoch: scope => runtime.admission.epoch(scope as never),
+        sessionGeneration: logical => runtime.sessionGenerationOf(logical),
+        createAndDispatch: createManagedProjectDispatch({
+          registerManagedProject: (project, directory, approvalRef) => { runtime.settings.registerManagedProject(project, directory, approvalRef) },
+          dispatchApprovedProjectTask: record => runtime.dispatchApprovedProjectTask(record),
+        }),
+      })
       const channel = createQqChannelHost({ store: runtime.store, receive: trigger => runtime.receive(trigger), policy: currentPolicy,
         transportToken: currentToken, sendViaBridge, sendViaBridgeFile, fileCapabilities, paused: () => runtime.processingPaused,
-        afterReceive: (trigger, decision) => runtime.afterReceive(trigger, decision), myFishManagement, tierManagement,
+        afterReceive: (trigger, decision) => runtime.afterReceive(trigger, decision), myFishManagement, tierManagement, projectManagement,
         jevObservation: input => runtime.observeJev(input) })
       child.effect(() => () => channel.close())
       // router-only 出站走原 Outbox → SourceRegistry → 桥发送 seam（唯一发送事实源）

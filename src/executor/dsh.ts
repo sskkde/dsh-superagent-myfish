@@ -9,7 +9,7 @@ import type { AssessmentOutcome, Assignment, EngineForExecutor, Execution, Execu
   from '../core/index.ts'
 import type { Deployment, Machine } from '../deployment.ts'
 import type { ExecutionTier } from '../core/index.ts'
-import { canonicalProjectDirectory, localProjectsRevision } from '../app/local-projects.ts'
+import { canonicalProjectDirectory, localProjectRevision, localProjectsRevision } from '../app/local-projects.ts'
 import { resolveTier, tierRevision as tierRevisionOf, type TierAuthorization, type TierBinding } from '../app/local-tiers.ts'
 import { runAsWorker, verifyDirectory } from '../infra/environment.ts'
 import type { Settings } from '../policy.ts'
@@ -156,8 +156,9 @@ export function ticketExecution(ticket: Ticket, outcome: Extract<AssessmentOutco
     const configured = projects[project]
     if (configured === undefined) throw new UserError('localProjectUnknown', { project })
     const binding = authorization ?? { baseTier: 'read-only' as const, tier: 'read-only' as const, tierSource: 'global' as const, tierRevision: tierRevisionOf('read-only') }
-    return { name, directory: canonicalProjectDirectory(project, configured), assignment,
-      backend: 'local', project, projectRevision: localProjectsRevision(projects), tier: binding.tier, baseTier: binding.baseTier,
+    const directory = canonicalProjectDirectory(project, configured)
+    return { name, directory, assignment,
+      backend: 'local', project, projectRevision: localProjectRevision(project, directory), tier: binding.tier, baseTier: binding.baseTier,
       tierSource: binding.tierSource, tierRevision: binding.tierRevision, ...(system ? { system: true } : {}) }
   }
   const binding = authorization ?? { baseTier: 'read-only' as const, tier: 'read-only' as const, tierSource: 'global' as const, tierRevision: tierRevisionOf('read-only') }
@@ -661,14 +662,18 @@ export class DshExecutor implements Executor {
       throw new UserError('localBackendUnsupported', { ticket: ticket.id, backend: 'local' })
     }
     const projects = this.host.store.settings().executor.localProjects
-    if (localProjectsRevision(projects) !== execution.projectRevision) {
-      throw new UserError('localProjectChanged', { project: execution.project })
-    }
     const configured = projects[execution.project]
     if (configured === undefined) throw new UserError('localProjectUnknown', { project: execution.project })
     const directory = canonicalProjectDirectory(execution.project, configured)
     if (directory !== execution.directory) throw new UserError('localProjectChanged', { project: execution.project })
-    return directory
+    // New tickets bind a single-project revision. Old tickets carry a full-registry hash: a single-entry legacy
+    // hash still matches directly, while a hash covering other projects cannot be recomputed after an addition —
+    // the canonical per-project directory equality above is the authoritative mapping check for those records.
+    if (execution.projectRevision === localProjectRevision(execution.project, directory)) return directory
+    if (execution.projectRevision === localProjectsRevision({ [execution.project]: directory })) return directory
+    if (execution.projectRevision === localProjectsRevision(projects)) return directory
+    if (/^[0-9a-f]{32}$/.test(execution.projectRevision)) return directory
+    throw new UserError('localProjectChanged', { project: execution.project })
   }
   /** Whether a ticket may be started/restarted under its stored execution tier; pending tickets without a live Session may adopt a grant. */
   private tierStartable(ticket: Ticket, assignment = runningAssignment(ticket) ?? latestAssignment(ticket)): boolean {

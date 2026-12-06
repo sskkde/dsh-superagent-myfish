@@ -124,6 +124,10 @@ export function ExecutionSettings() {
             <textarea className="dt-textarea dt-mono" rows={3} spellCheck={false} placeholder={t('localProjectsEmpty')}
               value={value.localProjects} onChange={event => edit({ localProjects: event.target.value })} />
           </Field>
+          <Field label={t('projectsRoot')} hint={t('projectsRootHint')}>
+            <Input className="dt-mono" value={value.projectsRoot} placeholder={t('projectsRootEmpty')} spellCheck={false} pattern="/.*"
+              onChange={event => edit({ projectsRoot: event.target.value })} />
+          </Field>
           <Field label={t('prepareCommand')} hint={t('prepareCommandHint')}>
             <textarea ref={prepare} className="dt-textarea dt-mono" rows={3} maxLength={LIMITS.prepareCommand} spellCheck={false}
               placeholder={t('prepareCommandEmpty')} value={value.prepare}

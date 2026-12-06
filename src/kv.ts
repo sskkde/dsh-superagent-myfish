@@ -55,6 +55,9 @@ export const KV = {
   /** Router: one-time tier-management codes, stored only by SHA-256 hash. */
   tierApproval: { request: family<import('./router/tier-management.ts').TierApprovalRecord, [codeHash: string]>('tier-approval:'),
     management: family<{ owner: string; conversation: string; source: 'qq'; updatedAt: string }, [owner: string]>('tier-management-conversation:') },
+  /** Router: independent one-time project-creation approvals, stored only by SHA-256 hash. */
+  projectApproval: { request: family<import('./router/project-management.ts').ProjectApprovalRecord, [codeHash: string]>('project-approval:'),
+    byTrigger: family<{ codeHash: string; id: string; at: string }, [triggerId: string]>('project-approval-trigger:') },
   /** R3 artifacts: the immutable manifest view, its independent publication control, staging refs, and the archive quota. */
   artifacts: {
     manifest: family<import('./app/artifacts.ts').ArtifactManifestV1, [id: string]>('artifact-manifest:'),

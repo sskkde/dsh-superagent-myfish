@@ -1,14 +1,16 @@
 /** Block-scoped settings validation, optimistic concurrency saves, processing pause control, and source policy synchronization. */
 import type { Context } from '@deepseek-ai/cordis'
+import { realpathSync, statSync } from 'node:fs'
+import { dirname } from 'node:path'
 import { z } from 'zod'
 import { UserError, type EngineForSettings } from '../core/index.ts'
-import { EvalConfigSchema, ExecutorConfigSchema, PolicyConfigSchema, SettingsSchema, policyEffects, policyVersion } from '../policy.ts'
+import { EvalConfigSchema, ExecutorConfigSchema, PolicyConfigSchema, ProjectNameSchema, SettingsSchema, policyEffects, policyVersion } from '../policy.ts'
 import type { Settings as SettingsValue, SettingsBlock, SettingsOrigin, SettingsSave } from '../policy.ts'
 import type { SourceHost } from '../sources/host.ts'
 import type { HealthBoard, HealthEntry } from '../infra/health.ts'
 import type { SourceRegistry } from '../sources/registry.ts'
 import { resolveRoleModel } from './role-models.ts'
-import { canonicalLocalProjects } from './local-projects.ts'
+import { canonicalLocalProjects, canonicalProjectsRoot } from './local-projects.ts'
 import { changedPaths, settingsNotice } from './notices.ts'
 import type { Sessions } from './sessions.ts'
 import { setupChanged, type Setup } from './setup.ts'
@@ -22,7 +24,7 @@ import { KV } from '../kv.ts'
 export class SettingsConflict extends Error {}
 const now = (): string => new Date().toISOString()
 /** Executor settings that control shell execution paths, prepare commands, and command shims. */
-const environment = ({ executor }: SettingsValue) => JSON.stringify([executor.directory, executor.prepare, executor.blockedCommands, executor.localProjects, executor.defaultTier])
+const environment = ({ executor }: SettingsValue) => JSON.stringify([executor.directory, executor.projectsRoot, executor.prepare, executor.blockedCommands, executor.localProjects, executor.defaultTier])
 
 /** Schema parser, settings merger, and non-panel origin guard for one settings block kind. */
 interface Block {
@@ -157,7 +159,9 @@ export class Settings {
     if (kind === 'source' && !sources.kind(id)) throw new UserError('sourceNotInstalled', { source: id })
     const parsed = rules.parse(value, sources, id)
     const normalized = block === 'executor'
-      ? { ...(parsed as SettingsValue['executor']), localProjects: canonicalLocalProjects((parsed as SettingsValue['executor']).localProjects) }
+      ? { ...(parsed as SettingsValue['executor']),
+          projectsRoot: (parsed as SettingsValue['executor']).projectsRoot === '' ? '' : canonicalProjectsRoot((parsed as SettingsValue['executor']).projectsRoot),
+          localProjects: canonicalLocalProjects((parsed as SettingsValue['executor']).localProjects) }
       : parsed
     const current = store.settings()
     const candidate = rules.merge(current, normalized, id)
@@ -197,6 +201,32 @@ export class Settings {
     if (restarting) this.host.setup.restart()
     else this.host.requestPass()
     return { saved: true, revision: store.blockRevision(block), policy_changed: before !== after, restarting, context_delivery: delivery }
+  }
+  /**
+   * Adds one managed project to `executor.localProjects` inside a single store transaction. This dedicated
+   * append-only path never relaxes the general `save('executor')` panel guard and changes no other setting.
+   */
+  registerManagedProject(project: string, expectedDirectory: string, approvalRef: string): { project: string; directory: string } {
+    if (approvalRef.trim() === '') throw new UserError('projectApprovalRequired')
+    ProjectNameSchema.parse(project)
+    return this.host.store.atomic(() => {
+      const settings = this.host.store.settings()
+      if (settings.executor.projectsRoot === '') throw new UserError('localProjectsDisabled')
+      const root = canonicalProjectsRoot(settings.executor.projectsRoot)
+      if (settings.executor.localProjects[project] !== undefined) throw new UserError('localProjectAlreadyRegistered', { project })
+      let directory: string
+      try {
+        if (!statSync(expectedDirectory).isDirectory()) throw new Error('not a directory')
+        directory = realpathSync(expectedDirectory)
+      } catch {
+        throw new UserError('localProjectUnavailable', { project, directory: expectedDirectory })
+      }
+      if (dirname(directory) !== root) throw new UserError('localProjectUnavailable', { project, directory })
+      this.host.store.saveSettings({ ...settings, executor: { ...settings.executor,
+        localProjects: { ...settings.executor.localProjects, [project]: directory } } },
+      { source: 'system', block: 'executor', policyVersion: policyVersion(settings), policyChanged: false, notified: [] })
+      return { project, directory }
+    })
   }
   /**
    * Pauses or resumes processing (new evaluations, worker dispatch, and channel delivery, while Sources continue recording
