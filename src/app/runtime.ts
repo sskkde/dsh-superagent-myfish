@@ -352,6 +352,7 @@ function sanitizeProgressText(text: string, max: number): string {
         .slice(0, max)
 }
 const BRAIN_PROGRESS_FALLBACK = '任务状态有更新，请以任务记录中的最新状态为准。'
+const BRAIN_PROJECT_MISSING_FALLBACK = '这个本地任务没有派发：当前没有可用的已登记本地项目，请先在管理面板登记项目名和绝对目录后重试。'
 
 function openVikingSummaryFromEvents(events: readonly { type?: string; data?: unknown }[]): string | undefined {
     const chunks: string[] = []
@@ -2899,15 +2900,23 @@ export class Runtime extends Service implements SourceHost {
             if (adjusted.suppressDialogue === true) job.suppressDialogue = true
         }
         if (effectiveKind === 'accept') {
-            const decided = this.engine.decide(job.trigger.id, {
-                kind: 'accept', title: args.title ?? job.trigger.text.slice(0, 60),
-                scope: args.scope ?? args.title ?? job.trigger.text.slice(0, 120), reason: { code: 'explicitRouted' },
-                // R3 §3.1: the Router (never the model) fixes the direct execution mode for a task accepted through this
-                // controlled decision tool — the Brain executes bounded short tasks itself before any Worker exists.
-                executionMode: this.setup.deployment.mode === 'local' ? 'delegated' : 'direct',
-                ...(args.worktree_name ? { name: args.worktree_name } : {}), ...(args.project ? { project: args.project } : {}), ...(args.note ? { note: args.note } : {})
-            })
-            decision = decided.kind; ticketId = decided.ticketId; reason = reasonText(decided.reason)
+            try {
+                const decided = this.engine.decide(job.trigger.id, {
+                    kind: 'accept', title: args.title ?? job.trigger.text.slice(0, 60),
+                    scope: args.scope ?? args.title ?? job.trigger.text.slice(0, 120), reason: { code: 'explicitRouted' },
+                    // R3 §3.1: the Router (never the model) fixes the direct execution mode for a task accepted through this
+                    // controlled decision tool — the Brain executes bounded short tasks itself before any Worker exists.
+                    executionMode: this.setup.deployment.mode === 'local' ? 'delegated' : 'direct',
+                    ...(args.worktree_name ? { name: args.worktree_name } : {}), ...(args.project ? { project: args.project } : {}), ...(args.note ? { note: args.note } : {})
+                })
+                decision = decided.kind; ticketId = decided.ticketId; reason = reasonText(decided.reason)
+            } catch (error) {
+                if (error instanceof UserError && (error.code === 'localProjectMissing'
+                    || error.code === 'localProjectUnknown' || error.code === 'localProjectUnavailable')) {
+                    this.enqueueBrainLocalProjectNotice(job, error.code)
+                }
+                throw error
+            }
         } else if (args.kind === 'attach') {
             if (!args.ticket_id) return { refused: 'attach needs ticket_id' }
             // The Router must have resolved exactly one live ticket on this message's exact channel (source + audience + thread).
@@ -3375,6 +3384,45 @@ export class Runtime extends Service implements SourceHost {
         } catch (error) {
             this.traceRouter('brain-progress-notice-failed', { logicalSessionId: job.logicalSessionId, eventId: callback.eventId, error: String(error) })
         }
+    }
+    private enqueueBrainLocalProjectNotice(job: BrainJob, code: string): void {
+        if (job.callback !== undefined) return
+        const primary = job.trigger.channel
+        const channel = primary?.address.kind === 'private' ? primary : job.trigger.privateChannel
+        const receiptId = `brain-project-missing:${job.trigger.id}`
+        if (channel === undefined) {
+            this.traceRouter('brain-project-notice-skipped', { triggerId: job.trigger.id, code, receiptId })
+            return
+        }
+        const key = KV.router.brainProjectNotice(job.trigger.id)
+        if (this.store.get(key) !== undefined) {
+            this.traceRouter('brain-project-notice-duplicate', { triggerId: job.trigger.id, code, receiptId })
+            return
+        }
+        const audience: 'group' | 'private' = channel.address.kind === 'private' ? 'private' : 'group'
+        const logical = `dialogue:${audience}:${channel.thread}`
+        const queued = this.roleQueues.enqueue('dialogue', logical, { id: receiptId, at: Date.now() })
+        if (!queued.accepted) {
+            this.traceRouter('brain-project-notice-queue-refused', { triggerId: job.trigger.id, code, receiptId, queue: queued.code ?? 'unknown' })
+            return
+        }
+        this.store.set(key, { schema_version: 1, at: new Date().toISOString(), code, receipt_id: receiptId })
+        const prompt = 'Express this fixed local project notice as one short neutral sentence in the language of the original message. '
+            + 'Do not add facts, results, numbers, paths, commands, user text or project names. Say that the local task was not dispatched, '
+            + 'that no registered local project is currently available (or that project is unavailable), and that the operator must register '
+            + 'or repair "project name = absolute directory" in the management panel and retry.\n'
+            + JSON.stringify({ kind: 'local_project_notice' })
+        const dialogueJob: DialogueJob = {
+            trigger: job.trigger, logicalSessionId: logical, scope: this.roleScope({ ...job.trigger, channel }), audience,
+            generation: this.sessionGeneration(logical), prompt, receiptId, kind: 'notice', channel,
+            fallbackText: BRAIN_PROJECT_MISSING_FALLBACK,
+        }
+        this.roleScopes.set(logical, dialogueJob.scope)
+        this.schedule(`dialogue:${logical}`, async () => {
+            const batch = this.roleQueues.next('dialogue', logical)
+            try { await this.dialogueTurn(dialogueJob) } finally { if (batch !== undefined) this.roleQueues.complete('dialogue', logical, batch.batchId) }
+        })
+        this.traceRouter('brain-project-notice', { triggerId: job.trigger.id, code, receiptId })
     }
     /**
      * Arms a bounded watchdog for one awaited role turn: a driver that never reaches quiescence (a wedged `whenIdle`) is

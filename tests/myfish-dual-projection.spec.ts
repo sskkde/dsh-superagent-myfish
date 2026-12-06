@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
-import type { Ticket } from '../src/core/index.ts'
+import { UserError, type Ticket } from '../src/core/index.ts'
 import { KV } from '../src/kv.ts'
 import { feishu, startRuntime, type Host } from './fixtures/host.ts'
 
@@ -36,7 +36,7 @@ const openRole = (input: Parameters<Host['runtime']['roleSessions']['open']>[0])
 const brainSession = () => [...h.tools.keys()].find(id => h.tools.get(id)?.has('brain_decide') || h.tools.get(id)?.has('brain_progress_notify'))
 const dialogueSession = () => [...h.agents.keys()].find(id => h.deliveries.mock.calls.some(([call]) => call.sessionId === id
   && (call.text.startsWith('Reply naturally') || call.text.includes('Express this task progress notice')
-    || call.text.includes('Express this fixed progress fallback'))))
+    || call.text.includes('Express this fixed progress fallback') || call.text.includes('Express this fixed local project notice'))))
 const deliveries = () => h.deliveries.mock.calls.map(([call]) => call)
 const traces = (kind: string) => h.runtime.store.keys('myfish:router:trace:')
   .map(key => h.runtime.store.get<Record<string, unknown>>(key))
@@ -55,7 +55,7 @@ const promptOf = (sessionId: string) => deliveries().filter(call => call.session
   && (h.tools.get(sessionId)?.has('brain_decide') || h.tools.get(sessionId)?.has('brain_progress_notify')
     ? call.text.includes('A message reached the Router') || call.text.includes('A trusted Worker callback event reached the Router')
     : call.text.includes('Reply naturally') || call.text.includes('Express this task progress notice')
-      || call.text.includes('Express this fixed progress fallback'))).at(-1)?.text ?? ''
+      || call.text.includes('Express this fixed progress fallback') || call.text.includes('Express this fixed local project notice'))).at(-1)?.text ?? ''
 async function runDialogueReply(trigger: ReturnType<typeof feishu>, text: string): Promise<{ sessionId: string; receiptId: string }> {
   await h.runtime.settings.pause(true, 'panel')
   h.runtime.receive(trigger)
@@ -397,5 +397,67 @@ describe('Wave 4C Worker callback wake and progress notify', () => {
     const callbackGuard = h.toolGuards.get(callback)?.at(-1)
     expect(callbackGuard?.({ name: 'brain_decide', arguments: { trigger_id: 'x', kind: 'ignore' } })).toBe('TOOL_NOT_IN_PROFILE')
     expect(callbackGuard?.({ name: 'brain_progress_notify', arguments: { event_id: reportEventId(ticket.id, assignmentId), action: 'silent' } })).toBeUndefined()
+  })
+})
+
+describe('local project dispatch failure notice', () => {
+  const accept = (trigger: ReturnType<typeof feishu>) => ({
+    trigger_id: trigger.id, kind: 'accept' as const, title: '本地任务', scope: '本地任务',
+  })
+  const privateTrigger = (id: string, text: string) => ({ ...feishu(id, text), privateChannel: QQ_PRIVATE_CHANNEL })
+
+  it('queues one fixed desensitized notice for localProjectMissing and dedupes by trigger id', async () => {
+    const trigger = privateTrigger('project-notice-missing', '用户私密原文 ProjectSecret /vol1/secret')
+    const brain = await runBrainTurn(trigger)
+    await expect(h.runTool(brain, 'brain_decide', accept(trigger))).rejects.toMatchObject({ code: 'localProjectMissing' })
+    await waitFor(() => dialogueSession() !== undefined)
+    const dialogue = dialogueSession()!
+    const prompt = promptOf(dialogue)
+    expect(prompt).toContain('Express this fixed local project notice')
+    expect(prompt).not.toContain('ProjectSecret')
+    expect(prompt).not.toContain('/vol1/secret')
+    expect(prompt).not.toContain('用户私密原文')
+    expect(h.runtime.roleSessions.keys().some(key => key.includes('dialogue:private:owner-1'))).toBe(true)
+    const notice = traces('brain-project-notice')
+    expect(notice).toHaveLength(1)
+    expect(notice[0]).toMatchObject({ triggerId: trigger.id, code: 'localProjectMissing', receiptId: `brain-project-missing:${trigger.id}` })
+
+    await expect(h.runTool(brain, 'brain_decide', accept(trigger))).rejects.toMatchObject({ code: 'localProjectMissing' })
+    expect(traces('brain-project-notice')).toHaveLength(1)
+    expect(traces('brain-project-notice-duplicate')).toHaveLength(1)
+
+    finishDialogue(dialogue, '本地任务未派发，请先在管理面板登记项目名和绝对目录后重试。')
+    const receiptId = `brain-project-missing:${trigger.id}`
+    await waitFor(() => h.runtime.store.receipts.get(receiptId) !== undefined)
+    expect(h.runtime.store.receipts.get(receiptId)?.channel).toEqual(QQ_PRIVATE_CHANNEL)
+  })
+
+  it.each(['localProjectUnknown', 'localProjectUnavailable'] as const)('notifies for %s without leaking values', async code => {
+    const trigger = privateTrigger(`project-notice-${code}`, '用户原文')
+    const brain = await runBrainTurn(trigger)
+    const spy = vi.spyOn(h.runtime.engine, 'decide').mockImplementationOnce(() => {
+      throw new UserError(code, { project: 'SecretProject', directory: '/vol1/secret' })
+    })
+    await expect(h.runTool(brain, 'brain_decide', accept(trigger))).rejects.toMatchObject({ code })
+    await waitFor(() => dialogueSession() !== undefined)
+    const prompt = promptOf(dialogueSession()!)
+    expect(prompt).toContain('Express this fixed local project notice')
+    expect(prompt).not.toContain('SecretProject')
+    expect(prompt).not.toContain('/vol1/secret')
+    expect(traces('brain-project-notice')[0]).toMatchObject({ triggerId: trigger.id, code, receiptId: `brain-project-missing:${trigger.id}` })
+    spy.mockRestore()
+  })
+
+  it('does not notify for a non-project UserError', async () => {
+    const trigger = feishu('project-notice-other-error', '普通消息')
+    const brain = await runBrainTurn(trigger)
+    const spy = vi.spyOn(h.runtime.engine, 'decide').mockImplementationOnce(() => {
+      throw new UserError('notAdmissible', { reason: 'not_a_member' })
+    })
+    await expect(h.runTool(brain, 'brain_decide', accept(trigger))).rejects.toMatchObject({ code: 'notAdmissible' })
+    await new Promise(resolve => setTimeout(resolve, 50))
+    expect(dialogueSession()).toBeUndefined()
+    expect(traces('brain-project-notice')).toHaveLength(0)
+    spy.mockRestore()
   })
 })

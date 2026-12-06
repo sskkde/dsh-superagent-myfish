@@ -94,7 +94,10 @@ export const KV = {
     brainWake: family<{ readonly schema_version: 1; readonly at: string; readonly kind: 'report' | 'ended' }, [eventId: string]>('myfish:brain:wake:'),
     /** Event-level dedupe shared by a real progress notice and its fixed fallback. */
     brainNotify: family<{ readonly schema_version: 1; readonly at: string; readonly kind: 'notify' | 'fallback'; readonly receipt_id?: string },
-      [eventId: string]>('myfish:brain:notify:') },
+      [eventId: string]>('myfish:brain:notify:'),
+    /** One fixed local-project rejection notice per trigger. */
+    brainProjectNotice: family<{ readonly schema_version: 1; readonly at: string; readonly code: string; readonly receipt_id: string },
+      [triggerId: string]>('myfish:brain:project-notice:') },
   /** M34 单任务批次许可（R3 SnowLuma 详案 §5.3）：原 Store/KV 内的一条授权控制记录。 */
   m34: { permit: record<import('./app/m34-run-permit.ts').M34RunPermitV1>('m34-run-permit') },
   /** Schema 11 migration: legacy main-Session queues imported into the effect table. */
