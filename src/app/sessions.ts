@@ -1,6 +1,6 @@
 /** Lifecycle, prompt/tool/skill decoration, message delivery, and budget retry tracking for orchestrator and worker DSH sessions. */
 import type { Context } from '@deepseek-ai/cordis'
-import type { Agent, AgentHandle } from '@deepseek-ai/dsh-agent'
+import type { Agent, AgentHandle, ModelSelection } from '@deepseek-ai/dsh-agent'
 import type { MessageId } from '@deepseek-ai/dsh-llm'
 import { scopeParentOf } from '@deepseek-ai/dsh-scope'
 import type { SessionId } from '@deepseek-ai/dsh-session'
@@ -14,7 +14,7 @@ import { AgentDelivery, messageId } from './delivery.ts'
 import type { Effects } from './effects.ts'
 import type { Variable } from './execution-environment.ts'
 import { RetryHealth } from './retry-health.ts'
-import { initializeRoleModel } from './role-models.ts'
+import { initializeRoleModel, resolveRoleModel } from './role-models.ts'
 import { bundledSkills } from './skill-files.ts'
 import { SKILL_PREFIX, type PromptVersion, type Prompts } from './prompts.ts'
 import type { Store } from './store.ts'
@@ -242,10 +242,19 @@ export class Sessions {
   private async createViaAgentsSetup(id: string, cwd: string, role: 'orchestrator' | 'worker', model: Parameters<typeof initializeRoleModel>[2],
     permission?: WorkerPermissionTier): Promise<AgentHandle> {
     const ctx = this.ctx
+    let selected: ModelSelection | undefined
+    let agentOptions: ModelSelection | undefined
+    if (model !== null) {
+      // Resolve once here: the same selection seeds agentOptions and initializeRoleModel; setup must not resolve again.
+      selected = await resolveRoleModel(ctx, model)
+      agentOptions = selected
+    } else {
+      agentOptions = this.hostDefaultAgentOptions()
+    }
     const setup = async (agentCtx: Context, agent: Agent): Promise<void> => {
       // The setup callback receives the agent's own context, which carries no service injections: flush persistence through
       // the plugin context that owns the injection instead of throwing on `agentCtx.sessionPersistence` (R3 §12.1).
-      await initializeRoleModel(agentCtx, agent, model, this.ctx)
+      await initializeRoleModel(agentCtx, agent, model, this.ctx, selected)
       await this.decorate(agent, agentCtx)
       if (permission !== undefined) {
         try {
@@ -256,11 +265,23 @@ export class Sessions {
     }
     this.setupSessions.add(id)
     try {
-      return await ctx.agents.create({ sessionId: id as SessionId, meta: { cwd,
+      return await ctx.agents.create({ sessionId: id as SessionId, ...(agentOptions === undefined ? {} : { agentOptions }), meta: { cwd,
         agentPreset: role === 'worker' ? WORKER_PRESET : ROUTER_PRESET }, setup })
     } finally {
       this.setupSessions.delete(id)
     }
+  }
+  /** The host's current default model, when the service is mounted and returns a non-empty provider/model pair. */
+  private hostDefaultAgentOptions(): ModelSelection | undefined {
+    try {
+      const service = this.ctx.get('agentDefaultModel' as never) as { currentSelection?: () => unknown } | undefined
+      if (typeof service !== 'object' || service === null || typeof service.currentSelection !== 'function') return undefined
+      const selection = service.currentSelection()
+      if (typeof selection !== 'object' || selection === null) return undefined
+      const { provider, model } = selection as { provider?: unknown; model?: unknown }
+      if (typeof provider !== 'string' || provider === '' || typeof model !== 'string' || model === '') return undefined
+      return { provider, model }
+    } catch { return undefined }
   }
   private async installWorkerGuardsOnce(agentCtx: Context, agent: Agent): Promise<void> {
     if (this.workerGuards.has(agent)) return

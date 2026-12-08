@@ -1,6 +1,6 @@
 import { afterEach, expect, it, vi } from 'vitest'
 import { Context } from '@deepseek-ai/cordis'
-import SystemPrompt from '@deepseek-ai/dsh-system-prompt'
+import SystemPrompt, { renderPrompt } from '@deepseek-ai/dsh-system-prompt'
 import { agentEvents, installModelSelection, type Agent, type ModelSelection, type ModelSelectionRef } from '@deepseek-ai/dsh-agent'
 import { Session, SessionId } from '@deepseek-ai/dsh-session'
 import { ReasoningEffortId } from '@deepseek-ai/dsh-llm'
@@ -43,7 +43,8 @@ it('lets a later explicit selection win without changing the in-flight assembled
   Object.defineProperty(host, 'current', { value: manual, configurable: true })
   const event = agent.session.append('model/selection', manual); ctx.emit('session/event', agent.session, event)
   expect(await request()).toEqual({ provider: 'worker', model: 'one' })
-  await ctx.systemPrompt.assemble()
+  const reassembled = await ctx.systemPrompt.assemble()
+  expect(reassembled.variables).toMatchObject({ provider: 'manual', model: 'two' })
   expect(await request()).toEqual(manual)
 })
 it.each(['header', 'selection'])('preserves a resumed Session with existing %s', async kind => {
@@ -62,4 +63,32 @@ it('inherits the host when unset and fails unavailable routes before recording a
   resolve.mockRejectedValueOnce(new Error('unknown provider'))
   await expect(initializeRoleModel(ctx, agent, { provider: 'unknown', model: 'x' })).rejects.toThrow('unknown provider')
   expect(agent.session.snapshotEvents().some(event => event.type === 'model/selection')).toBe(false)
+})
+it('renders the deployment persona on the second step from the persisted request header without installModelSelection', async () => {
+  const ctx = new Context(); contexts.push(ctx)
+  await ctx.plugin(SystemPrompt, { personaPrefix: 'You are a coding agent powered by the {{model}} model.' })
+  ctx.reflect.provide('llm', { resolveCallConfig: vi.fn(async value => value) })
+  ctx.reflect.provide('sessionPersistence', { flush: vi.fn(async () => {}) })
+  const session = Session.create(SessionId('role-model-header-only'))
+  const agent = { ctx, session } as Agent
+  await initializeRoleModel(ctx, agent, { provider: 'worker-provider', model: 'worker-model' })
+  // Step 1 seeds the role model into assembly and its request.
+  const first = await ctx.systemPrompt.assemble()
+  expect(first.variables).toMatchObject({ provider: 'worker-provider', model: 'worker-model' })
+  const selected = await agentEvents(ctx, agent).waterfall('agent/request', { turn: 1, step: 1, signal: new AbortController().signal },
+    async () => ({ provider: 'seed', model: 'seed' }))
+  expect(selected).toEqual({ provider: 'worker-provider', model: 'worker-model' })
+  // Persist the header: the next assembly has initial=false and no installModelSelection to supply the variables.
+  const event = session.append('request/header', { header: { config: selected }, reason: 'initial' })
+  ctx.emit('session/event', session, event)
+  const second = await ctx.systemPrompt.assemble()
+  expect(second.variables).toMatchObject({ provider: 'worker-provider', model: 'worker-model' })
+  expect(renderPrompt(second)).toContain('powered by the worker-model model')
+})
+it('reuses a pre-resolved selection without resolving the role model again', async () => {
+  const { ctx, agent, resolve } = await fixture()
+  const resolved = { provider: 'worker', model: 'preset', reasoningEffort: ReasoningEffortId('low') }
+  await initializeRoleModel(ctx, agent, { provider: 'worker', model: 'preset' }, ctx, resolved)
+  expect(resolve).not.toHaveBeenCalled()
+  expect((await ctx.systemPrompt.assemble()).variables).toMatchObject({ provider: 'worker', model: 'preset' })
 })

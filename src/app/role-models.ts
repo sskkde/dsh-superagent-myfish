@@ -14,10 +14,11 @@ export async function resolveRoleModel(ctx: Context, model: RoleModel): Promise<
 /** Seed a role's configured model onto a brand-new session before its first request, leaving later manual or durable selections intact.
  * `persist` is the context that owns the persistence injection: inside `agents.create({ setup })` DSH hands the setup callback the
  * agent's own context, which carries no service injections, so the caller passes its own context to flush with (R3 §12.1). */
-export async function initializeRoleModel(ctx: Context, agent: Agent, model: RoleModel | null, persist: Context = ctx): Promise<void> {
+export async function initializeRoleModel(ctx: Context, agent: Agent, model: RoleModel | null, persist: Context = ctx,
+  resolved?: ModelSelection): Promise<void> {
   if (!model) return
   if (agent.session.requestHeader() || agent.session.snapshotEvents().some(event => event.type === 'model/selection')) return
-  const selected = await resolveRoleModel(ctx, model)
+  const selected = resolved ?? await resolveRoleModel(ctx, model)
   // Avoid selectModel because it mutates the global DSH default; inject the selection for the initial request only.
   agent.session.append('model/selection', selected)
   let initial = true
@@ -28,7 +29,15 @@ export async function initializeRoleModel(ctx: Context, agent: Agent, model: Rol
         const selection = initial ? selected : undefined
         const result = await next()
         assembled = selection
-        return selection ? { ...result, variables: { ...result.variables, provider: selection.provider, model: selection.model } } : result
+        if (selection) return { ...result, variables: { ...result.variables, provider: selection.provider, model: selection.model } }
+        // Later steps have no initial selection and may have no installModelSelection in the plain create path: recover the
+        // persisted header only for the variables still missing, never overriding a route installed around us.
+        if (result.variables?.provider !== undefined && result.variables?.model !== undefined) return result
+        const header = agent.session.requestHeader()?.config
+        if (header === undefined) return result
+        return { ...result, variables: { ...result.variables,
+          ...(result.variables?.provider === undefined ? { provider: header.provider } : {}),
+          ...(result.variables?.model === undefined ? { model: header.model } : {}) } }
       }, { prepend: true }),
       agent.ctx.on('agent/request', async (_payload, next) => {
         const result = await next()

@@ -89,6 +89,15 @@ describe('R2 product Runtime composition', () => {
     expect(receipt.text).toBe(DIALOGUE_FALLBACK)
     expect(receipt.channel).toMatchObject({ source: 'feishu' })
     expect(receipt.channel.address.messageId).toBeTruthy()
+    // Retry and fallback are observable, but only through controlled reason codes and booleans.
+    const traces = h.runtime.store.keys('myfish:router:trace:')
+      .map(key => h.runtime.store.get(key as never) as Record<string, unknown> | undefined)
+      .filter((trace): trace is Record<string, unknown> => trace !== undefined)
+    const retryTrace = traces.find(trace => trace.kind === 'dialogue-validate-retry' && trace.triggerId === trigger.id)
+    const fallbackTrace = traces.find(trace => trace.kind === 'dialogue-fallback' && trace.triggerId === trigger.id)
+    expect(retryTrace).toMatchObject({ code: 'DIALOGUE_EMPTY_TEXT', emptyReply: true })
+    expect(fallbackTrace).toMatchObject({ firstCode: 'DIALOGUE_EMPTY_TEXT', retryCode: 'DIALOGUE_EMPTY_TEXT', emptyReply: true, fallbackKind: 'default' })
+    expect(JSON.stringify([retryTrace, fallbackTrace])).not.toContain('你好')
     // The legacy direct-send tools remain absent from every role surface.
     expect(h.tools.get(h.runtime.masterId)!.has('orchestrator_reply')).toBe(false)
   })
@@ -210,6 +219,23 @@ describe('R2 product Runtime composition', () => {
     await until(() => roleSessions().length === 1)
     const role = roleSessions()[0]!
     expect(h.createdOptions.get(role)?.agentOptions).toEqual({ provider: 'eval-provider', model: 'eval-model', reasoningEffort: 'low' })
+  })
+
+  it('creates a Worker Session with the configured executor model as agentOptions', async () => {
+    const settings = h.runtime.store.settings()
+    h.runtime.store.saveSettings(SettingsSchema.parse({ ...settings,
+      executor: { ...settings.executor, model: { provider: 'worker-provider', model: 'worker-model', reasoningEffort: 'high' } } }))
+    const id = 'worker-configured-model'
+    await h.runtime.sessions.ensure(id, h.directory, 'worker configured model', 'worker')
+    expect(h.createdOptions.get(id)?.agentOptions).toEqual({ provider: 'worker-provider', model: 'worker-model', reasoningEffort: 'high' })
+  })
+
+  it('creates a Worker Session with the host default model when executor.model is null', async () => {
+    const settings = h.runtime.store.settings()
+    h.runtime.store.saveSettings(SettingsSchema.parse({ ...settings, executor: { ...settings.executor, model: null } }))
+    const id = 'worker-host-model'
+    await h.runtime.sessions.ensure(id, h.directory, 'worker host model', 'worker')
+    expect(h.createdOptions.get(id)?.agentOptions).toEqual({ provider: 'host-provider', model: 'host-model' })
   })
 
   it('keeps the B6 real Brain override ahead of the configured and host routes', async () => {

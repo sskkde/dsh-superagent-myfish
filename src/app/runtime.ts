@@ -4031,14 +4031,26 @@ export class Runtime extends Service implements SourceHost {
         this.admission.assert(job.scope)
         this.assertSourcesCurrent(job.logicalSessionId, job.generation)
         if (!checked.ok) {
+            const firstCode = checked.code
+            this.traceRouter('dialogue-validate-retry', { logicalSessionId: job.logicalSessionId, triggerId: job.trigger.id,
+                dialogueKind: job.kind, code: firstCode, emptyReply: reply.text.trim() === '' })
             reply = await ask('Your previous answer was not acceptable. Reply with one short natural sentence only, no task facts, numbers or commands.', false)
             text = reply.text
             sentMessageId = reply.messageId
             checked = validateDialogueFinal({ kind: 'chat', text })
-            if (!checked.ok) text = job.fallbackText ?? DIALOGUE_FALLBACK
-            else text = checked.value.kind === 'chat' ? checked.value.text : job.fallbackText ?? DIALOGUE_FALLBACK
+            if (!checked.ok || checked.value.kind !== 'chat') {
+                this.traceRouter('dialogue-fallback', { logicalSessionId: job.logicalSessionId, triggerId: job.trigger.id,
+                    dialogueKind: job.kind, firstCode, retryCode: checked.ok ? `DIALOGUE_UNEXPECTED_KIND:${checked.value.kind}` : checked.code,
+                    emptyReply: reply.text.trim() === '', fallbackKind: job.fallbackText !== undefined ? 'job' : 'default' })
+                text = job.fallbackText ?? DIALOGUE_FALLBACK
+            } else text = checked.value.text
+        } else if (checked.value.kind !== 'chat') {
+            this.traceRouter('dialogue-fallback', { logicalSessionId: job.logicalSessionId, triggerId: job.trigger.id,
+                dialogueKind: job.kind, firstCode: `DIALOGUE_UNEXPECTED_KIND:${checked.value.kind}`, retryCode: null,
+                emptyReply: reply.text.trim() === '', fallbackKind: job.fallbackText !== undefined ? 'job' : 'default' })
+            text = job.fallbackText ?? DIALOGUE_FALLBACK
         } else {
-            text = checked.value.kind === 'chat' ? checked.value.text : job.fallbackText ?? DIALOGUE_FALLBACK
+            text = checked.value.text
         }
         // The sent text must equal the assistant message exactly: a fallback/template is not an assistant final, so it
         // never becomes an assistant capture binding.
