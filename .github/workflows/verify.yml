@@ -1,0 +1,173 @@
+name: verify
+
+# Typecheck, the currently green targeted tests, build and the deployable tarball.
+# The full suite still has 18 known baseline failures; this workflow only runs the
+# six spec files that are green as of 2026-12-08 (58 cases).
+
+on:
+  push:
+    branches: [myfish-r1]
+  pull_request:
+    branches: [myfish-r1]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: verify-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  DSH_RUNTIME_VERSION: 0.2.1-rc.2
+
+jobs:
+  verify:
+    name: typecheck + targeted tests + build
+    # Fork PRs cannot read repository secrets, so only run for branches in this repo.
+    if: >-
+      github.event_name != 'pull_request'
+      || github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 1
+          persist-credentials: false
+
+      # pnpm-workspace.yaml links the DSH runtime at ../../../dsh-runtime-021rc2 relative to the
+      # repository root, and devDependencies link dsh-my-fish at ../dsh-my-fish. Reproduce that
+      # exact layout instead of relying on actions/checkout paths outside the workspace.
+      - name: Resolve checkout layout
+        id: paths
+        run: |
+          set -euo pipefail
+          runtime="$(realpath -m "$GITHUB_WORKSPACE/../../..")/dsh-runtime-021rc2"
+          sibling="$(realpath -m "$GITHUB_WORKSPACE/..")"
+          printf 'runtime=%s\n' "$runtime" >> "$GITHUB_OUTPUT"
+          printf 'sibling=%s\n' "$sibling" >> "$GITHUB_OUTPUT"
+          printf 'RUNTIME_DIR=%s\n' "$runtime" >> "$GITHUB_ENV"
+          printf 'SIBLING_DIR=%s\n' "$sibling" >> "$GITHUB_ENV"
+          printf 'runtime dir: %s\nsibling dir: %s\n' "$runtime" "$sibling"
+
+      - name: Set up pnpm
+        uses: pnpm/action-setup@v4
+        with:
+          version: 11.7.0
+          run_install: false
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22.23.4
+          cache: pnpm
+
+      # The runtime tree is ~881 MB; cache it by pinned version so only the first run downloads it.
+      - name: Restore DSH runtime
+        id: runtime-cache
+        uses: actions/cache@v4
+        with:
+          path: ${{ steps.paths.outputs.runtime }}
+          key: dsh-runtime-${{ runner.os }}-${{ env.DSH_RUNTIME_VERSION }}-v1
+
+      # @deepseek-ai/dsh@0.2.1-rc.2 is public on registry.npmjs.org, so no registry credentials are needed.
+      - name: Install DSH runtime
+        if: steps.runtime-cache.outputs.cache-hit != 'true'
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNTIME_DIR"
+          npm install --prefix "$RUNTIME_DIR" --no-audit --no-fund --loglevel=error \
+            "@deepseek-ai/dsh@${DSH_RUNTIME_VERSION}"
+
+      - name: Verify runtime link targets
+        run: |
+          set -euo pipefail
+          missing=0
+          while read -r name; do
+            if [ ! -e "$RUNTIME_DIR/node_modules/$name" ]; then
+              echo "::error::pnpm override target missing from runtime: $name"
+              missing=1
+            fi
+          done < <(grep -o '@deepseek-ai/[a-z0-9-]*' pnpm-workspace.yaml | sort -u)
+          exit "$missing"
+
+      - name: Clone sibling package dsh-my-fish
+        env:
+          DSH_MY_FISH_PAT: ${{ secrets.DSH_MY_FISH_PAT }}
+        run: |
+          set -euo pipefail
+          if [ -z "${DSH_MY_FISH_PAT:-}" ]; then
+            echo "::error::repository secret DSH_MY_FISH_PAT is missing"
+            exit 1
+          fi
+          askpass="$RUNNER_TEMP/git-askpass.sh"
+          cat > "$askpass" <<'SCRIPT'
+          #!/bin/sh
+          case "$1" in
+            *Username*) printf 'x-access-token\n' ;;
+            *Password*) printf '%s\n' "$DSH_MY_FISH_PAT" ;;
+          esac
+          SCRIPT
+          chmod 700 "$askpass"
+          export GIT_ASKPASS="$askpass" GIT_TERMINAL_PROMPT=0
+          git clone --depth 1 --branch main \
+            https://github.com/sskkde/dsh-my-fish.git "$SIBLING_DIR/dsh-my-fish"
+          rm -f "$askpass"
+
+      - name: Build sibling package dsh-my-fish
+        working-directory: ${{ steps.paths.outputs.sibling }}/dsh-my-fish
+        run: |
+          set -euo pipefail
+          npm ci --no-audit --no-fund --loglevel=error
+          npm run build
+          test -f lib/index.d.ts
+
+      - name: Install dependencies
+        run: |
+          set -euo pipefail
+          pnpm install --frozen-lockfile --prefer-offline
+
+      - name: Typecheck
+        run: pnpm typecheck
+
+      # NODE_ENV must stay unset: jsdom-backed specs fail when it is set by the environment.
+      - name: Targeted tests
+        run: |
+          set -euo pipefail
+          env -u NODE_ENV pnpm test \
+            tests/role-models.spec.ts \
+            tests/r1-r2-product-path.spec.ts \
+            tests/r2-roles.spec.ts \
+            tests/myfish-role-prompts.spec.ts \
+            tests/local-worker-permissions.spec.ts \
+            tests/worker-subagent-guard.spec.ts
+
+      - name: Build
+        run: pnpm build
+
+      - name: Pack tarball
+        run: |
+          set -euo pipefail
+          mkdir -p artifacts
+          npm pack --pack-destination artifacts > /dev/null
+          sha256sum artifacts/*.tgz | tee artifacts/sha256sum.txt
+          {
+            echo '### dsh-superagent artifact'
+            echo ''
+            echo '```'
+            cat artifacts/sha256sum.txt
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: dsh-superagent-${{ github.sha }}
+          path: |
+            artifacts/*.tgz
+            artifacts/sha256sum.txt
+          retention-days: 14
+          if-no-files-found: error
