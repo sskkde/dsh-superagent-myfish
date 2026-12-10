@@ -3,7 +3,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { feishu, MEMBER, startRuntime, type Host } from './fixtures/host.ts'
-import { WORK_TOOLS, WORK_WRITE_TOOLS, workerToolAllowlist } from '../src/app/sessions.ts'
+import { WORK_DELEGATION_TOOLS, WORK_JOB_TOOLS, WORK_TOOLS, WORK_WRITE_TOOLS, workerToolAllowlist } from '../src/app/sessions.ts'
 import { resolveTier, tierRevision, tierToolRefusal } from '../src/app/local-tiers.ts'
 import { workerSessionId } from '../src/executor/dsh.ts'
 
@@ -63,6 +63,29 @@ describe('local worker tier tool surface', () => {
     expect(workerToolAllowlist('read-only', available)).not.toContain('bash')
     expect(workerToolAllowlist('workspace-write', available)).toEqual(expect.arrayContaining(['write', 'edit', 'bash']))
     expect(workerToolAllowlist('danger-full-access', available)).toEqual(expect.arrayContaining(WORK_WRITE_TOOLS))
+  })
+
+  it('keeps job tools writable-tier-only and delegation tools parent-only', () => {
+    const available = () => true
+    expect(workerToolAllowlist('read-only', available)).toEqual([...WORK_TOOLS])
+    expect(workerToolAllowlist('read-only', available, { delegation: false })).toEqual([...WORK_TOOLS])
+    expect(workerToolAllowlist('read-only', available, { delegation: true }))
+      .toEqual([...WORK_TOOLS, ...WORK_DELEGATION_TOOLS])
+    expect(workerToolAllowlist('workspace-write', available))
+      .toEqual([...WORK_TOOLS, ...WORK_WRITE_TOOLS, ...WORK_JOB_TOOLS])
+    expect(workerToolAllowlist('workspace-write', available, { delegation: true }))
+      .toEqual([...WORK_TOOLS, ...WORK_WRITE_TOOLS, ...WORK_JOB_TOOLS, ...WORK_DELEGATION_TOOLS])
+    expect(workerToolAllowlist('danger-full-access', available, { delegation: true }))
+      .toEqual([...WORK_TOOLS, ...WORK_WRITE_TOOLS, ...WORK_JOB_TOOLS, ...WORK_DELEGATION_TOOLS])
+    for (const tier of ['read-only', 'workspace-write', 'danger-full-access'] as const) {
+      for (const name of WORK_JOB_TOOLS) {
+        expect(workerToolAllowlist(tier, available, { delegation: true }).includes(name)).toBe(tier !== 'read-only')
+      }
+      for (const name of WORK_DELEGATION_TOOLS) {
+        expect(workerToolAllowlist(tier, available, { delegation: false })).not.toContain(name)
+      }
+    }
+    expect(workerToolAllowlist('read-only', () => false, { delegation: true })).toEqual([])
   })
 })
 

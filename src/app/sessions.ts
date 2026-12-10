@@ -93,9 +93,17 @@ declare module '@deepseek-ai/cordis' {
  */
 export const WORK_TOOLS = ['read', 'read_image', 'glob', 'grep', 'skill', 'todo_write']
 export const WORK_WRITE_TOOLS = ['write', 'edit', 'bash', 'pwsh']
-/** The visible work tools for one effective tier; read-only never exposes a write/shell tool. */
-export const workerToolAllowlist = (tier: WorkerPermissionTier, available: (name: string) => boolean): string[] =>
-  (tier === 'read-only' ? WORK_TOOLS : [...WORK_TOOLS, ...WORK_WRITE_TOOLS]).filter(available)
+/** Background job tools, exposed only beside the writable tiers. */
+export const WORK_JOB_TOOLS = ['job_output', 'job_list', 'job_kill']
+/** Controlled delegation tools, exposed only to a parent Worker, never to its subagents. */
+export const WORK_DELEGATION_TOOLS = ['subagent', 'list_subagent_models', 'send_message', 'interrupt_agent']
+/** The visible work tools for one effective tier; read-only never exposes a write/shell/job tool. */
+export const workerToolAllowlist = (tier: WorkerPermissionTier, available: (name: string) => boolean,
+  options?: { readonly delegation?: boolean }): string[] => {
+  const base = tier === 'read-only' ? WORK_TOOLS : [...WORK_TOOLS, ...WORK_WRITE_TOOLS, ...WORK_JOB_TOOLS]
+  const candidates = options?.delegation === true ? [...base, ...WORK_DELEGATION_TOOLS] : base
+  return candidates.filter(available)
+}
 
 /** Explicit local tool surface for role sessions; unknown tools fail closed rather than bypassing inherited-scope restrictions. */
 export const ALLOWED_LOCAL_TOOLS = Object.freeze([
@@ -242,6 +250,13 @@ export class Sessions {
   private async createViaAgentsSetup(id: string, cwd: string, role: 'orchestrator' | 'worker', model: Parameters<typeof initializeRoleModel>[2],
     permission?: WorkerPermissionTier): Promise<AgentHandle> {
     const ctx = this.ctx
+    const presets = ctx.get('agentPresets' as never) as {
+      resolve?: (id?: string) => Promise<{ id: string }>
+      mount?: (agentCtx: Context, id?: string) => Promise<{ id: string }>
+    } | undefined
+    const wantedPreset = role === 'worker' ? WORKER_PRESET : ROUTER_PRESET
+    // Fail closed before a Session exists when the registry cannot resolve the role's preset.
+    const resolvedPreset = typeof presets?.resolve === 'function' ? (await presets.resolve(wantedPreset)).id : wantedPreset
     let selected: ModelSelection | undefined
     let agentOptions: ModelSelection | undefined
     if (model !== null) {
@@ -252,6 +267,9 @@ export class Sessions {
       agentOptions = this.hostDefaultAgentOptions()
     }
     const setup = async (agentCtx: Context, agent: Agent): Promise<void> => {
+      // Mount the role preset first, as sessionController.composeAgent does: decorate/workOnly/restrictMaster must see the
+      // preset's scope and tools. A minimal host without a preset registry keeps the historical bare setup.
+      if (typeof presets?.mount === 'function') await presets.mount(agentCtx, resolvedPreset)
       // The setup callback receives the agent's own context, which carries no service injections: flush persistence through
       // the plugin context that owns the injection instead of throwing on `agentCtx.sessionPersistence` (R3 §12.1).
       await initializeRoleModel(agentCtx, agent, model, this.ctx, selected)
@@ -266,7 +284,7 @@ export class Sessions {
     this.setupSessions.add(id)
     try {
       return await ctx.agents.create({ sessionId: id as SessionId, ...(agentOptions === undefined ? {} : { agentOptions }), meta: { cwd,
-        agentPreset: role === 'worker' ? WORKER_PRESET : ROUTER_PRESET }, setup })
+        agentPreset: resolvedPreset }, setup })
     } finally {
       this.setupSessions.delete(id)
     }
@@ -429,7 +447,7 @@ export class Sessions {
         binding.disposers.push(this.restrictMaster(agent, agentCtx))
       } else {
         // An Executor Session keeps the profile's work tools it has, which DSH requires to be known; its own tools are not masked.
-        binding.disposers.push(...this.workOnly(agent, ticket!.id, agentCtx))
+        binding.disposers.push(...this.workOnly(agent, ticket!.id, agentCtx, { delegation: true }))
         await this.installWorkerGuardsOnce(agentCtx, agent)
       }
       // Check the complete scope-local registration once: restrict() does not mask tools registered in this scope.
@@ -488,13 +506,48 @@ export class Sessions {
    * (see the executor). Read inherited tools through the parent scope, which includes the preset's tools. The global view
    * misses preset tools; the agent's own view also includes local tools such as subagent, which restrict refuses to name.
    */
-  private workOnly(agent: Agent, ticketId: string, agentCtx: Context = agent.ctx): (() => void)[] {
+  private workOnly(agent: Agent, ticketId: string, agentCtx: Context = agent.ctx,
+    options?: { readonly delegation?: boolean }): (() => void)[] {
     const store = this.host.store
-    const parent = scopeParentOf(agent)
     const authority = this.host.tierFor?.(ticketId)
     const tier = authority?.tier ?? 'read-only'
-    const allow = workerToolAllowlist(tier, name => agentCtx.tools.get(name, parent) !== undefined)
-    return [agentCtx.tools.restrict({ allow }), agentCtx.tools.guard(execution => {
+    const delegation = options?.delegation === true
+    let restrictDisposer: (() => void) | undefined
+    let guardDisposer: (() => void) | undefined
+    let lastKey: string | undefined
+    let reconciling = false
+    let disposed = false
+    const removers: (() => void)[] = []
+    const applyRestrict = (): void => {
+      if (disposed) return
+      const parent = scopeParentOf(agent)
+      const nextAllow = workerToolAllowlist(tier, name => agentCtx.tools.get(name, parent) !== undefined, { delegation })
+      const nextKey = nextAllow.join('\0')
+      // `restrict()` announces `tools/change`; an identical mask must not loop back into another restrict.
+      if (nextKey === lastKey) return
+      reconciling = true
+      const previous = restrictDisposer
+      try {
+        // Install the replacement before lifting the previous one: failing here must never leave an unrestricted window.
+        restrictDisposer = agentCtx.tools.restrict({ allow: nextAllow })
+        lastKey = nextKey
+        if (previous !== undefined) {
+          try { previous() } catch (error) {
+            this.ctx.logger.warn('dsh-superagent could not lift the previous Worker tool restriction: %s', String(error))
+          }
+        }
+      } catch (error) {
+        this.ctx.logger.warn('dsh-superagent could not update the Worker tool restriction for %s: %s', agent.id, String(error))
+        if (previous === undefined) {
+          try { restrictDisposer = agentCtx.tools.restrict({ allow: [] }); lastKey = '' } catch (fallbackError) {
+            this.ctx.logger.warn('dsh-superagent could not install the fail-closed Worker tool restriction for %s: %s', agent.id, String(fallbackError))
+          }
+        }
+      } finally { reconciling = false }
+    }
+    // 0ms fail-closed: an empty mask is installed before any asynchronous preset tool can arrive.
+    applyRestrict()
+    guardDisposer = agentCtx.tools.guard(execution => {
       const current = store.tickets.get(ticketId)
       if (!current || !liveTicket(current)) return 'Ticket ended; new work needs a new authorized ticket'
       const tierRefusal = execution === undefined ? undefined : this.host.tierRefusal?.(ticketId, execution.name)
@@ -502,7 +555,27 @@ export class Sessions {
       // R3 §3.1: the durable delegated task budget is charged (or refused) on every real dispatch of this Session —
       // built-in work tools included, not only the registered control tools.
       return this.host.budgetRefusal?.(ticketId, 'work') ?? undefined
-    })]
+    })
+    if (typeof this.ctx.on === 'function') {
+      const reconcile = (): void => {
+        if (reconciling || disposed) return
+        try { applyRestrict() } catch (error) {
+          this.ctx.logger.warn('dsh-superagent could not reconcile the Worker tools for %s: %s', agent.id, String(error))
+        }
+      }
+      removers.push(this.ctx.on('tools/change', reconcile))
+      removers.push(this.ctx.on('agent-preset/selected', (sessionId: string) => { if (sessionId === agent.id) reconcile() }))
+    }
+    return [() => {
+      disposed = true
+      for (const remove of removers.splice(0)) {
+        try { remove() } catch (error) { this.ctx.logger.warn('dsh-superagent could not remove a Worker tool listener: %s', String(error)) }
+      }
+      const restrict = restrictDisposer; restrictDisposer = undefined
+      try { restrict?.() } catch (error) { this.ctx.logger.warn('dsh-superagent could not release the Worker tool restriction: %s', String(error)) }
+      const guard = guardDisposer; guardDisposer = undefined
+      try { guard?.() } catch (error) { this.ctx.logger.warn('dsh-superagent could not release the Worker tool guard: %s', String(error)) }
+    }]
   }
   /**
    * A subagent of an Executor Session, or of one of its subagents, which runs under DSH's `standard` preset with the worker's
@@ -535,7 +608,7 @@ export class Sessions {
         return
       }
     }
-    this.bindings.set(agent, { disposers: this.workOnly(agent, ticketId, agentCtx), subagent: true, subagentTicketId: ticketId })
+    this.bindings.set(agent, { disposers: this.workOnly(agent, ticketId, agentCtx, { delegation: false }), subagent: true, subagentTicketId: ticketId })
   }
   /** Register the skills of a prompt version in the agent's skill scope, in place of an earlier version's. */
   private bindSkills(binding: SessionBinding, version: PromptVersion): void {

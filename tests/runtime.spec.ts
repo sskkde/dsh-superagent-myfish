@@ -184,7 +184,8 @@ beforeEach(async () => {
         const agentCtx = new Context()
         const preset = {}
         const inherited = ['bash', 'read', 'read_image', 'skill', 'job_output', 'job_list', 'job_kill', 'grep', 'web_search',
-            'ask_user_question', 'plugin_manager', 'schedule_create', 'create_goal', 'session_create', 'session_send_message', 'feishu_doc_edit']
+            'ask_user_question', 'plugin_manager', 'schedule_create', 'create_goal', 'session_create', 'session_send_message', 'feishu_doc_edit',
+            'subagent', 'list_subagent_models', 'send_message', 'interrupt_agent']
         const sessionTools = new Map<string, RegisteredTool>()
         tools.set(sessionId, sessionTools)
         agentCtx.reflect.provide('tools', {
@@ -192,10 +193,10 @@ beforeEach(async () => {
                 sessionTools.set(tool.name,
                     tool); return () => sessionTools.delete(tool.name)
             },
-            // Preset tools are inherited; subagent is registered on the agent itself and cannot be named by restrict.
+            // Preset tools, including the delegation and job tools, are inherited and may be named by restrict.
             get: (name: string, scope?: object) => {
                 const own = scope === agents.get(sessionId)
-                return (scope === preset || own) && inherited.includes(name) || own && name === 'subagent' ? { name } : undefined
+                return (scope === preset || own) && inherited.includes(name) ? { name } : undefined
             },
             restrict: vi.fn((rule: { allow: string[] }) => {
                 // Role sessions (role-*) legally carry the MyFish task/brain surfaces; list the exact tools instead of
@@ -1949,7 +1950,8 @@ it('keeps unverified shell and profile executors closed in role tool surfaces �
         }
     }
     expect(allow(runtime.masterId)).toEqual(['skill', 'read', 'read_image'])
-    expect(allow(sessionId)).toEqual(['read', 'read_image', 'grep', 'skill']) // R2 §8.3：未验证网络面（web_search）默认关闭
+    // The parent Worker also carries the controlled delegation tools; the network surface stays closed.
+    expect(allow(sessionId)).toEqual(['read', 'read_image', 'grep', 'skill', 'subagent', 'list_subagent_models', 'send_message', 'interrupt_agent'])
 })
 
 it('keeps the main Session shell-free independently of preset lookup — R2 §8.3/UT19', async () => {
@@ -1981,7 +1983,7 @@ it('refuses an ended ticket\'s worker its tools and keeps unverified shell tools
     expect(restricts.get(runtime.masterId)).toEqual([{ allow: ['skill', 'read', 'read_image'] }])
     // A worker keeps only the profile's work tools: none that ask a person, change the profile, schedule or start work outside
     // the worker slots, reach other Sessions or edit documents, whenever they were registered.
-    expect(restricts.get(sessionId)).toEqual([{ allow: ['read', 'read_image', 'grep', 'skill'] }]) // R2 §8.3：web_search 默认关闭
+    expect(restricts.get(sessionId)).toEqual([{ allow: ['read', 'read_image', 'grep', 'skill', 'subagent', 'list_subagent_models', 'send_message', 'interrupt_agent'] }])
 })
 
 it('[UT07-NEG-03] fails closed without the setup API and fences an unverified session generation — R2 §8.2', async () => {

@@ -3,7 +3,7 @@ import { Context } from '@deepseek-ai/cordis'
 import type { Agent } from '@deepseek-ai/dsh-agent'
 import type { Session } from '@deepseek-ai/dsh-session'
 import { SessionId } from '@deepseek-ai/dsh-session'
-import { Sessions } from '../src/app/sessions.ts'
+import { Sessions, WORK_DELEGATION_TOOLS } from '../src/app/sessions.ts'
 import { MANAGED_PERMISSION_COMMAND_DENIED, type SandboxPolicyResolver, type WorkerPermissionTier } from '../src/app/worker-permissions.ts'
 
 const TICKET = 'a'.repeat(32)
@@ -48,12 +48,15 @@ function harness(options: { childMode: WorkerPermissionTier; childCwd?: string; 
   const agents = new Map<string, Agent>([[WORKER, parent.agent], [child.agent.id, child.agent]])
   ctx.reflect.provide('agents', { get: (id: string) => agents.get(id) })
   const toolGuards: unknown[] = []
+  const restrictions: { allow: string[] }[] = []
+  const visibleTools = new Set(['read', 'read_image', 'glob', 'grep', 'write', 'edit', 'bash',
+    'job_output', 'job_list', 'job_kill', ...WORK_DELEGATION_TOOLS])
   const agentCtx = {
     get: (name: string) => name === 'commands' ? commands : undefined,
     inject: async (_names: readonly string[], callback: (scope: { commands: ReturnType<typeof fakeCommands> }) => void) => { callback({ commands }) },
     tools: {
-      get: () => undefined,
-      restrict: () => () => {},
+      get: (name: string) => visibleTools.has(name) ? { name } : undefined,
+      restrict: (rule: { allow: string[] }) => { restrictions.push({ allow: [...rule.allow] }); return () => {} },
       guard: (guard: unknown) => { toolGuards.push(guard); return () => {} },
     },
     logger: { warn: vi.fn() },
@@ -84,7 +87,7 @@ function harness(options: { childMode: WorkerPermissionTier; childCwd?: string; 
   const limit = (agent: Agent) => (sessions as unknown as { limitSubagent(agent: Agent, agentCtx: Context): Promise<void> })
     .limitSubagent(agent, agentCtx)
   const bindings = (sessions as unknown as { bindings: Map<Agent, { subagent?: true; subagentTicketId?: string }> }).bindings
-  return { ctx, sessions, commands, parent, child, agentCtx, policy, usage, limit, bindings }
+  return { ctx, sessions, commands, parent, child, agentCtx, policy, usage, limit, bindings, restrictions }
 }
 
 afterEach(() => { vi.restoreAllMocks() })
@@ -96,6 +99,14 @@ describe('worker native subagent guard', () => {
     expect(host.bindings.get(host.child.agent)).toMatchObject({ subagent: true, subagentTicketId: TICKET })
     expect(host.commands.find('permission')?.handler()).toEqual({ kind: 'error', text: MANAGED_PERMISSION_COMMAND_DENIED })
     expect(host.child.agent.cancel).not.toHaveBeenCalled()
+  })
+
+  it('keeps read tools and never exposes delegation tools to a subagent', async () => {
+    const host = harness()
+    await host.limit(host.child.agent)
+    const allow = host.restrictions.at(-1)?.allow ?? []
+    expect(allow).toEqual(expect.arrayContaining(['read', 'glob', 'grep']))
+    for (const name of WORK_DELEGATION_TOOLS) expect(allow).not.toContain(name)
   })
 
   it('charges subagent assistant usage to the parent ticket through the explicit ticket id', async () => {
