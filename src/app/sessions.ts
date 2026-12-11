@@ -548,6 +548,9 @@ export class Sessions {
     // 0ms fail-closed: an empty mask is installed before any asynchronous preset tool can arrive.
     applyRestrict()
     guardDisposer = agentCtx.tools.guard(execution => {
+      if (!delegation && execution !== undefined && WORK_DELEGATION_TOOLS.includes(execution.name)) {
+        return 'SUBAGENT_DELEGATION_NOT_ALLOWED'
+      }
       const current = store.tickets.get(ticketId)
       if (!current || !liveTicket(current)) return 'Ticket ended; new work needs a new authorized ticket'
       const tierRefusal = execution === undefined ? undefined : this.host.tierRefusal?.(ticketId, execution.name)

@@ -87,7 +87,7 @@ function harness(options: { childMode: WorkerPermissionTier; childCwd?: string; 
   const limit = (agent: Agent) => (sessions as unknown as { limitSubagent(agent: Agent, agentCtx: Context): Promise<void> })
     .limitSubagent(agent, agentCtx)
   const bindings = (sessions as unknown as { bindings: Map<Agent, { subagent?: true; subagentTicketId?: string }> }).bindings
-  return { ctx, sessions, commands, parent, child, agentCtx, policy, usage, limit, bindings, restrictions }
+  return { ctx, sessions, commands, parent, child, agentCtx, policy, usage, limit, bindings, restrictions, toolGuards }
 }
 
 afterEach(() => { vi.restoreAllMocks() })
@@ -124,6 +124,14 @@ describe('worker native subagent guard', () => {
     expect(host.child.agent.cancel).toHaveBeenCalled()
     expect(host.bindings.get(host.child.agent)).toBeUndefined()
     expect(host.commands.find('permission')).toBeDefined()
+  })
+
+  it('refuses every delegation tool on a bound subagent through the execution guard', async () => {
+    const host = harness()
+    await host.limit(host.child.agent)
+    const guard = host.toolGuards.at(-1) as (execution: { readonly name: string }) => string | undefined
+    for (const name of WORK_DELEGATION_TOOLS) expect(guard({ name })).toBe('SUBAGENT_DELEGATION_NOT_ALLOWED')
+    expect(guard({ name: 'read' })).not.toBe('SUBAGENT_DELEGATION_NOT_ALLOWED')
   })
 
   it('rejects a child whose cwd differs from the parent Worker and leaves a normal same-tier child bound', async () => {
