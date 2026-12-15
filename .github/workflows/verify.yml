@@ -138,6 +138,8 @@ jobs:
         run: |
           set -euo pipefail
           env -u NODE_ENV pnpm test \
+            tests/architecture-boundaries.spec.ts \
+            tests/docs.spec.ts \
             tests/role-models.spec.ts \
             tests/r1-r2-product-path.spec.ts \
             tests/r2-roles.spec.ts \
