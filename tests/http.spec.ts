@@ -83,15 +83,25 @@ it('decodes path parameters and parses each route\'s query', async () => {
   expect(seen).toEqual(['feishu:oc_1:om/root', { filter: { kinds: ['accept', 'reopen'], since: expect.any(String) }, offset: 0, limit: 200 }])
 })
 
-it('answers only a same-origin request from the panel on the loopback address', async () => {
+it('accepts loopback and trusted reverse-proxy same-origin requests, and refuses cross-site ones', async () => {
   const call = serve({ sessions: { delivery: async () => 'injected' }, engine: { unsubscribe: () => true } })
   const post = (headers: Headers) => call('POST', 'threads/github%3A1/unsubscribe', undefined, headers)
-  for (const headers of [{ 'x-orchestrator-request': undefined }, { host: 'evil.example:3082' }, { host: '127.0.0.1:9999' },
-    { origin: 'http://evil.example' }, { host: 'localhost:3082', origin: 'http://127.0.0.1:3082' }]) {
+  // A loopback request without an Origin (the common GET shape) passes with the panel header.
+  expect(await post({})).toMatchObject({ status: 200 })
+  expect(await post({ host: 'localhost:3082', origin: 'http://localhost:3082' })).toMatchObject({ status: 200 })
+  // HTTPS reverse proxies forward their own Host and Origin; default ports stay equivalent to the bare authority.
+  expect(await post({ host: 'panel.example:8443', origin: 'https://panel.example:8443' })).toMatchObject({ status: 200 })
+  expect(await post({ host: 'panel.example', origin: 'https://panel.example:443' })).toMatchObject({ status: 200 })
+  expect(await post({ host: 'panel.example:443', origin: 'https://panel.example' })).toMatchObject({ status: 200 })
+  // The panel header stays mandatory; a present Origin must be a valid same-origin http(s) URL.
+  for (const headers of [{ 'x-orchestrator-request': undefined }, { origin: 'https://evil.example' },
+    { host: 'panel.example:8443', origin: 'https://panel.example:9443' }, { host: undefined, origin: 'https://panel.example:8443' },
+    { host: 'panel.example:8443', origin: 'not a URL' }, { host: 'panel.example:8443', origin: 'null' },
+    { host: 'panel.example:8443', origin: 'https://panel.example:8443/path' },
+    { host: 'panel.example:8443', origin: 'ftp://panel.example:8443' }]) {
     expect(await post(headers), JSON.stringify(headers)).toEqual({ status: 403,
       body: { error: 'Same-origin management request required' } })
   }
-  expect(await post({ host: 'localhost:3082', origin: 'http://localhost:3082' })).toMatchObject({ status: 200 })
   // Management routes require a loopback Web server.
   expect(() => serve({}, '0.0.0.0')).toThrow('Orchestrator management requires a loopback Web server')
 })

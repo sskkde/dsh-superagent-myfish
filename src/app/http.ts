@@ -83,10 +83,20 @@ async function readBody(req: IncomingMessage, maxBytes = 128 * 1024): Promise<un
 function json(res: ServerResponse, status: number, value: unknown): void {
   res.writeHead(status, { 'content-type': 'application/json; charset=utf-8', 'cache-control': 'no-store', 'x-content-type-options': 'nosniff' }); res.end(JSON.stringify(value))
 }
-export function sameOrigin(req: Pick<IncomingMessage, 'headers'>, port: number): boolean {
+export function sameOrigin(req: Pick<IncomingMessage, 'headers'>): boolean {
+  if (req.headers['x-orchestrator-request'] !== '1') return false
+  const origin = req.headers.origin
+  if (origin === undefined) return true
   const host = req.headers.host
-  if (host !== `127.0.0.1:${port}` && host !== `localhost:${port}`) return false
-  return req.headers['x-orchestrator-request'] === '1' && (req.headers.origin === undefined || req.headers.origin === `http://${host}`)
+  if (host === undefined) return false
+  try {
+    const originUrl = new URL(origin)
+    if (originUrl.protocol !== 'http:' && originUrl.protocol !== 'https:') return false
+    if (originUrl.username !== '' || originUrl.password !== '' || originUrl.pathname !== '/' || originUrl.search !== '' || originUrl.hash !== '') return false
+    const hostUrl = new URL(`${originUrl.protocol}//${host}`)
+    if (hostUrl.username !== '' || hostUrl.password !== '' || hostUrl.pathname !== '/' || hostUrl.search !== '' || hostUrl.hash !== '') return false
+    return hostUrl.host === originUrl.host
+  } catch { return false }
 }
 /** Structural view of `@deepseek-ai/dsh-client-connection`'s authenticated Peer admission (host-owned service). */
 interface ConnectionPeer { readonly id: string; readonly principal: { readonly kind: string } }
@@ -362,13 +372,12 @@ export function registerHttp(ctx: Context, runtime: HttpHost): () => void {
   const peerHolder = { id: '' }
   const table = routes(runtime, peerHolder, commandReplay)
   // RC2: `webServer.port` 可能为 undefined（alpha 时代是 number）；管理 API 必须显式拒绝。
-  const webPort = ctx.webServer.port
-  if (webPort === undefined) throw new Error('Orchestrator management requires a Web server port')
+  if (ctx.webServer.port === undefined) throw new Error('Orchestrator management requires a Web server port')
   const disposers = [
     ctx.webServer.register({ kind: 'prefix', path: '/orchestrator', handler: async (req, res) => {
       const url = new URL(req.url ?? '/', 'http://localhost')
       if (!url.pathname.startsWith('/orchestrator/api/')) { res.writeHead(404); res.end(); return }
-      if (!sameOrigin(req, webPort)) { json(res, 403, { error: 'Same-origin management request required' }); return }
+      if (!sameOrigin(req)) { json(res, 403, { error: 'Same-origin management request required' }); return }
       // R5 §5.2/§5.4: EVERY management route (legacy tasks/approvals/artifacts/settings/prompts and the new MyFish
       // family) requires the authenticated owner Peer; the MyFish family additionally requires the explicit binding.
       const admission = admitOwner(ctx, req)
