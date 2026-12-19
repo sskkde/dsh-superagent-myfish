@@ -31,30 +31,34 @@ function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value)
 }
 
+const ALLOWED_JEV_PATHS = new Set(['/v1/decision', '/v1/systemone'])
+
 function decisionEndpoint(value: string): string {
   let url: URL
-  try { url = new URL(value) } catch { throw new Error('Invalid TokenRhythm Jev endpoint') }
-  if (url.protocol !== 'https:' && url.protocol !== 'http:') throw new Error('Invalid TokenRhythm Jev endpoint')
-  if (url.username || url.password || url.search || url.hash) throw new Error('Invalid TokenRhythm Jev endpoint')
+  try { url = new URL(value) } catch { throw new Error('Invalid Jev decision endpoint') }
+  if (url.protocol !== 'https:' && url.protocol !== 'http:') throw new Error('Invalid Jev decision endpoint')
+  if (url.username || url.password || url.search || url.hash) throw new Error('Invalid Jev decision endpoint')
   if (url.pathname === '' || url.pathname === '/') url.pathname = '/v1/decision'
-  if (url.pathname !== '/v1/decision') throw new Error('TokenRhythm Jev endpoint must target /v1/decision')
+  if (!ALLOWED_JEV_PATHS.has(url.pathname)) throw new Error('Jev endpoint must target /v1/decision or /v1/systemone')
   return url.toString()
 }
 
 /**
- * Create the one-request NeoHorse transport. `endpoint` may be the service root or its exact `/v1/decision` URL;
- * the model is pinned to the verified NeoHorse Jev model and never uses `/v1/chat/completions`.
+ * Create the one-request NeoHorse transport. `endpoint` may be the service root (defaulting to `/v1/decision`)
+ * or an exact `/v1/decision` or `/v1/systemone` URL; the model is pinned to the verified NeoHorse Jev model
+ * and never uses `/v1/chat/completions`.
  */
 export function createJevNeoHorseTransport(options: JevNeoHorseTransportOptions): JevTransport {
   if (typeof options.endpoint !== 'string' || !options.endpoint.trim()
     || typeof options.model !== 'string' || !options.model.trim()
     || typeof options.apiKey !== 'string' || !options.apiKey.trim()) {
-    throw new Error('TokenRhythm Jev endpoint, model and API key are required')
+    throw new Error('Jev endpoint, model and API key are required')
   }
-  if (options.model !== NEOHORSE_JEV_MODEL) throw new Error('Unsupported TokenRhythm Jev model')
+  if (options.model !== NEOHORSE_JEV_MODEL) throw new Error('Unsupported NeoHorse Jev model')
   const endpoint = decisionEndpoint(options.endpoint)
+  const endpointPath = new URL(endpoint).pathname
   const fetchImpl = options.fetchImpl ?? globalThis.fetch
-  if (typeof fetchImpl !== 'function') throw new Error('Fetch is unavailable for TokenRhythm Jev transport')
+  if (typeof fetchImpl !== 'function') throw new Error('Fetch is unavailable for NeoHorse Jev transport')
 
   return {
     async send(request: JevRequest, signal: AbortSignal): Promise<unknown> {
@@ -68,7 +72,7 @@ export function createJevNeoHorseTransport(options: JevNeoHorseTransportOptions)
         body: JSON.stringify({ model: NEOHORSE_JEV_MODEL, state: request.safe_input, questions: { [questionId]: question } }),
         signal,
       })
-      if (!response.ok) throw new Error(`TokenRhythm /v1/decision returned HTTP ${response.status}`)
+      if (!response.ok) throw new Error(`Jev ${endpointPath} returned HTTP ${response.status}`)
 
       const text = await response.text()
       let body: unknown

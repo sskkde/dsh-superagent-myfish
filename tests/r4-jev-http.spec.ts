@@ -147,6 +147,32 @@ describe('R4 TokenRhythm NeoHorse HTTP transport (local node:http mock only)', (
     })
   })
 
+  it('accepts /v1/systemone (Moark) responses without confidence and rejects chat completions endpoints', async () => {
+    await withDecisionServer(() => ({ body: {
+      model: NEOHORSE_JEV_MODEL,
+      answers: {
+        route_intent: {
+          type: 'choice',
+          choice: 'chat',
+          probabilities: { chat: 0.82, task_candidate: 0.01, followup_candidate: 0.01, ignore: 0.03, unclear: 0.13 },
+        },
+      },
+      usage: { expanded_input_tokens: 138, input_tokens: 138, output_tokens: 0 },
+    } }), async (endpoint, requests) => {
+      const systemOneEndpoint = endpoint.replace('/v1/decision', '/v1/systemone')
+      const result = await adapterFor(systemOneEndpoint).classify(jevRequestFields('req-systemone', 'route', 'safe chat text'), new AbortController().signal)
+      expect(result.ok).toBe(true)
+      if (result.ok) expect(result.response.signal).toEqual({ kind: 'route', intent: 'chat' })
+      expect(requests).toHaveLength(1)
+      expect(requests[0]).toMatchObject({ method: 'POST', url: '/v1/systemone' })
+    })
+    expect(() => createJevNeoHorseTransport({
+      endpoint: 'https://ai.gitee.com/v1/chat/completions',
+      model: NEOHORSE_JEV_MODEL,
+      apiKey: 'jev-local-test-key-not-a-credential',
+    })).toThrow(/\/v1\/decision or \/v1\/systemone/)
+  })
+
   it('keeps the runtime installer OFF when endpoint or API-key environment value is missing', async () => {
     const cases: Array<{ config: JevDeploymentConfig; env: NodeJS.ProcessEnv }> = [
       { config: { enabled: true, model: NEOHORSE_JEV_MODEL, apiKeyEnv: 'TOKENRHYTHM_TEST_KEY' }, env: { TOKENRHYTHM_TEST_KEY: 'test-only' } },
