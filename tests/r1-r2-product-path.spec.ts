@@ -78,7 +78,7 @@ describe('R2 product Runtime composition', () => {
     await until(() => roleSessions().length === 1)
     const role = roleSessions()[0]!
     // The role receives the Router's instruction, not the main Session's prompt.
-    await until(() => h.deliveries.mock.calls.some(([call]) => call.sessionId === role && call.text.includes('Reply naturally')))
+    await until(() => h.deliveries.mock.calls.some(([call]) => call.sessionId === role && call.text.includes('请按你的日常说话风格自然回复')))
     endTurn(role)
     // The first output is empty (the fake model produces no text), so exactly one regeneration is asked for.
     await until(() => h.deliveries.mock.calls.filter(([call]) => call.sessionId === role).length >= 2)

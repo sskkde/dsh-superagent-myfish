@@ -46,7 +46,7 @@ const traces = (kind: string) => h.runtime.store.keys('myfish:router:trace:')
   .filter((entry): entry is Record<string, unknown> => entry !== undefined && entry.kind === kind)
 const traceFor = (kind: string, triggerId: string) => traces(kind).find(entry => entry.triggerId === triggerId)
 const brainSession = () => [...h.tools.keys()].find(id => h.tools.get(id)?.has('brain_decide'))
-const dialogueSession = () => [...h.agents.keys()].find(id => deliveries().some(call => call.sessionId === id && call.text.startsWith('Reply naturally')))
+const dialogueSession = () => [...h.agents.keys()].find(id => deliveries().some(call => call.sessionId === id && call.text.startsWith('请按你的日常说话风格自然回复')))
 
 function inbound(eventId: string, text: string, replyTo: string | null = null) {
   return {

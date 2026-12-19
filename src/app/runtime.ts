@@ -574,7 +574,8 @@ export class Runtime extends Service implements SourceHost {
             const deployed = () => setup.configured()
                 ? environmentOf({ deployment: setup.deployment, sources: this.sources, settings: store.settings() }) : undefined
             const feishu = () => setup.configured() && !!setup.deployment.feishu
-            const prompts = this.prompts = new Prompts(store, () => machine.promptMaxChars.get(), deployed, feishu)
+            const local = () => setup.configured() && setup.deployment.mode === 'local'
+            const prompts = this.prompts = new Prompts(store, () => machine.promptMaxChars.get(), deployed, feishu, local)
             const masterId = this.masterId = store.get(KV.runtime.masterId) ?? `orchestrator-${key(machine.stateDir)}`
             store.set(KV.runtime.masterId, masterId)
             const commands = this.commands = new Commands(() => setup.deployment, setup.commandEnvironment, this.lifetime)
@@ -3717,8 +3718,8 @@ export class Runtime extends Service implements SourceHost {
             this.ctx.logger.warn('dsh-superagent: dialogue queue full for %s', logical); return
         }
         const instruction = clarification
-            ? 'Several tasks match this message. Ask one short clarifying question about which task the person means, without naming task contents.'
-            : 'Reply naturally in one or two short sentences, in the language of the message. Do not invent facts, results, numbers or commands.'
+            ? '当前有多个任务可能对应这条消息，请用一句简短自然的话向对方确认指的是哪一个，不要说出具体任务内容。'
+            : '请按你的日常说话风格自然回复这条消息（跟随对方语言），不要编造事实、数字、链接或未执行的操作。'
         const handoffBlock = handoff === undefined ? '' : `\n本轮交接：${JSON.stringify({
             at: handoff.at,
             user_input: handoff.userInput.slice(0, 2000),
@@ -3728,7 +3729,7 @@ export class Runtime extends Service implements SourceHost {
         if (audience === 'private') this.privateThreadOwners.set(channel.thread, trigger.actor.id)
         const job: DialogueJob = {
             trigger, logicalSessionId: logical, scope: this.roleScope(trigger), audience, generation: this.sessionGeneration(logical),
-            prompt: `${instruction}\nMessage from ${trigger.actor.id}: ${trigger.text.slice(0, 2000)}${handoffBlock}`,
+            prompt: `${instruction}\n对方（${trigger.actor.id}）发来消息：${trigger.text.slice(0, 2000)}${handoffBlock}`,
             receiptId: `dialogue:${trigger.id}`, kind: 'reply', captureInbound: trigger.human
         }
         this.roleScopes.set(logical, job.scope)

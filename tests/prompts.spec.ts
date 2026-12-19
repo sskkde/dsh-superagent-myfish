@@ -298,3 +298,40 @@ describe('MyFish role prompt parts', () => {
     })
   })
 })
+
+describe('Local-mode slim worker prompt', () => {
+  const config = (overrides?: PromptConfig['overrides'], skills: Record<string, string> = {}) => ({ ...defaultPrompts(), skills, ...(overrides ? { overrides } : {}) })
+  it('composes a compact local worker prompt free of GitHub/PR/Feishu prose and retired orchestrator_ack', () => {
+    withStore(store => {
+      const localPrompts = new Prompts(store, () => 100000, variables, () => false, () => true)
+      const repoPrompts = new Prompts(store, () => 100000, variables, () => false, () => false)
+      const localText = localPrompts.compose(defaultPrompts(), 'worker')
+      const repoText = repoPrompts.compose(defaultPrompts(), 'worker')
+      expect(localText.length).toBeLessThan(2500)
+      expect(localText.length).toBeLessThan(repoText.length / 8)
+      expect(localText).toContain('orchestrator_report')
+      expect(localText).toContain('state="blocked"')
+      for (const noise of ['Use gh for ALL GitHub operations', 'Before and After visual evidence', 'git filter-branch', 'orchestrator_ack', 'auto-merge']) {
+        expect(localText).not.toContain(noise)
+      }
+      // Explicit per-ticket local override also works regardless of deployment default.
+      expect(repoPrompts.compose(defaultPrompts(), 'worker', variables(), { local: true })).toBe(localText)
+      expect(localPrompts.compose(defaultPrompts(), 'worker', variables(), { local: false })).toBe(repoText)
+    })
+  })
+  it('omits the built-in github skill in local mode while preserving team skills', () => {
+    withStore(store => {
+      const localPrompts = new Prompts(store, () => 100000, variables, () => false, () => true)
+      expect(localPrompts.skills(config(undefined, { release: 'Local release steps.' })).map(([name]) => name)).toEqual(['release'])
+    })
+  })
+  it('previews and applies overrides for runtime/worker-local in local mode', () => {
+    withStore(store => {
+      const localPrompts = new Prompts(store, () => 100000, variables, () => false, () => true)
+      const saved = localPrompts.save(config({ 'runtime/worker-local': { text: '本地执行器自定义提示词' } }), 0, 'panel')
+      const preview = localPrompts.preview(saved.config)
+      expect(preview.worker).toContain('本地执行器自定义提示词')
+      expect(preview.parts.worker.map(part => part.name)).toEqual(['runtime/worker-local', 'runtime/environment'])
+    })
+  })
+})
