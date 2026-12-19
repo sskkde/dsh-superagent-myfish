@@ -143,6 +143,7 @@ jobs:
             tests/docs.spec.ts \
             tests/role-models.spec.ts \
             tests/r1-r2-product-path.spec.ts \
+            tests/prompts.spec.ts \
             tests/r2-roles.spec.ts \
             tests/myfish-role-prompts.spec.ts \
             tests/local-worker-permissions.spec.ts \
