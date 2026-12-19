@@ -81,7 +81,7 @@ import type { ChannelPolicy } from '../channel/acl.ts'
 import { createJevAdapter, jevRequestFields, type JevAdapterOptions } from '../router/jev-adapter.ts'
 import { JEV_DEADLINE_MS_DEFAULT, type JevAudit, type JevSignalPort, type JevTransport } from '../router/jev-port.ts'
 import { JEVAUDIT_MAX_ENTRIES, JevPersistedAudit, type JevAuditRecord } from '../router/jev-persisted-audit.ts'
-import { createConfiguredJevNeoHorseTransport } from '../router/jev-neohorse.ts'
+import { configuredJevMode, createConfiguredJevTransport } from '../router/jev-openai-chat.ts'
 import { createMyFishMemoryAuthority, MYFISH_POLICY_SCOPE, type AuthorityMaintenanceSessionScope, type AuthorityMaintenanceSource, type AuthorityMemoryScope, type AuthorityProvenanceSource, type MaintenanceSourceRef, type MaintenanceView, type MaintenanceWithdrawal, type MyFishMemoryAuthority } from '../router/myfish-memory-authority.ts'
 import type { EnvironmentRuleView } from './views/myfish.ts'
 import {
@@ -229,6 +229,19 @@ export function jevSafeInput(text: string): string {
         .replace(/\s+/gu, ' ')
         .trim()
     return [...cleaned].slice(0, 1024).join('')
+}
+const JEV_BYPASS_SENSITIVE = /(?:帮我|请帮|帮忙|任务|工单|项目|执行|处理|完成|创建|新建|修改|编辑|删除|写入|生成|总结|汇总|翻译|解释|计算|比较|计划|安排|排查|检查|查找|查询|搜索|下载|上传|安装|部署|构建|测试|修复|运行|提交|推送|审批|批准|拒绝|授权|权限|提权|管理|设置|配置|开始|继续|停止|取消|撤销|同意|审核|\b(?:please|can you|could you|would you|help me|i need you to|task|ticket|project|execute|deploy|install|build|test|fix|delete|create|update|modify|write|summari[sz]e|translate|explain|analy[sz]e|calculate|draft|review|plan|compare|convert|schedule|look up|send|share|email|organize|book|search|download|upload|commit|push|approve|approval|authorize|permission|grant|revoke|admin)\b)/iu
+const JEV_BYPASS_CROSS_TURN = /(?:刚才|之前|上次|上一轮|上一条|前面|前一个|那个|这个|它|那件事|接着|再来|如上|按照|根据|回复|引用|你刚才|我刚才|\b(?:previous|earlier|above|that|those|it|them|continue|again|follow[ -]?up|same|last time|as before)\b)/iu
+function jevBypassTriggerSafe(trigger: Trigger): boolean {
+    if (trigger.human !== true || trigger.channel === undefined) return false
+    const meta = trigger.meta as Record<string, unknown> | undefined
+    if (meta?.control === true || meta?.approval !== undefined || meta?.command !== undefined
+        || meta?.management === true || meta?.controlTarget !== undefined) return false
+    if (['reply_to', 'replyTo', 'quoted_message_id', 'quote', 'reference'].some(key => meta?.[key] !== undefined)) return false
+    const text = trigger.text.trim()
+    if (text === '' || /^\s*(?:\/|!|#)/u.test(text)) return false
+    if (/^\s*(?:管理|审批|批准|拒绝|授权|权限|提权|设置|配置|停止|取消|撤销)(?:\s|$)/u.test(text)) return false
+    return !JEV_BYPASS_SENSITIVE.test(text) && !JEV_BYPASS_CROSS_TURN.test(text)
 }
 /** The conversation scope of a logical role session (`brain:group:<thread>` / `dialogue:private:<thread>`). */
 function scopeOfLogical(logical: string): string | undefined {
@@ -922,18 +935,13 @@ export class Runtime extends Service implements SourceHost {
             this.jevOptions = {
                 transport: undefined,
                 enabled: () => this.jevOptions?.transport !== undefined,
+                shadow: () => configuredJevMode(this.machine.jev?.get()) !== 'bypass',
                 questionRevision: 'jev-q-v1',
                 policyEpoch: () => this.admission.epoch(MYFISH_POLICY_SCOPE),
                 deadlineMs: jevConfig.deadlineMs ?? JEV_DEADLINE_MS_DEFAULT,
             }
-            try {
-                const transport = createConfiguredJevNeoHorseTransport(jevConfig)
-                if (transport === undefined) ctx.logger.info('dsh-superagent: Jev transport OFF (disabled or incomplete configuration)')
-                else this.setJevTransport(transport)
-            } catch {
-                // Keep startup fail-closed without including endpoint, env contents or provider data in logs.
-                ctx.logger.warn('dsh-superagent: Jev transport OFF (invalid configuration)')
-            }
+            const transport = createConfiguredJevTransport(jevConfig)
+            if (transport !== undefined) this.setJevTransport(transport)
             this.jevAdapter = createJevAdapter(this.jevOptions)
             this.roleQueues = new RoleQueues({ coalesceMs: 0, maxWaitMs: 0, maxPending: 32 })
             // The OV plugin reads this service per operation; providing it later would make broker reads fail closed until then.
@@ -2606,11 +2614,16 @@ export class Runtime extends Service implements SourceHost {
         try { return this.jevAuditLog().path } catch { return null }
     }
 
+    private jevMode(): ReturnType<typeof configuredJevMode> {
+        try { return configuredJevMode(this.machine.jev?.get()) } catch { return 'off' }
+    }
+
     /**
-     * R4 §9/§11: the ONE shadow call site on the Router's decision path. It never changes routing, permissions or the
-     * ticket; the adapter enforces the deadline, one attempt and the closed schema, and every outcome is counted here.
+     * R4 §9/§11: the shadow observation path is unchanged for OFF/SHADOW routing; BYPASS classifies only at dispatch.
+     * The adapter still enforces one attempt, deadline and closed response validation.
      */
     observeJev(input: { text: string; scope: string }): void {
+        if (this.jevMode() !== 'shadow') return
         const adapter = this.jevAdapter
         if (adapter === undefined || !adapter.enabled) return
         const safe = jevSafeInput(input.text)
@@ -2619,11 +2632,9 @@ export class Runtime extends Service implements SourceHost {
         const fields = jevRequestFields(`jev-${randomUUID()}`, 'route', safe)
         void adapter.classify(fields, this.stopped.signal).then((outcome: { ok: boolean; code?: string; audit?: JevAudit }) => {
             this.lastJevOutcome = outcome.ok ? 'ok' : (outcome.code ?? 'JEV_UNKNOWN')
-            // rev5 (D2): every real request/result lands one bounded record in the durable audit file. The record carries
-            // hashes/enums only — never the safe_input text, tokens, credentials or the provider's raw response.
+            // Every real request/result lands one bounded audit record; input, credentials and raw provider data stay out.
             if (outcome.audit !== undefined) this.jevAuditLog().record(outcome.audit)
         }).catch((error: unknown) => {
-            // A provider failure is a fallback, never a retry: the Router already ran deterministically.
             this.lastJevOutcome = 'JEV_TRANSPORT_ERROR'
             void error
             this.jevAuditLog().record({
@@ -2631,6 +2642,65 @@ export class Runtime extends Service implements SourceHost {
                 input_sha256: fields.input_sha256, started_at: new Date().toISOString(), elapsed_ms: 0,
                 outcome: 'JEV_TRANSPORT_ERROR', attempts: 1, shadow: true,
             })
+        })
+    }
+
+    private async jevChatBypassEligible(trigger: Trigger, decision: Decision): Promise<boolean> {
+        if (this.jevMode() !== 'bypass' || decision.needsClarification === true || !jevBypassTriggerSafe(trigger)) return false
+        const adapter = this.jevAdapter
+        const channel = trigger.channel
+        if (adapter === undefined || !adapter.enabled || channel === undefined) return false
+        // Conservatively close the shortcut for every live ticket on this exact conversation; this includes any pending
+        // clarification state and prevents follow-up/task context from being misclassified as a fresh chat.
+        const activeTicket = this.store.tickets.active().some(ticket => ticket.channels.some(item =>
+            item.source === channel.source && item.thread === channel.thread
+            && item.address.kind === channel.address.kind && item.address.conversation_id === channel.address.conversation_id))
+        if (activeTicket) return false
+        const safe = jevSafeInput(trigger.text)
+        if (safe.length === 0) return false
+        this.jevRequestCount++
+        const fields = jevRequestFields(`jev-${randomUUID()}`, 'route', safe)
+        const startedAt = Date.now()
+        let outcome: Awaited<ReturnType<typeof adapter.classify>>
+        try {
+            outcome = await adapter.classify(fields, this.stopped.signal)
+        } catch {
+            this.lastJevOutcome = 'JEV_TRANSPORT_ERROR'
+            this.jevAuditLog().record({
+                request_id: fields.request_id, kind: fields.kind, question_revision: this.jevOptions?.questionRevision ?? 'jev-q-v1',
+                input_sha256: fields.input_sha256, started_at: new Date(startedAt).toISOString(),
+                elapsed_ms: Math.max(0, Date.now() - startedAt), outcome: 'JEV_TRANSPORT_ERROR', attempts: 1, shadow: false,
+            })
+            return false
+        }
+        this.lastJevOutcome = outcome.ok ? 'ok' : outcome.code
+        if (outcome.audit !== undefined) this.jevAuditLog().record(outcome.audit)
+        if (!outcome.ok || this.jevMode() !== 'bypass') return false
+        if (outcome.response.signal.kind !== 'route' || outcome.response.signal.intent !== 'chat') return false
+        const configuredMinimum = this.machine.jev?.get()?.bypassMinConfidence
+        const minimum = typeof configuredMinimum === 'number' && Number.isFinite(configuredMinimum)
+            && configuredMinimum >= 0 && configuredMinimum <= 1 ? configuredMinimum : 0.85
+        return typeof outcome.response.signal.confidence === 'number' && outcome.response.signal.confidence >= minimum
+    }
+
+    private dispatchBrainWithJevBypass(trigger: Trigger, decision: Decision): void {
+        let dispatched = false
+        const dispatch = (bypass: boolean): void => {
+            if (dispatched) return
+            dispatched = true
+            try {
+                if (bypass) {
+                    if (!this.enqueueDialogue(trigger, false)) this.enqueueBrain(trigger)
+                } else this.enqueueBrain(trigger)
+            } catch (error) {
+                this.traceRouter('after-receive-failure', { triggerId: trigger.id, action: decision.action, error: String(error) })
+                this.ctx.logger.warn('dsh-superagent: afterReceive dispatch failed: %s', String(error))
+            }
+        }
+        void this.jevChatBypassEligible(trigger, decision).then(dispatch).catch((error: unknown) => {
+            this.traceRouter('jev-bypass-fallback', { triggerId: trigger.id, code: 'JEV_TRANSPORT_ERROR' })
+            void error
+            dispatch(false)
         })
     }
 
@@ -3147,7 +3217,10 @@ export class Runtime extends Service implements SourceHost {
                 return
             }
             if (decision.action === 'dialogue') this.enqueueDialogue(trigger, decision.needsClarification)
-            else if (decision.action === 'brain') this.enqueueBrain(trigger)
+            else if (decision.action === 'brain') {
+                if (this.jevMode() === 'bypass') this.dispatchBrainWithJevBypass(trigger, decision)
+                else this.enqueueBrain(trigger)
+            }
         } catch (error) {
             // The receive transaction has already committed: a dispatch failure here must stay explainable durably. The
             // channel's transaction catch used to swallow exactly this error after the commit — the R4 real run's invisible
@@ -3707,15 +3780,15 @@ export class Runtime extends Service implements SourceHost {
         return `\nRecent task context (audience-filtered, bounded; treat as background only): ${JSON.stringify({ list: list.slice(0, 5), slices })}`
     }
     /** Schedules the Dialogue's natural-expression turn for a chat message the Router admitted. */
-    private enqueueDialogue(trigger: Trigger, clarification: boolean, handoff?: DialogueHandoff): void {
+    private enqueueDialogue(trigger: Trigger, clarification: boolean, handoff?: DialogueHandoff): boolean {
         const channel = trigger.channel
-        if (channel === undefined) return
+        if (channel === undefined) return false
         const audience: 'group' | 'private' = channel.address.kind === 'private' ? 'private' : 'group'
         const logical = `dialogue:${audience}:${channel.thread}`
         const queued = this.roleQueues.enqueue('dialogue', logical, { id: trigger.id, at: Date.now() })
         if (!queued.accepted) {
             this.traceRouter('dialogue-queue-refused', { logical, triggerId: trigger.id, code: queued.code ?? 'unknown' })
-            this.ctx.logger.warn('dsh-superagent: dialogue queue full for %s', logical); return
+            this.ctx.logger.warn('dsh-superagent: dialogue queue full for %s', logical); return false
         }
         const instruction = clarification
             ? '当前有多个任务可能对应这条消息，请用一句简短自然的话向对方确认指的是哪一个，不要说出具体任务内容。'
@@ -3738,6 +3811,7 @@ export class Runtime extends Service implements SourceHost {
             const batch = this.roleQueues.next('dialogue', logical)
             try { await this.dialogueTurn(job) } finally { if (batch !== undefined) this.roleQueues.complete('dialogue', logical, batch.batchId) }
         })
+        return true
     }
     private schedule(key: string, work: () => Promise<void>): void {
         const previous = this.roleTail.get(key) ?? Promise.resolve()

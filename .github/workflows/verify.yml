@@ -146,7 +146,9 @@ jobs:
             tests/r2-roles.spec.ts \
             tests/myfish-role-prompts.spec.ts \
             tests/local-worker-permissions.spec.ts \
-            tests/worker-subagent-guard.spec.ts
+            tests/worker-subagent-guard.spec.ts \
+            tests/r4-jev-http.spec.ts \
+            tests/jev-bypass.spec.ts
 
       - name: Build
         run: pnpm build
