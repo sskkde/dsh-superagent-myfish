@@ -389,20 +389,30 @@ function cmdStatus(options) {
 const R3_HELPER_FILE = 'myfish-remote-env-m34.sh' // M34: 1-constant fork of the R3 helper (chain cap aligned to the M34 card §5, 12 GiB)
 const R3_HELPER_CONTROL_NAME = 'myfish-remote-env.sh' // deployed under the audited control name; hash binds content
 const R3_SSH_FLAGS = ['-o', 'BatchMode=yes', '-o', 'ConnectTimeout=15', '-o', 'StrictHostKeyChecking=yes']
-// The RC2 runtime checkout is the dev-workspace source of truth; the override exists ONLY for the
-// orchestrator's own synthetic self-test (which cannot depend on one machine's checkout layout).
-// Resolved at CALL time so a test may inject a synthetic fixture after importing this module.
+// Resolved at call time so a test can inject a synthetic fixture after importing this module.
 function r3RuntimeRoot() {
-  const value = process.env.MYFISH_RUNTIME_ROOT ?? '/path/to/dsh-runtime-021rc2'
-  if (!value.startsWith('/') || value.includes('..')) throw new OrchestrationError('RUNTIME_ROOT_INVALID', `MYFISH_RUNTIME_ROOT must be an absolute path without traversal: ${value}`)
-  return value
+  const value = process.env.MYFISH_RUNTIME_ROOT?.trim()
+  if (!value) throw new OrchestrationError('RUNTIME_ROOT_REQUIRED', 'MYFISH_RUNTIME_ROOT is required')
+  if (!isAbsolute(value) || value.split('/').includes('..')) {
+    throw new OrchestrationError('RUNTIME_ROOT_INVALID', 'MYFISH_RUNTIME_ROOT must be an absolute path without traversal')
+  }
+  return value.replace(/\/+$/u, '') || '/'
+}
+
+function r3ProjectRoot() {
+  const value = process.env.MYFISH_R3_PROJECT_ROOT?.trim()
+  if (!value) throw new OrchestrationError('PROJECT_ROOT_REQUIRED', 'MYFISH_R3_PROJECT_ROOT is required')
+  if (!isAbsolute(value) || value.split('/').includes('..')) {
+    throw new OrchestrationError('PROJECT_ROOT_INVALID', 'MYFISH_R3_PROJECT_ROOT must be an absolute path without traversal')
+  }
+  return value.replace(/\/+$/u, '') || '/'
 }
 
 /** The freeze/install anchors need the runtime checkout; missing it is an explicit environment gap. */
 function r3RequireRuntimeFiles() {
   const root = r3RuntimeRoot()
   for (const name of ['package.json', 'package-lock.json']) {
-    if (!existsSync(join(root, name))) throw new OrchestrationError('RUNTIME_ROOT_MISSING', `RC2 runtime checkout is missing ${name} under ${root} (set MYFISH_RUNTIME_ROOT for synthetic self-tests)`)
+    if (!existsSync(join(root, name))) throw new OrchestrationError('RUNTIME_ROOT_MISSING', `runtime checkout is missing ${name} under MYFISH_RUNTIME_ROOT`)
   }
   return root
 }
@@ -430,7 +440,7 @@ const R3_CONTRACT = Object.freeze({
   node_version: R3_NODE_VERSION, pnpm_version: R3_PNPM_VERSION, dsh_version: R3_DSH_VERSION,
   registry_host: R3_REGISTRY_HOST,
 })
-const R3_REMOTE_LAYOUT = Object.freeze({ project_parent: '/path/to/myfish-test/myfish-r3', version_dir: '0.2.1-rc.2', host_alias_default: 'test-env' })
+const R3_REMOTE_LAYOUT = Object.freeze({ get project_parent() { return r3ProjectRoot() }, version_dir: '0.2.1-rc.2', host_alias_default: 'test-env' })
 const R3_B1_SDK_PROBES = ['@deepseek-ai/dsh-agent-loop', '@deepseek-ai/dsh-session-projection']
 
 const r3BatchRootOf = batch => `${R3_REMOTE_LAYOUT.project_parent}/${batch}/${R3_REMOTE_LAYOUT.version_dir}`
