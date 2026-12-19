@@ -27,7 +27,7 @@ function isRecord(value: unknown): value is JevAuditRecord {
   return typeof r.request_id === 'string' && typeof r.kind === 'string' && typeof r.question_revision === 'string'
     && typeof r.input_sha256 === 'string' && typeof r.started_at === 'string' && typeof r.elapsed_ms === 'number'
     && typeof r.outcome === 'string' && typeof r.attempts === 'number'
-    && r.shadow === true && typeof r.recorded_at === 'string'
+    && typeof r.shadow === 'boolean' && typeof r.recorded_at === 'string'
 }
 
 /** Bounded, atomic, restart-readable audit log for Jev outcomes (never the safe-input text). */
