@@ -15,6 +15,7 @@ type HarnessOptions = {
   fail?: boolean
   activeTickets?: unknown[]
   dialogueQueueRefuse?: boolean
+  dialogueFail?: boolean
   minConfidence?: number
 }
 
@@ -63,6 +64,7 @@ function makeRuntime(options: HarnessOptions = {}) {
     keys: (prefix: string) => [...rows.keys()].filter(key => key.startsWith(prefix)),
     delete: (key: string) => { rows.delete(key) },
     tickets: { active: () => options.activeTickets ?? [] },
+    receipts: { get: () => undefined },
   }
   runtime.jevAuditLog = () => ({ record: (audit: unknown) => { audits.push(audit) } })
   runtime.jevAdapter = createJevAdapter({
@@ -95,6 +97,7 @@ function makeRuntime(options: HarnessOptions = {}) {
   runtime.sessionGeneration = () => 1
   runtime.schedule = (_key: string, work: () => Promise<void>) => { scheduledWork = work }
   runtime.dialogueTurn = async (job: Record<string, any>) => {
+    if (options.dialogueFail === true) throw new Error('test-only dialogue failure')
     capturedJob = job
     runtime.recordMemoryScope('test-dialogue-session', {
       logicalSessionId: job.logicalSessionId, audience: job.audience, generation: job.generation,
@@ -183,6 +186,16 @@ describe('Jev safe dialogue bypass', () => {
     expect(harness.classifyCalls).toBe(1)
     expect(harness.brainCalls).toBe(1)
     expect(harness.queued).toHaveLength(0)
+  })
+
+  it('falls back to one Brain dispatch when the accepted bypass Dialogue turn fails before Outbox', async () => {
+    const harness = makeRuntime({ dialogueFail: true })
+    harness.runtime.afterReceive(trigger(), { action: 'brain', reason: 'brain', needsClarification: false } as never)
+    await new Promise<void>(resolve => setTimeout(resolve, 0))
+    await expect(harness.scheduledWork?.()).rejects.toThrow('test-only dialogue failure')
+    expect(harness.classifyCalls).toBe(1)
+    expect(harness.brainCalls).toBe(1)
+    expect(harness.queued).toHaveLength(1)
   })
 
   it('does not change OFF or SHADOW routing; shadow observation never dispatches Dialogue', async () => {
