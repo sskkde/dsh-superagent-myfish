@@ -98,11 +98,16 @@ export const Config = s.object({
     .default(15000).description('Time limit of one context read during an assessment, in milliseconds.').volatile(),
   jev: s.object({
     enabled: s.boolean().default(false),
+    provider: s.union(['neohorse', 'openai-chat'] as const).default('neohorse'),
+    // Leave mode absent in parsed legacy configs so enabled=true can be interpreted as the historical shadow mode.
+    mode: s.union(['off', 'shadow', 'bypass'] as const).optional(),
     endpoint: s.string().default(''),
     model: s.string().default(''),
     apiKeyEnv: s.string().default(''),
     deadlineMs: s.number().min(1).max(60000).step(1).default(1500),
-  }).default({}).description('Volatile TokenRhythm NeoHorse Jev transport configuration; disabled by default and installed only when its endpoint, fixed model, env-variable name and non-empty env value are present.').volatile(),
+    bypassMinConfidence: s.number().min(0).max(1).default(0.85),
+  }).default({}).description('Volatile Jev transport configuration; disabled by default and installed only when its endpoint, model, env-variable name and non-empty env value are present.').volatile(),
+
   channelPolicy: s.object({
     ownerIds: s.array(s.string()).default([]).description('R1: private-chat actors the channel accepts; empty (with allowedGroups) means the policy is not configured and every event is rejected.'),
     allowedGroups: s.array(s.string()).default([]).description('R1: group ids the channel accepts; empty (with ownerIds) means the policy is not configured and every event is rejected.'),
@@ -113,12 +118,17 @@ export const Config = s.object({
   }).description('R1 host-side ACL and transport authentication for the QQ channel; unset/empty means default-deny.').volatile(),
 })
 export type DeploymentConfig = ReturnType<typeof Config>
+export type JevProvider = 'neohorse' | 'openai-chat'
+export type JevMode = 'off' | 'shadow' | 'bypass'
 export interface JevDeploymentConfig {
   enabled?: boolean
+  provider?: JevProvider
+  mode?: JevMode
   endpoint?: string
   model?: string
   apiKeyEnv?: string
   deadlineMs?: number
+  bypassMinConfidence?: number
 }
 export interface Machine {
   stateDir: string

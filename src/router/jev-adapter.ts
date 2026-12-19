@@ -22,6 +22,8 @@ export interface JevAdapterOptions {
   transport?: JevTransport
   /** Runtime switch read per call (a config write can turn the port off without a restart). */
   enabled: () => boolean
+  /** Audit mode read per call; legacy adapters remain shadow-only. */
+  shadow?: () => boolean
   /** Question/schema revision bound into every request; a response with another revision is association-mismatched. */
   questionRevision: string
   /** The Router's current policy epoch, read per call and bound into every request. */
@@ -61,7 +63,7 @@ export function createJevAdapter(options: JevAdapterOptions): JevSignalPort & { 
         started_at: startedIso,
       }
       const audit = (elapsed_ms: number, outcome: JevAudit['outcome'], attempts: 1 | 0): JevAudit =>
-        ({ ...base, elapsed_ms, outcome, attempts, shadow: true })
+        ({ ...base, elapsed_ms, outcome, attempts, shadow: options.shadow?.() ?? true })
       // OFF is a real mode with a real negative: zero transport calls, attempts=0, deterministic code.
       if (!enabled || options.transport === undefined) {
         trail.push(audit(0, 'JEV_OFF', 0))

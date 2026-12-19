@@ -7,6 +7,7 @@ import {
   createJevNeoHorseTransport,
   NEOHORSE_JEV_MODEL,
 } from '../src/router/jev-neohorse.ts'
+import { createConfiguredJevTransport, createJevOpenAIChatTransport } from '../src/router/jev-openai-chat.ts'
 import type { JevDeploymentConfig } from '../src/deployment.ts'
 
 type RequestRecord = { method?: string; url?: string; body: unknown }
@@ -55,6 +56,16 @@ function adapterFor(endpoint: string, deadlineMs = 1500, fetchImpl?: typeof fetc
     endpoint,
     model: NEOHORSE_JEV_MODEL,
     apiKey: 'jev-local-test-key-not-a-credential',
+    ...(fetchImpl === undefined ? {} : { fetchImpl }),
+  })
+  return createJevAdapter({ transport, enabled: () => true, questionRevision: 'jev-q-v1', policyEpoch: () => 9, deadlineMs })
+}
+
+function openAIAdapterFor(endpoint: string, deadlineMs = 1500, fetchImpl?: typeof fetch) {
+  const transport = createJevOpenAIChatTransport({
+    endpoint,
+    model: 'small-chat-model',
+    apiKey: 'openai-local-test-key-not-a-credential',
     ...(fetchImpl === undefined ? {} : { fetchImpl }),
   })
   return createJevAdapter({ transport, enabled: () => true, questionRevision: 'jev-q-v1', policyEpoch: () => 9, deadlineMs })
@@ -185,6 +196,84 @@ describe('R4 TokenRhythm NeoHorse HTTP transport (local node:http mock only)', (
       const result = await adapter.classify(jevRequestFields('req-off', 'route', 'safe text'), new AbortController().signal)
       expect(result).toMatchObject({ ok: false, code: 'JEV_OFF' })
       if (!result.ok) expect(result.audit.attempts).toBe(0)
+    }
+  })
+
+  it('maps one OpenAI chat-completions response to the associated Jev route schema', async () => {
+    await withDecisionServer(() => ({ body: { choices: [{ message: { role: 'assistant', content: '{"intent":"chat","confidence":0.93}' } }] } }), async (decisionEndpoint, requests) => {
+      const endpoint = decisionEndpoint.replace('/v1/decision', '')
+      const result = await openAIAdapterFor(endpoint).classify(jevRequestFields('req-openai', 'route', 'hello there'), new AbortController().signal)
+      expect(result.ok).toBe(true)
+      if (result.ok) {
+        expect(result.response).toMatchObject({ request_id: 'req-openai', question_revision: 'jev-q-v1', signal: { kind: 'route', intent: 'chat', confidence: 0.93 } })
+        expect(result.audit.shadow).toBe(true)
+      }
+      expect(requests).toHaveLength(1)
+      expect(requests[0]).toMatchObject({ method: 'POST', url: '/v1/chat/completions' })
+      expect(bodyRequest(requests[0]!.body)).toMatchObject({
+        model: 'small-chat-model', temperature: 0, max_tokens: 64,
+        response_format: { type: 'json_object' },
+        messages: [{ role: 'system', content: expect.stringContaining('"additionalProperties":false') }, { role: 'user', content: 'hello there' }],
+      })
+    })
+  })
+
+  it('fails closed on malformed JSON and an unknown route enum', async () => {
+    for (const content of ['{not-json', '{"intent":"made_up"}']) {
+      await withDecisionServer(() => ({ body: { choices: [{ message: { content } }] } }), async (decisionEndpoint, requests) => {
+        const result = await openAIAdapterFor(decisionEndpoint.replace('/v1/decision', '')).classify(
+          jevRequestFields('req-openai-malformed', 'route', 'safe text'), new AbortController().signal)
+        expect(result).toMatchObject({ ok: false, code: 'JEV_RESPONSE_MALFORMED' })
+        expect(requests).toHaveLength(1)
+      })
+    }
+  })
+
+  it('propagates deadline cancellation to OpenAI chat completions', async () => {
+    let observedSignal: AbortSignal | null | undefined
+    const fetchImpl: typeof fetch = (input, init) => {
+      observedSignal = init?.signal
+      return globalThis.fetch(input, init)
+    }
+    await withDecisionServer(() => ({ delayMs: 120, body: { choices: [{ message: { content: '{"intent":"chat","confidence":0.9}' } }] } }), async (decisionEndpoint, requests) => {
+      const result = await openAIAdapterFor(decisionEndpoint.replace('/v1/decision', ''), 20, fetchImpl)
+        .classify(jevRequestFields('req-openai-slow', 'route', 'safe text'), new AbortController().signal)
+      expect(result).toMatchObject({ ok: false, code: 'JEV_DEADLINE_EXCEEDED' })
+      expect(observedSignal?.aborted).toBe(true)
+      expect(requests).toHaveLength(1)
+    })
+  })
+
+  it('keeps OpenAI Jev OFF for incomplete or explicit-off config and supports legacy shadow config', async () => {
+    const key = 'openai-test-only'
+    const complete: JevDeploymentConfig = {
+      provider: 'openai-chat', mode: 'shadow', endpoint: 'http://127.0.0.1:9', model: 'small-chat-model', apiKeyEnv: 'OPENAI_JEV_TEST_KEY',
+    }
+    expect(createConfiguredJevTransport(complete, {})).toBeUndefined()
+    const disabled = createConfiguredJevTransport({ ...complete, mode: 'off', enabled: true }, { OPENAI_JEV_TEST_KEY: key })
+    expect(disabled).toBeUndefined()
+    const adapter = createJevAdapter({ transport: disabled, enabled: () => disabled !== undefined,
+      questionRevision: 'jev-q-v1', policyEpoch: () => 9 })
+    const result = await adapter.classify(jevRequestFields('req-unconfigured-openai', 'route', 'safe text'), new AbortController().signal)
+    expect(result).toMatchObject({ ok: false, code: 'JEV_OFF' })
+    if (!result.ok) expect(result.audit).toMatchObject({ attempts: 0, outcome: 'JEV_OFF' })
+    expect(createConfiguredJevTransport(complete, { OPENAI_JEV_TEST_KEY: key })).toBeDefined()
+    expect(createConfiguredJevTransport({
+      enabled: true, endpoint: 'http://127.0.0.1:9/v1/decision', model: NEOHORSE_JEV_MODEL, apiKeyEnv: 'TOKENRHYTHM_TEST_KEY',
+    }, { TOKENRHYTHM_TEST_KEY: 'test-only' })).toBeDefined()
+    expect(createConfiguredJevTransport({
+      mode: 'bypass', endpoint: 'http://127.0.0.1:9/v1/decision', model: NEOHORSE_JEV_MODEL, apiKeyEnv: 'TOKENRHYTHM_TEST_KEY',
+    }, { TOKENRHYTHM_TEST_KEY: 'test-only' })).toBeDefined()
+  })
+
+  it('rejects chat-completions endpoint credentials, query, fragment and unexpected paths', () => {
+    for (const endpoint of [
+      'https://user:pass@example.invalid',
+      'https://example.invalid?key=value',
+      'https://example.invalid/#fragment',
+      'https://example.invalid/v1/decision',
+    ]) {
+      expect(() => createJevOpenAIChatTransport({ endpoint, model: 'small-chat-model', apiKey: 'test-only' })).toThrow()
     }
   })
 })

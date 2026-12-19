@@ -55,7 +55,7 @@ export interface JevAudit {
   readonly elapsed_ms: number
   readonly outcome: 'ok' | JevErrorCode
   readonly attempts: 1 | 0
-  readonly shadow: true
+  readonly shadow: boolean
 }
 
 /** The single outbound seam: one attempt per classify, no retry, deadline enforced by the caller. */
