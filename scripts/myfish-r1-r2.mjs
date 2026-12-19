@@ -42,7 +42,6 @@ const HOST_ACTIONS = ['start', 'stop', 'status']
 const TARGETS = ['qq', 'core']
 const REPOS = { sa: 'dsh-superagent-myfish-fork', qq: 'dsh-qq-onebot-bridge-myfish-fork', core: 'dsh-my-fish' }
 const BATCH_RE = /^u-\d{8}T\d{6}Z-[0-9a-f]{8}$/
-const ROOT_EXPECTED = '/path/to/myfish-test/myfish-r1-r2'
 const HOST_ALIAS_RE = /^[\w][\w.-]*$/
 const PKG_NAME_RE = /^(@[a-z0-9][a-z0-9._-]*\/)?[a-z0-9][a-z0-9._-]*$/i
 const REGISTRY_HOST = 'registry.npmjs.org'
@@ -90,6 +89,17 @@ const HELPER_REL = 'myfish-remote-env.sh'
 const HEARTBEAT_MAX_MS = 5000
 
 class Fail extends Error {}
+
+function requiredPathEnv(name) {
+  const value = process.env[name]?.trim()
+  if (!value) throw new Fail(`${name} is required`)
+  if (!value.startsWith('/') || value.split('/').includes('..')) {
+    throw new Fail(`${name} must be an absolute path without traversal`)
+  }
+  return value.replace(/\/+$/u, '') || '/'
+}
+function runtimeRoot() { return requiredPathEnv('MYFISH_RUNTIME_ROOT') }
+function projectRoot() { return requiredPathEnv('MYFISH_R1_R2_PROJECT_ROOT') }
 
 // ---------------------------------------------------------------- utilities
 
@@ -1135,7 +1145,7 @@ async function sshRun(ev, id, host, cmd, { timeoutMs = CMD_TIMEOUT_MS, input, ti
 
 function validatedBatchRoot(freeze) {
   const root = freeze.remote_layout.project_parent
-  if (root !== ROOT_EXPECTED) throw new Fail(`unexpected project parent: ${root}`)
+  if (root !== projectRoot()) throw new Fail(`unexpected project parent: ${root}`)
   const batchRoot = freeze.remote_layout.batch_root
   if (batchRoot !== `${root}/${freeze.batch_id}/0.2.1-rc.2`) throw new Fail(`unexpected batch root: ${batchRoot}`)
   return { root, batchRoot }
@@ -1165,8 +1175,10 @@ async function cmdFreeze(ev, args) {
   }
   const priorPath = join(ev, 'plan-freeze.json')
   const freezePrior = existsSync(priorPath) ? readJson(priorPath) : null
+  const localRuntimeRoot = runtimeRoot()
+  const expectedProjectRoot = projectRoot()
   const anchors = {
-    runtime_package_lock_sha256: sha256File('/path/to/dsh-runtime-021rc2/package-lock.json'),
+    runtime_package_lock_sha256: sha256File(join(localRuntimeRoot, 'package-lock.json')),
     sa_pnpm_lock_sha256: sha256File(join(repoPath('sa'), 'pnpm-lock.yaml')),
     qq_package_sha256: sha256File(join(repoPath('qq'), 'package.json')),
   }
@@ -1190,14 +1202,14 @@ async function cmdFreeze(ev, args) {
     parent_batch: { batch_id: PARENT_BATCH_ID, download_floor_bytes: PARENT_DOWNLOAD_BYTES, seed_bound_at_freeze: 'read-only binding; final anchoring happens in parent-finalize after old-root release' },
     anchors,
     repos,
-    runtime_root: { path: '/path/to/dsh-runtime-021rc2', package_lock_sha256: anchors.runtime_package_lock_sha256 },
+    runtime_root: { path: localRuntimeRoot, package_lock_sha256: anchors.runtime_package_lock_sha256 },
     budgets: freezePrior?.budgets ?? { download_total_bytes: 12147483648, disk_new_peak_bytes: 6442450944, min_fs_free_bytes: MIN_FS_FREE_BYTES, cmd_timeout_ms: CMD_TIMEOUT_MS, node_heap_mib: 768, heavy_concurrency: 1, real_service_quota: 0 },
     // plan §4.3/§4.4: bounded volume + control write set + install heap/de-peak parameters.
     b07_layout: { volume_image_bytes: VOLUME_IMAGE_BYTES, volume_image_rel: 'volume.ext4', control_rel: CONTROL_REL, control_cap_bytes: CONTROL_CAP_BYTES, helper_rel: HELPER_REL, local_evidence_budget_bytes: LOCAL_BUDGET_CAP_BYTES },
     e01_params: { install_node_heap_mib: 512, heavy_command_heap_mib: 768, npm_maxsockets: 1, pnpm_network_concurrency: 1, pnpm_child_concurrency: 1, pnpm_fetch_retries: 0, heartbeat_max_ms: HEARTBEAT_MAX_MS },
     remote_layout: freezePrior?.remote_layout ?? {
-      project_parent: ROOT_EXPECTED,
-      batch_root: `${ROOT_EXPECTED}/${basename(ev)}/0.2.1-rc.2`,
+      project_parent: expectedProjectRoot,
+      batch_root: `${expectedProjectRoot}/${basename(ev)}/0.2.1-rc.2`,
       web_bind: '127.0.0.1:13082', onebot_mock_bind: '127.0.0.1:6799', mock_llm_bind: '127.0.0.1:13083',
     },
     host_alias: freezePrior?.host_alias ?? 'test-env',
@@ -1646,8 +1658,9 @@ async function cmdResolveLock(ev, freeze, args) {
   if (target === 'core' && !(ensureRun(ev, freeze.batch_id).revisions?.[stage])) throw new Fail(`core lock generation requires the ${stage} revision (run sync first)`)
   const revision = readJson(join(ev, 'source', `revision-${stage}.json`))
   const sourceRev = revision.revision_sha256
-  const runtimeLock = readJson('/path/to/dsh-runtime-021rc2/package-lock.json')
-  const runtimeDir = '/path/to/dsh-runtime-021rc2/node_modules'
+  const localRuntimeRoot = runtimeRoot()
+  const runtimeLock = readJson(join(localRuntimeRoot, 'package-lock.json'))
+  const runtimeDir = join(localRuntimeRoot, 'node_modules')
   const runtimePkgs = parseRuntimeLockPackages(runtimeLock)
   const runtimeNodeModules = name => {
     if (!PKG_NAME_RE.test(name) || name.includes('..')) throw new Fail(`dependency name outside policy: ${name}`)
@@ -1676,7 +1689,7 @@ async function cmdResolveLock(ev, freeze, args) {
   }
   const generation = {
     stage, target, source_rev: sourceRev,
-    inputs: { runtime_lock_sha256: sha256File('/path/to/dsh-runtime-021rc2/package-lock.json'), qq_package_sha256: sha256File(join(repoPath('qq'), 'package.json')) },
+    inputs: { runtime_lock_sha256: sha256File(join(localRuntimeRoot, 'package-lock.json')), qq_package_sha256: sha256File(join(repoPath('qq'), 'package.json')) },
     tool: { script: 'scripts/myfish-r1-r2.mjs', script_sha256: sha256File(join(SA_ROOT, 'scripts', 'myfish-r1-r2.mjs')), argv: ['node', 'scripts/myfish-r1-r2.mjs', 'resolve-lock', '--batch', freeze.batch_id, '--stage', stage, '--target', target] },
     selections: generated.selections, network_bytes: 0,
     outputs: Object.fromEntries(Object.keys(files).map(name => [name, sha256Bytes(Buffer.from(files[name]))])),
@@ -2048,7 +2061,7 @@ ${envPrefix} /usr/bin/node ${q(pnpmBin)} --version`
   const boot = await step('pm-bootstrap', auditScript)
   if (boot.code !== 0 || !boot.stdout.includes(PNPM_VERSION)) throw new Fail(`pnpm bootstrap failed: exit ${boot.code}\n${boot.stderr.slice(0, 1500)}`)
   // runtime overlay: normalized package.json (root dep exacted) + byte-frozen package-lock.json
-  const runtimePkgRaw = JSON.parse(readFileSync('/path/to/dsh-runtime-021rc2/package.json', 'utf8'))
+  const runtimePkgRaw = JSON.parse(readFileSync(join(runtimeRoot(), 'package.json'), 'utf8'))
   const runtimePkgNormalized = JSON.parse(JSON.stringify(runtimePkgRaw))
   let normalizedFields = []
   for (const [dep, range] of Object.entries(runtimePkgNormalized.dependencies ?? {})) {
@@ -2058,7 +2071,7 @@ ${envPrefix} /usr/bin/node ${q(pnpmBin)} --version`
     }
   }
   const runtimePkgText = canonical(runtimePkgNormalized)
-  const runtimeLockText = readFileSync('/path/to/dsh-runtime-021rc2/package-lock.json', 'utf8')
+  const runtimeLockText = readFileSync(join(runtimeRoot(), 'package-lock.json'), 'utf8')
   if (sha256Bytes(Buffer.from(runtimeLockText)) !== freeze.anchors.runtime_package_lock_sha256) throw new Fail('runtime package-lock.json drifted from the frozen anchor')
   const runtimeOverlay = {}
   for (const [name, content] of [['package.json', runtimePkgText], ['package-lock.json', runtimeLockText]]) {
