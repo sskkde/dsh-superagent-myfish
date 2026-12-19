@@ -330,6 +330,8 @@ interface DialogueJob {
     readonly fallbackText?: string
     /** R4 §6.2: this turn delivers a real inbound, so its user message becomes a canonical capture binding. */
     readonly captureInbound?: boolean
+    /** A Jev chat-bypass turn: if it fails before any Outbox receipt exists, fall back to Brain instead of losing the reply. */
+    readonly bypass?: boolean
     /** The Session generation this job was admitted under; a revocation bump invalidates it (E03). */
     readonly generation: number
 }
@@ -2690,7 +2692,7 @@ export class Runtime extends Service implements SourceHost {
             dispatched = true
             try {
                 if (bypass) {
-                    if (!this.enqueueDialogue(trigger, false)) this.enqueueBrain(trigger)
+                    if (!this.enqueueDialogue(trigger, false, undefined, true)) this.enqueueBrain(trigger)
                 } else this.enqueueBrain(trigger)
             } catch (error) {
                 this.traceRouter('after-receive-failure', { triggerId: trigger.id, action: decision.action, error: String(error) })
@@ -3780,7 +3782,7 @@ export class Runtime extends Service implements SourceHost {
         return `\nRecent task context (audience-filtered, bounded; treat as background only): ${JSON.stringify({ list: list.slice(0, 5), slices })}`
     }
     /** Schedules the Dialogue's natural-expression turn for a chat message the Router admitted. */
-    private enqueueDialogue(trigger: Trigger, clarification: boolean, handoff?: DialogueHandoff): boolean {
+    private enqueueDialogue(trigger: Trigger, clarification: boolean, handoff?: DialogueHandoff, bypass = false): boolean {
         const channel = trigger.channel
         if (channel === undefined) return false
         const audience: 'group' | 'private' = channel.address.kind === 'private' ? 'private' : 'group'
@@ -3803,13 +3805,25 @@ export class Runtime extends Service implements SourceHost {
         const job: DialogueJob = {
             trigger, logicalSessionId: logical, scope: this.roleScope(trigger), audience, generation: this.sessionGeneration(logical),
             prompt: `${instruction}\n对方（${trigger.actor.id}）发来消息：${trigger.text.slice(0, 2000)}${handoffBlock}`,
-            receiptId: `dialogue:${trigger.id}`, kind: 'reply', captureInbound: trigger.human
+            receiptId: `dialogue:${trigger.id}`, kind: 'reply', captureInbound: trigger.human,
+            ...(bypass ? { bypass: true } : {})
         }
         this.roleScopes.set(logical, job.scope)
         this.traceRouter('dialogue-enqueued', { logical, triggerId: trigger.id })
         this.schedule(`dialogue:${logical}`, async () => {
             const batch = this.roleQueues.next('dialogue', logical)
-            try { await this.dialogueTurn(job) } finally { if (batch !== undefined) this.roleQueues.complete('dialogue', logical, batch.batchId) }
+            try {
+                await this.dialogueTurn(job)
+            } catch (error) {
+                // A bypass turn that never reached Outbox must not swallow the accepted message: hand it to Brain once.
+                if (job.bypass === true && this.store.receipts.get(job.receiptId) === undefined) {
+                    this.traceRouter('jev-bypass-dialogue-failed', { logicalSessionId: logical, triggerId: trigger.id, error: String(error) })
+                    try { this.enqueueBrain(trigger) } catch (fallbackError) {
+                        this.traceRouter('jev-bypass-dialogue-fallback-failed', { logicalSessionId: logical, triggerId: trigger.id, error: String(fallbackError) })
+                    }
+                }
+                throw error
+            } finally { if (batch !== undefined) this.roleQueues.complete('dialogue', logical, batch.batchId) }
         })
         return true
     }
