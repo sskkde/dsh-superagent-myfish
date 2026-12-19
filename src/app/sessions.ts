@@ -76,7 +76,9 @@ export interface SessionsHost {
 interface SessionBinding { disposers: (() => void)[]; scope?: Context; skills?: { revision: number; dispose: () => void }; subagent?: true; subagentTicketId?: string }
 
 /** The agent presets Executor Sessions and the main Session are created with, which the bundle's patch defines. */
-export const WORKER_PRESET = 'dsh-superagent-worker', ROUTER_PRESET = 'dsh-superagent-router'
+export const WORKER_PRESET = 'dsh-superagent-worker'
+export const SUBAGENT_PRESET = 'dsh-superagent-worker-subagent'
+export const ROUTER_PRESET = 'dsh-superagent-router'
 declare module '@deepseek-ai/cordis' {
   interface Events {
     /** DSH's agent preset registry selected `agentPreset` for a Session. */
@@ -582,9 +584,9 @@ export class Sessions {
     }]
   }
   /**
-   * A subagent of an Executor Session, or of one of its subagents, which runs under DSH's `standard` preset with the worker's
-   * permissions, gets the same work tools as the worker, and none once the worker's ticket ended. Any other agent is left as
-   * it is.
+   * A subagent of an Executor Session, or of one of its subagents, runs under `SUBAGENT_PRESET`, which has the worker's work
+   * tools but no delegation tools of its own. It gets the same scoped tools as the worker, and none once the ticket ended.
+   * Any other agent is left as it is.
    */
   private async limitSubagent(agent: Agent, agentCtx: Context = agent.ctx): Promise<void> {
     let parent = agent.session.header.parentSession
