@@ -565,6 +565,7 @@ const TEXT = {
   'promptPart.runtime/shared': ['共享约定', 'Shared rules'],
   'promptPart.runtime/orchestrator': ['主 Session 角色', 'Main Session role'],
   'promptPart.runtime/worker': ['执行器角色', 'Executor role'],
+  'promptPart.runtime/worker-local': ['执行器角色（本地模式）', 'Executor role (local mode)'],
   'promptPart.runtime/subscriptions': ['订阅', 'Subscriptions'],
   'promptPart.runtime/replies': ['回复与确认', 'Replies and acknowledgements'],
   'promptPart.runtime/dispatch': ['路由', 'Routing'],

@@ -35,7 +35,7 @@ const recordMemoryScope = (sessionId: string, input: Record<string, unknown>, ro
 const openRole = (input: Parameters<Host['runtime']['roleSessions']['open']>[0]) => h.runtime.roleSessions.open(input)
 const brainSession = () => [...h.tools.keys()].find(id => h.tools.get(id)?.has('brain_decide') || h.tools.get(id)?.has('brain_progress_notify'))
 const dialogueSession = () => [...h.agents.keys()].find(id => h.deliveries.mock.calls.some(([call]) => call.sessionId === id
-  && (call.text.startsWith('Reply naturally') || call.text.includes('Express this task progress notice')
+  && (call.text.startsWith('请按你的日常说话风格自然回复') || call.text.includes('Express this task progress notice')
     || call.text.includes('Express this fixed progress fallback') || call.text.includes('Express this fixed local project notice'))))
 const deliveries = () => h.deliveries.mock.calls.map(([call]) => call)
 const traces = (kind: string) => h.runtime.store.keys('myfish:router:trace:')
@@ -54,7 +54,7 @@ const endTurn = (sessionId: string) => { h.agents.get(sessionId)!.status = 'idle
 const promptOf = (sessionId: string) => deliveries().filter(call => call.sessionId === sessionId
   && (h.tools.get(sessionId)?.has('brain_decide') || h.tools.get(sessionId)?.has('brain_progress_notify')
     ? call.text.includes('A message reached the Router') || call.text.includes('A trusted Worker callback event reached the Router')
-    : call.text.includes('Reply naturally') || call.text.includes('Express this task progress notice')
+    : call.text.includes('请按你的日常说话风格自然回复') || call.text.includes('Express this task progress notice')
       || call.text.includes('Express this fixed progress fallback') || call.text.includes('Express this fixed local project notice'))).at(-1)?.text ?? ''
 async function runDialogueReply(trigger: ReturnType<typeof feishu>, text: string): Promise<{ sessionId: string; receiptId: string }> {
   await h.runtime.settings.pause(true, 'panel')
@@ -217,7 +217,7 @@ describe('Wave 4A Brain to Dialogue handoff', () => {
     h.runtime.afterReceive(trigger, { action: 'dialogue', reason: 'chat', ticketId: null, needsClarification: false })
     await waitFor(() => dialogueSession() !== undefined)
     const dialogue = dialogueSession()!
-    await waitFor(() => deliveries().some(call => call.sessionId === dialogue && call.text.includes('Reply naturally')))
+    await waitFor(() => deliveries().some(call => call.sessionId === dialogue && call.text.includes('请按你的日常说话风格自然回复')))
     const prompt = deliveries().find(call => call.sessionId === dialogue)!.text
     expect(prompt).not.toContain('本轮交接：')
     expect(prompt).not.toContain('<openviking-context')

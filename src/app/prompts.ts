@@ -3,7 +3,7 @@ import { z } from 'zod'
 import { DEFAULT_BRAIN_PROMPT, DEFAULT_DIALOGUE_PROMPT } from 'dsh-my-fish'
 import { UserError, key } from '../core/index.ts'
 import { policyVersion, type Settings, type SettingsOrigin } from '../policy.ts'
-import { masterPrompt, workerPrompt, sharedPrompt, guides, mainAdmissionPolicy, handoffPolicy, teamDefaults, sourceSkills, cliNotes } from './context.ts'
+import { masterPrompt, workerPrompt, localWorkerPrompt, sharedPrompt, guides, mainAdmissionPolicy, handoffPolicy, teamDefaults, sourceSkills, cliNotes } from './context.ts'
 import { environmentLines, type Variable } from './execution-environment.ts'
 import { promptsNotice } from './notices.ts'
 import type { Sessions } from './sessions.ts'
@@ -22,7 +22,7 @@ export const SKILL_PREFIX = 'dsh-superagent-'
 const SkillNameSchema = z.string().regex(SKILL_NAME).refine(name => !(Object.keys(sourceSkills) as string[]).includes(name),
   'This name belongs to a built-in skill')
 /** The built-in parts a team may override, by key: both roles' parts, the Source skills, and the generated parts' templates. */
-const PART_KEYS = ['runtime/shared', 'runtime/orchestrator', 'runtime/worker', 'runtime/subscriptions', 'runtime/replies',
+const PART_KEYS = ['runtime/shared', 'runtime/orchestrator', 'runtime/worker', 'runtime/worker-local', 'runtime/subscriptions', 'runtime/replies',
   'runtime/dispatch', 'runtime/work', 'runtime/admission', 'runtime/handoff/orchestrator', 'runtime/handoff/worker', 'runtime/environment',
   'runtime/policy', 'runtime/policy/none', 'skill/feishu', 'skill/github', 'myfish/brain', 'myfish/dialogue'] as const
 const MYFISH_PART_KEYS = ['myfish/brain', 'myfish/dialogue'] as const
@@ -57,6 +57,7 @@ let parts: Readonly<Record<PartKey, BuiltInPart>> | undefined
 export const builtInParts = (): Readonly<Record<PartKey, BuiltInPart>> => parts ??= {
   'runtime/shared': { roles: BOTH, text: sharedPrompt }, 'runtime/orchestrator': { roles: MAIN, text: masterPrompt },
   'runtime/worker': { roles: WORKER, text: workerPrompt },
+  'runtime/worker-local': { roles: WORKER, text: localWorkerPrompt },
   'runtime/subscriptions': { roles: BOTH, text: `## subscriptions\n${guides.subscriptions}` },
   'runtime/replies': { roles: BOTH, text: `## replies\n${guides.replies}` },
   'runtime/dispatch': { roles: MAIN, text: `## dispatch\n${guides.dispatch}` }, 'runtime/work': { roles: WORKER, text: `## work\n${guides.work}` },
@@ -118,6 +119,15 @@ export function promptParts(config: PromptConfig, role: Role, environment?: stri
     ...role === 'orchestrator' && policy ? [{ name: 'runtime/policy', kind: 'generated' as const, ...policy }] : [],
   ].filter(part => part.text)
 }
+export function localWorkerPromptParts(config: PromptConfig, environment?: string) {
+  return [
+    { name: 'runtime/worker-local', kind: 'fixed' as const, key: 'runtime/worker-local', text: builtIn(config, 'runtime/worker-local') },
+    ...environment ? [{ name: 'runtime/environment', kind: 'generated' as const, key: 'runtime/environment', text: environment }] : [],
+  ].filter(part => part.text)
+}
+export function composeLocalWorkerPrompt(config: PromptConfig, environment?: string): string {
+  return localWorkerPromptParts(config, environment).map(part => part.text).join('\n\n')
+}
 export function composePrompt(config: PromptConfig, role: Role, environment?: string, policy?: { key: string; text: string }): string {
   return promptParts(config, role, environment, policy).map(part => part.text).join('\n\n')
 }
@@ -139,16 +149,18 @@ export class PromptConflict extends Error {}
 export class Prompts {
   private readonly versions: Versions<PromptVersion>
   constructor(private readonly store: Store, private readonly maxChars: () => number, private readonly environment: () => Variable[] | undefined,
-    private readonly feishu: () => boolean) {
+    private readonly feishu: () => boolean, private readonly local: () => boolean = () => false) {
     this.versions = new Versions(store, KV.prompts.revision, KV.prompts.version)
   }
   /** A role's prompt; the main Session's Policy section follows the settings as they are now, at each model request. */
-  compose(config: PromptConfig, role: Role, variables = this.environment()): string {
-    return composePrompt(config, role, environmentSection(config, variables), role === 'orchestrator' ? policySection(this.store.settings(), config) : undefined)
+  compose(config: PromptConfig, role: Role, variables = this.environment(), options?: { local?: boolean }): string {
+    const environment = environmentSection(config, variables)
+    if (role === 'worker' && (options?.local ?? this.local())) return composeLocalWorkerPrompt(config, environment)
+    return composePrompt(config, role, environment, role === 'orchestrator' ? policySection(this.store.settings(), config) : undefined)
   }
-  /** Returns skills to register in every Session: built-in Source skills (`feishu` only when a Feishu bot is configured) followed by team skills. */
+  /** Returns skills to register in every Session: built-in Source skills (`feishu` when configured; `github` omitted in local mode) followed by team skills. */
   skills(config: PromptConfig): [string, string][] {
-    return [...this.feishu() ? ['feishu'] : [], 'github', ...Object.keys(config.skills)].map(name => [name, composeSkill(config, name)])
+    return [...this.feishu() ? ['feishu'] : [], ...this.local() ? [] : ['github'], ...Object.keys(config.skills)].map(name => [name, composeSkill(config, name)])
   }
   current(): PromptVersion {
     const revision = this.versions.revision()
@@ -202,13 +214,16 @@ export class Prompts {
   preview(value: unknown) {
     const config = this.validate(value)
     const environment = environmentSection(config, this.environment()), policy = policySection(this.store.settings(), config)
+    const isLocal = this.local()
+    const worker = isLocal ? composeLocalWorkerPrompt(config, environment) : composePrompt(config, 'worker', environment)
+    const workerParts = isLocal ? localWorkerPromptParts(config, environment) : promptParts(config, 'worker', environment)
     const brain = this.myFishOverride(config, 'brain') ?? DEFAULT_BRAIN_PROMPT
     const dialogue = this.myFishOverride(config, 'dialogue') ?? DEFAULT_DIALOGUE_PROMPT
-    return { orchestrator: composePrompt(config, 'orchestrator', environment, policy), worker: composePrompt(config, 'worker', environment),
+    return { orchestrator: composePrompt(config, 'orchestrator', environment, policy), worker,
       brain, dialogue,
       parts: {
         orchestrator: promptParts(config, 'orchestrator', environment, policy),
-        worker: promptParts(config, 'worker', environment),
+        worker: workerParts,
         brain: [{ name: 'myfish/brain', kind: 'fixed' as const, key: 'myfish/brain', text: brain }],
         dialogue: [{ name: 'myfish/dialogue', kind: 'fixed' as const, key: 'myfish/dialogue', text: dialogue }],
       },
