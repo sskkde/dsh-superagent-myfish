@@ -1,5 +1,7 @@
-import { expect, it } from 'vitest'
+import { expect, it, vi } from 'vitest'
 import { z } from 'zod'
+import { Engine, MemoryRepositories } from '../src/core/index.ts'
+import type { Ticket } from '../src/core/index.ts'
 import { registerHttp } from '../src/app/http.ts'
 import { PromptConflict } from '../src/app/prompts.ts'
 import { SettingsConflict } from '../src/app/settings.ts'
@@ -144,4 +146,40 @@ it('closes the MyFish family when no management owner is bound, even for the own
   expect(await call('GET', 'myfish/status')).toEqual({ status: 403, body: { error: 'Management owner binding is not configured' } })
   const bound = serve({ managementOwnerId: () => '10001', myFish: () => undefined })
   expect(await bound('GET', 'myfish/status')).toEqual({ status: 503, body: { error: 'The MyFish core is unavailable' } })
+})
+
+it('stops a timed-out ticket through the owner API without deleting ledger history and is idempotent', async () => {
+  const at = '2026-12-19T12:00:00.000Z'
+  const ticket: Ticket = {
+    id: 'timed-out-local', title: 'Timed-out task', decisionId: 'decision-1',
+    mandate: { strength: 'explicit', policyVersion: 'v1', basis: { via: 'listed' }, actor: { source: 'test', id: 'owner' }, scope: 'local' },
+    channels: [], assignments: [{ id: 'assignment-1', state: 'running', createdAt: at, startedAt: at,
+      report: { state: 'blocked', summary: 'Worker stopped responding', at } }],
+    inputs: [{ id: 'input-1', kind: 'text', text: 'Original task input', at }], undelivered: [], createdAt: at, updatedAt: at,
+    origin: { triggerId: 'trigger-1', triggerIds: ['trigger-1'] }, ledgerRevision: 4,
+  }
+  const repo = new MemoryRepositories()
+  repo.tickets.save(ticket)
+  const stopAssignment = vi.fn()
+  const engine = new Engine({ repo, policy: () => ({} as never), scope: {} as never, assessor: {} as never,
+    executor: { start: () => {}, deliver: () => {}, stop: stopAssignment },
+    outbox: { send: () => {}, status: () => undefined, withdraw: () => {} }, now: () => at })
+  const call = serve({ store: { tickets: { get: (id: string) => repo.tickets.get(id) } }, engine })
+
+  expect(await call('POST', `tickets/${ticket.id}/stop`)).toEqual({ status: 200, body: { stopped: true } })
+  const ended = repo.tickets.get(ticket.id)!
+  expect(ended).toMatchObject({ ended: { at, by: 'human', outcome: 'stopped' }, ledgerRevision: 5 })
+  expect(ended.assignments).toHaveLength(1)
+  expect(ended.assignments[0]).toMatchObject({ id: 'assignment-1', state: 'ended', endedAt: at,
+    report: ticket.assignments[0]!.report })
+  expect(ended.inputs).toEqual(ticket.inputs)
+  expect(repo.tickets.list()).toHaveLength(1)
+  expect(stopAssignment).toHaveBeenCalledTimes(1)
+
+  expect(await call('POST', `tickets/${ticket.id}/stop`)).toEqual({ status: 200, body: { stopped: true } })
+  expect(repo.tickets.get(ticket.id)).toEqual(ended)
+  expect(stopAssignment).toHaveBeenCalledTimes(1)
+  expect(await call('POST', 'tickets/missing/stop')).toEqual({ status: 404, body: { error: 'Ticket not found' } })
+  expect(repo.tickets.get(ticket.id)).toEqual(ended)
+  expect(stopAssignment).toHaveBeenCalledTimes(1)
 })

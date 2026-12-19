@@ -3,7 +3,9 @@ import { Context } from '@deepseek-ai/cordis'
 import type { Agent } from '@deepseek-ai/dsh-agent'
 import type { Session } from '@deepseek-ai/dsh-session'
 import { SessionId } from '@deepseek-ai/dsh-session'
-import { Sessions, WORK_DELEGATION_TOOLS } from '../src/app/sessions.ts'
+import { readFileSync } from 'node:fs'
+import { join } from 'node:path'
+import { Sessions, SUBAGENT_PRESET, WORK_DELEGATION_TOOLS } from '../src/app/sessions.ts'
 import { MANAGED_PERMISSION_COMMAND_DENIED, type SandboxPolicyResolver, type WorkerPermissionTier } from '../src/app/worker-permissions.ts'
 
 const TICKET = 'a'.repeat(32)
@@ -93,6 +95,26 @@ function harness(options: { childMode: WorkerPermissionTier; childCwd?: string; 
 afterEach(() => { vi.restoreAllMocks() })
 
 describe('worker native subagent guard', () => {
+  it('selects a spawned-subagent preset whose own tool layer omits all delegation tools', () => {
+    const patch = readFileSync(join(import.meta.dirname, '..', 'cordis.patch.yml'), 'utf8')
+    const entry = (id: string): string => {
+      const start = patch.indexOf(`    - id: ${id}\n`)
+      if (start < 0) return ''
+      const next = patch.indexOf('\n    - id: ', start + 1)
+      return patch.slice(start, next < 0 ? undefined : next)
+    }
+    const workerPreset = entry('dsh-superagent-worker-preset')
+    const subagentPreset = entry(`${SUBAGENT_PRESET}-preset`)
+    expect(workerPreset).toContain(`agentPreset: ${SUBAGENT_PRESET}`)
+    expect(subagentPreset).toContain(`id: ${SUBAGENT_PRESET}`)
+    expect(subagentPreset).not.toMatch(/^\s*- id: delegation$/m)
+    for (const name of WORK_DELEGATION_TOOLS) {
+      const plugin = name === 'subagent' ? '@deepseek-ai/dsh-tool-subagent' : '@deepseek-ai/dsh-tool-subagent-control'
+      expect(workerPreset).toContain(`name: '${plugin}'`)
+      expect(subagentPreset).not.toContain(`name: '${plugin}'`)
+    }
+  })
+
   it('records subagentTicketId and denies the /permission command', async () => {
     const host = harness()
     await host.limit(host.child.agent)

@@ -104,6 +104,8 @@ export const DECISION_KINDS: Readonly<Record<DecisionFilter, string>> = { work: 
 
 export type Call = <K extends keyof Api>(route: K, ...request: {} extends ApiRequest<K> ? [request?: ApiRequest<K>] : [request: ApiRequest<K>])
   => Promise<ApiResponse<K>>
+/** End any live ticket, including a timed-out/stuck one; the server retains its ledger history. */
+export const stopTicket = (call: Call, id: string) => call('POST tickets/:id/stop', { id })
 /** Build a typed route caller that resolves localized error messages on each request. */
 export function caller(messages: () => ApiMessages): Call {
   return (route, ...[request]) => {

@@ -162,7 +162,8 @@ export class Engine {
    */
   unsubscribe(thread: string): boolean { return this.repo.atomic(() => this.tickets.dropSubscriptions(thread, 'person')) }
   /**
-   * A person stops a ticket, which withdraws its Mandate: it ends and receives nothing more.
+   * A person stops a ticket, which withdraws its Mandate: it ends and receives nothing more, even if its Worker is stale or stuck.
+   * Repeating a stop leaves an already-ended ticket and its assignment/input history unchanged.
    * @throws UserError when the ticket is unknown.
    */
   stopTicket(ticketId: string, reason?: string): Ticket { return this.repo.atomic(() => this.tickets.stop(ticketId, reason)) }
