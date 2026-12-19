@@ -650,7 +650,7 @@ process.stdout.write(JSON.stringify({ shapes, requests: adapter.requests.length 
 function envScriptCopy(testRoot) {
   const copy = join(tmp('envcopy'), 'env.sh')
   mkdirSync(dirname(copy), { recursive: true })
-  const text = readFileSync(ENV_SH, 'utf8').replace('ROOT_EXPECTED="/path/to/myfish-test/myfish-r1-r2"', `ROOT_EXPECTED="${testRoot}"`)
+  const text = readFileSync(ENV_SH, 'utf8').replace('ROOT_EXPECTED="${MYFISH_PROJECT_ROOT:-}"', `ROOT_EXPECTED="${testRoot}"`)
   writeFileSync(copy, text, { mode: 0o700 })
   return copy
 }

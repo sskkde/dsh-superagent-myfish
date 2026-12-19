@@ -14,6 +14,9 @@ import { BATCH_RE, evidenceRoot, main, OrchestrationError, validateCommandManife
   R3_CONTRACT, R3_REMOTE_LAYOUT, r3PreflightProblems, r3RealizeCommand, r3VitestStats, r3ParseRuntimeLockPackages, R3_B1_SDK_PROBES } from './myfish-r3.mjs'
 
 const TOOL = dirname(fileURLToPath(import.meta.url))
+/** Hermetic project root for self-tests; no machine-specific path is committed. */
+const R3_PROJECT_ROOT = process.env.MYFISH_R3_PROJECT_ROOT ?? '/tmp/myfish-r3-test'
+process.env.MYFISH_R3_PROJECT_ROOT ??= R3_PROJECT_ROOT
 
 /** One hermetic workspace: a fresh cwd whose `.verification/r3` exists, with a plan, an authorization and node scripts. */
 function workspace(t) {
@@ -258,7 +261,7 @@ test('the R3 resource contract matches the confirmed authorization card §1.D', 
   assert.equal(c.heavy_heap_mib, 768)
   assert.equal(c.available_min_mib, 256)
   assert.equal(c.cmd_timeout_ms, 900_000)
-  assert.equal(R3_REMOTE_LAYOUT.project_parent, '/path/to/myfish-test/myfish-r3')
+  assert.equal(R3_REMOTE_LAYOUT.project_parent, R3_PROJECT_ROOT)
   assert.equal(R3_REMOTE_LAYOUT.host_alias_default, 'test-env')
 })
 
@@ -279,7 +282,7 @@ test('freeze --remote records the contract, layout, helper and runtime anchors; 
   const manifest = main(freezeOptions(ws, ['--remote', '--remote-authorization', remoteAuth(ws)]))
   assert.equal(manifest.mode, 'remote')
   assert.equal(manifest.host_alias, 'test-env')
-  assert.equal(manifest.remote_layout.batch_root, `/path/to/myfish-test/myfish-r3/${ws.batch}/0.2.1-rc.2`)
+  assert.equal(manifest.remote_layout.batch_root, `${R3_PROJECT_ROOT}/${ws.batch}/0.2.1-rc.2`)
   assert.equal(manifest.remote_contract.download_new_cap_bytes, R3_CONTRACT.download_new_cap_bytes)
   assert.equal(manifest.helper.sha256, createHash('sha256').update(readFileSync(join(TOOL, 'myfish-remote-env-m34.sh'))).digest('hex'))
   assert.match(manifest.runtime_root.package_lock_sha256, /^[0-9a-f]{64}$/)
@@ -309,7 +312,7 @@ test('remote preflight re-derives the card §1.D memory floor and node identity 
 })
 
 test('the remote command realization maps frozen argv to the isolated env -i wrapper', t => {
-  const manifest = { batch: 'r3-20261115T000000Z-aaaaaaaa', remote_layout: { project_parent: R3_REMOTE_LAYOUT.project_parent, batch_root: `/path/to/myfish-test/myfish-r3/r3-20261115T000000Z-aaaaaaaa/0.2.1-rc.2` } }
+  const manifest = { batch: 'r3-20261115T000000Z-aaaaaaaa', remote_layout: { project_parent: R3_REMOTE_LAYOUT.project_parent, batch_root: `${R3_PROJECT_ROOT}/r3-20261115T000000Z-aaaaaaaa/0.2.1-rc.2` } }
   const vitest = r3RealizeCommand(manifest, 'candidate', { id: 'sa-vitest-full', argv: ['pnpm', 'exec', 'vitest', 'run', '--maxWorkers=1', '--no-file-parallelism'], cwd_key: 'sa', heap_mib: 768, timeout_ms: 900_000 })
   assert.ok(vitest.cmd.includes('/usr/bin/node'))
   assert.ok(vitest.cmd.includes('--max-old-space-size=768'))

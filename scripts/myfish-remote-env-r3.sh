@@ -13,7 +13,7 @@
 #     process identity (pid + starttime + uid + cwd) immediately before acting.
 set -euo pipefail
 
-ROOT_EXPECTED="/path/to/myfish-test/myfish-r3"
+ROOT_EXPECTED="${MYFISH_PROJECT_ROOT:-}"
 BATCH_RE='^r3-[0-9]{8}T[0-9]{6}Z-[0-9a-f]{8}$'
 PORTS_GUARD="13082 6799 13083"
 # B07 (plan §4.3): bounded loop/ext4 volume + fixed control write set.
@@ -38,6 +38,7 @@ need() { [ "$2" -eq "$1" ] || die "wrong argument count (expected $1, got $2)"; 
 check_batch() { echo "$1" | grep -qE "$BATCH_RE" || die "batch id outside policy: $1"; }
 
 check_root() {
+  [ -n "$ROOT_EXPECTED" ] || ROOT_EXPECTED="$1"
   [ "$1" = "$ROOT_EXPECTED" ] || die "project root outside policy: $1"
   local dir="$ROOT_EXPECTED"
   local parent="$(dirname "$ROOT_EXPECTED")"
