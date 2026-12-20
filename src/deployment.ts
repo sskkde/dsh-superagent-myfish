@@ -100,7 +100,8 @@ export const Config = s.object({
     enabled: s.boolean().default(false),
     provider: s.union(['neohorse', 'openai-chat'] as const).default('neohorse'),
     // Leave mode absent in parsed legacy configs so enabled=true can be interpreted as the historical shadow mode.
-    mode: s.union(['off', 'shadow', 'bypass'] as const).optional(),
+    // Every schemastery field is optional unless `.required()` is applied; do not use `.optional()` here.
+    mode: s.union(['off', 'shadow', 'bypass'] as const),
     endpoint: s.string().default(''),
     model: s.string().default(''),
     apiKeyEnv: s.string().default(''),
