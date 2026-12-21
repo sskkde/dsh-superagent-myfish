@@ -443,6 +443,10 @@ export interface Execution {
   tierGrantId?: string
   /** Configuration revision the tier was bound to. */
   tierRevision?: string
+  /** Capability bundles authorized for this execution at acceptance or by a later approval. */
+  allowedBundles?: string[]
+  /** Number of runtime tool-bundle requests charged against this ticket's request limit. */
+  toolRequestCount?: number
   /** A system direct ticket (such as a test-directory event), not a repository worktree ticket. */
   system?: boolean
 }
