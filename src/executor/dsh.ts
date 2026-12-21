@@ -13,6 +13,7 @@ import { canonicalProjectDirectory, localProjectRevision, localProjectsRevision 
 import { resolveTier, tierRevision as tierRevisionOf, type TierAuthorization, type TierBinding } from '../app/local-tiers.ts'
 import { runAsWorker, verifyDirectory } from '../infra/environment.ts'
 import type { Settings } from '../policy.ts'
+import { classifyBundleRequest } from '../router/tool-bundle-policy.ts'
 import type { Store } from '../app/store.ts'
 import { Later, type Effects } from '../app/effects.ts'
 import { executionRoot, type Variable } from '../app/execution-environment.ts'
@@ -149,8 +150,22 @@ export function ticketExecution(ticket: Ticket, outcome: Extract<AssessmentOutco
   const assignment = ticket.mandate.strength === 'inferred' && ruleIds
     ? `Proactively accepted under ${ruleIds.join(', ')}. Scope: ${outcome.scope}.${precedence}${note}`
     : note.trim()
+  // D7's optional accept-time request is untrusted until policy classifies the entire set as an in-pool, same-tier
+  // Brain bundle request. Owner/refused requests persist an empty allowlist (never their requested IDs) so they cannot
+  // fall through to legacy tier permissions; older outcome shapes that omit the field keep their historical behavior.
+  const bundleOutcome = outcome as typeof outcome & { tool_bundles?: unknown; toolBundles?: unknown }
+  const explicitlyRequestedBundles = Object.hasOwn(bundleOutcome, 'tool_bundles') || Object.hasOwn(bundleOutcome, 'toolBundles')
+  const acceptedBundles = Object.hasOwn(bundleOutcome, 'tool_bundles') ? bundleOutcome.tool_bundles : bundleOutcome.toolBundles
+  const requestedBundleIds: string[] | undefined = Array.isArray(acceptedBundles)
+    && acceptedBundles.every((bundle: unknown): bundle is string => typeof bundle === 'string') ? acceptedBundles : undefined
+  const executionProject = outcome.project?.trim()
+  const allowedBundles = requestedBundleIds !== undefined && requestedBundleIds.length > 0
+    && classifyBundleRequest({ bundles: requestedBundleIds, executor: settings.executor, project: backend === 'local' ? executionProject : undefined,
+      currentTier: authorization?.tier ?? 'read-only' }).kind === 'brain'
+    ? [...new Set(requestedBundleIds)] : explicitlyRequestedBundles ? [] : undefined
+  const bundleFields = allowedBundles === undefined ? {} : { allowedBundles }
   if (backend === 'local') {
-    const project = outcome.project?.trim()
+    const project = executionProject
     if (!project) throw new UserError('localProjectMissing')
     const projects = settings.executor.localProjects ?? {}
     const configured = projects[project]
@@ -159,11 +174,11 @@ export function ticketExecution(ticket: Ticket, outcome: Extract<AssessmentOutco
     const directory = canonicalProjectDirectory(project, configured)
     return { name, directory, assignment,
       backend: 'local', project, projectRevision: localProjectRevision(project, directory), tier: binding.tier, baseTier: binding.baseTier,
-      tierSource: binding.tierSource, tierRevision: binding.tierRevision, ...(system ? { system: true } : {}) }
+      tierSource: binding.tierSource, tierRevision: binding.tierRevision, ...bundleFields, ...(system ? { system: true } : {}) }
   }
   const binding = authorization ?? { baseTier: 'read-only' as const, tier: 'read-only' as const, tierSource: 'global' as const, tierRevision: tierRevisionOf('read-only') }
   return { name, directory: join(executionRoot(settings, stateDir), name), assignment, backend: 'repository', tier: binding.tier,
-    baseTier: binding.baseTier, tierSource: binding.tierSource, tierRevision: binding.tierRevision, ...(system ? { system: true } : {}) }
+    baseTier: binding.baseTier, tierSource: binding.tierSource, tierRevision: binding.tierRevision, ...bundleFields, ...(system ? { system: true } : {}) }
 }
 /** Character limits for inline assignment and trigger text in worker messages; longer text is read via its resource. */
 const ASSIGNMENT_CHARS = 1500, TRIGGER_CHARS = 600

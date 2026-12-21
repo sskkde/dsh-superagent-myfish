@@ -1,6 +1,7 @@
 /** Worker tier authorization: capture base tier, resolve per-ticket grants, and invalidate them on expiry/revocation/config change. */
 import { key } from '../core/ids.ts'
 import type { ExecutionTier, Ticket, TierGrant } from '../core/model.ts'
+import { resolveEffectiveWorkerTools, type WorkerBundlePolicyConfig } from '../router/tool-bundle-policy.ts'
 
 export const DEFAULT_TIER_TTL_MS = 30 * 60 * 1000
 const RANK: Record<ExecutionTier, number> = { 'read-only': 0, 'workspace-write': 1, 'danger-full-access': 2 }
@@ -50,11 +51,28 @@ export function resolveTier(ticket: Ticket, defaultTier: ExecutionTier, currentR
   return { tier: tierAtMost(base, defaultTier), source: 'global', allowed: true }
 }
 
+const LOCAL_EXECUTOR_TOOLS = new Set([
+  'orchestrator_read', 'orchestrator_thread_unrelated', 'orchestrator_thread_follow', 'orchestrator_trigger_handback',
+  'orchestrator_report', 'orchestrator_request_tools',
+])
+
 /** The same per-call refusal used by the Worker tool guards; kept pure for deterministic tests. */
-export function tierToolRefusal(ticket: Ticket, defaultTier: ExecutionTier, currentRevision: string, tool: string, now = Date.now()): string | undefined {
+export function tierToolRefusal(ticket: Ticket, defaultTier: ExecutionTier, currentRevision: string, tool: string,
+  nowOrExecutor: number | WorkerBundlePolicyConfig = Date.now(), executorOverride?: WorkerBundlePolicyConfig): string | undefined {
+  const now = typeof nowOrExecutor === 'number' ? nowOrExecutor : Date.now()
+  const executor = typeof nowOrExecutor === 'number' ? executorOverride : nowOrExecutor
   const state = resolveTier(ticket, defaultTier, currentRevision, now)
   if (!state.allowed) return `TIER_AUTHORIZATION_INVALID: ${state.reason ?? 'UNKNOWN'}`
   if (state.tier !== (ticket.execution?.tier ?? 'read-only')) return `TIER_AUTHORIZATION_CHANGED: ${state.tier}`
   if (state.tier === 'read-only' && WRITE_TOOLS.has(tool)) return `TIER_TOOL_NOT_ALLOWED: ${tool}`
+  if (executor !== undefined && ticket.execution?.allowedBundles !== undefined && !LOCAL_EXECUTOR_TOOLS.has(tool)) {
+    const effective = resolveEffectiveWorkerTools({
+      allowedBundles: ticket.execution?.allowedBundles,
+      executor,
+      project: ticket.execution?.project,
+      tier: state.tier,
+    })
+    if (!effective.includes(tool)) return `WORKER_BUNDLE_TOOL_NOT_ALLOWED: ${tool}`
+  }
   return undefined
 }
