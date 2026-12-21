@@ -20,6 +20,7 @@ export interface GuardContext {
     readonly terminal: boolean
     readonly argsDigest: string
     readonly expectedArgsDigest: string
+    readonly expectedArgsDigests?: ReadonlySet<string>
     readonly dispatchCount: number
     readonly maxDispatches: number
     readonly elapsedMs: number
@@ -83,6 +84,7 @@ export const GUARD_CODES = {
     admission: 'SCOPE_DENIED',
     terminal: 'TICKET_TERMINAL',
     args: 'ARGS_MISMATCH',
+    triggerNotInActiveBatch: 'TRIGGER_NOT_IN_ACTIVE_BATCH',
     dispatch: 'DISPATCH_BUDGET_EXCEEDED',
     elapsed: 'TIME_BUDGET_EXCEEDED',
 } as const
@@ -109,7 +111,11 @@ export function profileGuard(context: GuardContext): string | undefined {
     if (context.policyEpoch !== context.expectedEpoch) return GUARD_CODES.policyEpoch
     if (context.admissionDenied) return GUARD_CODES.admission
     if (context.terminal) return GUARD_CODES.terminal
-    if (context.argsDigest !== context.expectedArgsDigest) return GUARD_CODES.args
+    if (context.expectedArgsDigests !== undefined) {
+        if (!context.expectedArgsDigests.has(context.argsDigest)) return GUARD_CODES.triggerNotInActiveBatch
+    } else if (context.argsDigest !== context.expectedArgsDigest) {
+        return GUARD_CODES.args
+    }
     // Budget is consumed before the body runs; with a per-call reservation the current count is the already-reserved one.
     if (context.dispatchCount >= context.maxDispatches) return GUARD_CODES.dispatch
     if (context.elapsedMs > context.maxElapsedMs) return GUARD_CODES.elapsed
@@ -130,6 +136,8 @@ export interface ToolRuntimeState {
     admissionDenied(): boolean
     terminal(): boolean
     expectedArgsDigest(): string
+    /** Active argument digests for the current Brain batch; takes precedence over the single-operation digest. */
+    expectedArgsDigests?(): ReadonlySet<string>
     /**
      * Projects the actual call arguments onto the operation the Router approved (e.g. the bound trigger id for a
      * decision tool whose payload is the decider's own). Omitted means the digest covers the raw arguments.
@@ -194,13 +202,16 @@ export function installProfile(
             // 没有参数就无法证明"还是同一操作"：按空参数集计算，让 expectedArgsDigest 的比较自己决定放行与否。
             const projected = state.projectArguments?.(toolName, runtime.arguments)
             const argsDigest = digestOf(projected ?? runtime.arguments ?? {})
+            const expectedArgsDigests = state.expectedArgsDigests?.()
             const verdict = profileGuard({
                 policyEpoch: bound.policyEpoch,
                 expectedEpoch: state.expectedEpoch(),
                 admissionDenied: state.admissionDenied(),
                 terminal: state.terminal(),
                 argsDigest,
-                expectedArgsDigest: state.expectedArgsDigest(),
+                // Legacy hosts retain single-digest validation; batch hosts validate only against the active set.
+                expectedArgsDigest: expectedArgsDigests === undefined ? state.expectedArgsDigest() : bound.argsDigest,
+                ...(expectedArgsDigests === undefined ? {} : { expectedArgsDigests }),
                 dispatchCount: state.dispatchCount(),
                 maxDispatches: state.maxDispatches(),
                 elapsedMs: state.elapsedMs(),
