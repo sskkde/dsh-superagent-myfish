@@ -9,11 +9,21 @@ import { reportRelay, threadFollowedNotice } from '../notices.ts'
 import type { Sessions } from '../sessions.ts'
 import { readTool, tool, type Tool } from './tool.ts'
 
+export interface WorkerToolBundleRequest {
+    readonly ticketId: string
+    readonly execution: ExecutionRef
+    readonly bundles: readonly string[]
+    readonly reason: string
+    readonly requestNumber: number
+}
+
 export interface ExecutorToolsHost {
     readonly engine: Pick<EngineForExecutor, 'report' | 'markUnrelatedAs' | 'handbackAs' | 'followForContextAs' | 'assertCurrent'>
     readonly store: Pick<Store, 'tickets' | 'atomic'>
     readonly sessions: Pick<Sessions, 'relay' | 'notify'>
     readonly resources: ResourceHost
+    /** Optional trusted Router bridge; absence rejects requests instead of silently granting a Worker capability. */
+    onToolBundleRequest?(request: WorkerToolBundleRequest): Promise<unknown> | unknown
     /** GitHub Source context whose pull-request rules govern claiming a reported PR. */
     readonly github: SourceContext
 }
@@ -40,6 +50,35 @@ export function executorTools(host: ExecutorToolsHost, ticket: Ticket, execution
     return [
         readTool('Read one page of a resource of this ticket that the resource parameter lists. Follow next_offset, and next_resource where a page names one.',
             true, (resource, offset, limit, signal) => { ref(); return readResource(host.resources, resource, offset, limit, ticketId, signal) }),
+        tool({
+            name: 'orchestrator_request_tools',
+            description: 'Request additional configured Worker capability bundles for this ticket. The request does not grant tools; the Router may ask Brain or the management owner for approval.',
+            schema: z.object({
+                bundles: z.array(z.string().regex(/^[a-z][a-z0-9_-]{0,31}$/)).min(1).max(19)
+                    .refine(bundles => new Set(bundles).size === bundles.length, 'Bundle ids must be unique.'),
+                reason: z.string().trim().min(1).max(500),
+            }).strict(),
+            execute: async args => {
+                const trusted = ref()
+                const requestBundleCallback = host.onToolBundleRequest
+                if (requestBundleCallback === undefined) throw new Error('WORKER_TOOL_REQUEST_UNAVAILABLE: Router callback is not configured')
+                const requestNumber = host.store.atomic(() => {
+                    host.engine.assertCurrent(trusted)
+                    const current = host.store.tickets.get(ticketId)
+                    if (current === undefined || !liveTicket(current) || current.execution === undefined) {
+                        throw new Error('WORKER_TOOL_REQUEST_TICKET_INVALID: ticket is not live')
+                    }
+                    const count = current.execution.toolRequestCount ?? 0
+                    if (!Number.isSafeInteger(count) || count < 0) throw new Error('WORKER_TOOL_REQUEST_STATE_INVALID')
+                    if (count >= 3) throw new Error('WORKER_TOOL_REQUEST_LIMIT: maximum 3 requests per ticket')
+                    const next = count + 1
+                    host.store.tickets.save({ ...current, execution: { ...current.execution, toolRequestCount: next } })
+                    return next
+                })
+                host.engine.assertCurrent(trusted)
+                return await requestBundleCallback({ ticketId, execution: trusted, bundles: args.bundles, reason: args.reason, requestNumber })
+            },
+        }),
         tool({
             name: 'orchestrator_thread_unrelated',
             description: 'Stop following an attached thread that is not about this ticket, as the work section says; its own threads cannot be dropped.',

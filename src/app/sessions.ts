@@ -23,6 +23,7 @@ import type { RegisterTool, Tool } from './tools/tool.ts'
 import { DEFAULT_WORKER_PERMISSION_TIER, WORKER_PERMISSION_TIERS, installPermissionCommandDenial, installWorkerGuards, prepareWorkerPermission, verifyWorkerPermission, type SandboxPolicyResolver, type WorkerPermissionTier } from './worker-permissions.ts'
 import { tierRank, type TierAuthorization } from './local-tiers.ts'
 import type { ManagedApprovalChannel } from './worker-permissions.ts'
+import { resolveEffectiveWorkerTools, type WorkerBundlePolicyConfig } from '../router/tool-bundle-policy.ts'
 
 /** Host dependencies used by `Sessions`. */
 export interface SessionsHost {
@@ -67,6 +68,8 @@ export interface SessionsHost {
    * refuses the call before any dispatch. Absent when the host has no binding ledger (tests, hosts without one).
    */
   bindingRefusal?(ticketId: string, tool: string, argsDigest: string): string | undefined
+  /** Optional composition-root hook after a ticket's loaded parent and child Worker masks have been refreshed. */
+  onWorkerToolsRefreshed?(ticketId: string): void
 }
 
 /**
@@ -99,9 +102,26 @@ export const WORK_WRITE_TOOLS = ['write', 'edit', 'bash', 'pwsh']
 export const WORK_JOB_TOOLS = ['job_output', 'job_list', 'job_kill']
 /** Controlled delegation tools, exposed only to a parent Worker, never to its subagents. */
 export const WORK_DELEGATION_TOOLS = ['subagent', 'list_subagent_models', 'send_message', 'interrupt_agent']
-/** The visible work tools for one effective tier; read-only never exposes a write/shell/job tool. */
+export interface WorkerToolAllowlistOptions {
+  readonly delegation?: boolean
+  readonly allowedBundles?: readonly string[]
+  readonly executor?: WorkerBundlePolicyConfig
+  readonly project?: string
+  readonly isSubagent?: boolean
+}
+/** The visible work tools for one effective tier; without bundle context this keeps its historical 2/3-argument behavior. */
 export const workerToolAllowlist = (tier: WorkerPermissionTier, available: (name: string) => boolean,
-  options?: { readonly delegation?: boolean }): string[] => {
+  options?: WorkerToolAllowlistOptions): string[] => {
+  if (options?.executor !== undefined) {
+    return resolveEffectiveWorkerTools({
+      allowedBundles: options.allowedBundles,
+      executor: options.executor,
+      project: options.project,
+      tier,
+      isSubagent: options.isSubagent,
+      available,
+    })
+  }
   const base = tier === 'read-only' ? WORK_TOOLS : [...WORK_TOOLS, ...WORK_WRITE_TOOLS, ...WORK_JOB_TOOLS]
   const candidates = options?.delegation === true ? [...base, ...WORK_DELEGATION_TOOLS] : base
   return candidates.filter(available)
@@ -113,7 +133,9 @@ export const ALLOWED_LOCAL_TOOLS = Object.freeze([
   'orchestrator_ticket_note', 'orchestrator_trigger_requeue', 'orchestrator_eval', 'orchestrator_eval_read', 'orchestrator_eval_decide',
   'orchestrator_thread_unsubscribe', 'orchestrator_settings_save', 'orchestrator_policy_sync', 'orchestrator_prompts_save',
   'orchestrator_thread_unrelated', 'orchestrator_thread_follow', 'orchestrator_trigger_handback', 'orchestrator_report',
+  'orchestrator_request_tools',
 ] as const)
+const LOCAL_TOOL_NAME_SET = new Set<string>(ALLOWED_LOCAL_TOOLS)
 
 /** Rejects a role-local tool surface that is unknown, duplicated, or named like a direct-send tool. */
 export function assertLocalToolSurface(names: readonly string[]): void {
@@ -133,6 +155,8 @@ export class Sessions {
   private readonly bindings = new Map<Agent, SessionBinding>()
   /** Worker Agents whose managed approval and `/permission` guards are already installed. */
   private readonly workerGuards = new WeakSet<Agent>()
+  /** Live Worker and subagent restriction refreshers, grouped by their shared ticket. */
+  private readonly workerToolRefreshers = new Map<string, Set<() => void>>()
   /** Session IDs whose prompt, skill, tool, and model setup is composed inside `ctx.agents.create`. */
   private readonly setupSessions = new Set<string>()
   private readonly retryHealth = new RetryHealth()
@@ -191,6 +215,13 @@ export class Sessions {
     ctx.on('agent/status', ({ agent, status }) => {
       if (status === 'idle' && !this.host.closing()) { this.retryHealth.clear(agent.id); this.updateModelHealth() }
     })
+  }
+  /** Recompute every loaded Worker and subagent mask for `ticketId` without lifting the old mask first. */
+  refreshWorkerTools(ticketId: string): void {
+    const refreshers = this.workerToolRefreshers.get(ticketId)
+    if (refreshers === undefined) return
+    for (const refresh of [...refreshers]) refresh()
+    this.host.onWorkerToolsRefreshed?.(ticketId)
   }
   /**
    * Resolves or creates session `id` in workspace `cwd`, initializes its role model and decorates it with
@@ -512,8 +543,6 @@ export class Sessions {
   private workOnly(agent: Agent, ticketId: string, agentCtx: Context = agent.ctx,
     options?: { readonly delegation?: boolean }): (() => void)[] {
     const store = this.host.store
-    const authority = this.host.tierFor?.(ticketId)
-    const tier = authority?.tier ?? 'read-only'
     const delegation = options?.delegation === true
     let restrictDisposer: (() => void) | undefined
     let guardDisposer: (() => void) | undefined
@@ -521,10 +550,32 @@ export class Sessions {
     let reconciling = false
     let disposed = false
     const removers: (() => void)[] = []
+    const currentAllow = (): string[] => {
+      const current = store.tickets.get(ticketId)
+      if (!current || !liveTicket(current)) return []
+      const authority = this.host.tierFor?.(ticketId)
+      if (authority !== undefined && !authority.allowed) return []
+      const tier = authority?.tier ?? current.execution?.tier ?? 'read-only'
+      const parent = scopeParentOf(agent)
+      const available = (name: string): boolean => agentCtx.tools.get(name, parent) !== undefined
+      const raw = store.settings().executor as Partial<WorkerBundlePolicyConfig>
+      const hasBundleConfig = typeof raw.webResearchEnabled === 'boolean'
+        && Array.isArray(raw.networkDeniedProjects) && Array.isArray(raw.customBundles)
+      // Legacy tickets have no bundle field and retain their pre-D6 tier-based worker surface. An explicit [] is new
+      // authorization state; missing policy data for it is fail-closed rather than a fallback to legacy permissions.
+      if (current.execution?.allowedBundles === undefined) return workerToolAllowlist(tier, available, { delegation })
+      if (!hasBundleConfig) return []
+      return workerToolAllowlist(tier, available, {
+        delegation,
+        allowedBundles: current.execution.allowedBundles,
+        executor: raw as WorkerBundlePolicyConfig,
+        project: current.execution.project,
+        isSubagent: !delegation,
+      })
+    }
     const applyRestrict = (): void => {
       if (disposed) return
-      const parent = scopeParentOf(agent)
-      const nextAllow = workerToolAllowlist(tier, name => agentCtx.tools.get(name, parent) !== undefined, { delegation })
+      const nextAllow = currentAllow()
       const nextKey = nextAllow.join('\0')
       // `restrict()` announces `tools/change`; an identical mask must not loop back into another restrict.
       if (nextKey === lastKey) return
@@ -548,6 +599,9 @@ export class Sessions {
         }
       } finally { reconciling = false }
     }
+    const refreshers = this.workerToolRefreshers.get(ticketId) ?? new Set<() => void>()
+    refreshers.add(applyRestrict)
+    this.workerToolRefreshers.set(ticketId, refreshers)
     // 0ms fail-closed: an empty mask is installed before any asynchronous preset tool can arrive.
     applyRestrict()
     guardDisposer = agentCtx.tools.guard(execution => {
@@ -556,6 +610,11 @@ export class Sessions {
       }
       const current = store.tickets.get(ticketId)
       if (!current || !liveTicket(current)) return 'Ticket ended; new work needs a new authorized ticket'
+      const authority = this.host.tierFor?.(ticketId)
+      if (authority !== undefined && !authority.allowed) return `TIER_AUTHORIZATION_INVALID: ${authority.reason ?? 'UNKNOWN'}`
+      if (execution !== undefined && !LOCAL_TOOL_NAME_SET.has(execution.name) && !currentAllow().includes(execution.name)) {
+        return `WORKER_BUNDLE_TOOL_NOT_ALLOWED: ${execution.name}`
+      }
       const tierRefusal = execution === undefined ? undefined : this.host.tierRefusal?.(ticketId, execution.name)
       if (tierRefusal !== undefined) return tierRefusal
       // R3 §3.1: the durable delegated task budget is charged (or refused) on every real dispatch of this Session —
@@ -574,6 +633,8 @@ export class Sessions {
     }
     return [() => {
       disposed = true
+      refreshers.delete(applyRestrict)
+      if (refreshers.size === 0) this.workerToolRefreshers.delete(ticketId)
       for (const remove of removers.splice(0)) {
         try { remove() } catch (error) { this.ctx.logger.warn('dsh-superagent could not remove a Worker tool listener: %s', String(error)) }
       }
