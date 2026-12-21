@@ -569,6 +569,8 @@ export class Runtime extends Service implements SourceHost {
     private myFishCoreSource?: () => unknown
     /** R5 §4.2: the single deployment management owner read fresh from the volatile channel policy. */
     private managementOwnerIdSource?: () => string
+    /** T06 lifecycle: revokes unused `tool-approval:` codes when a ticket stops, rebuilds, or changes tier. */
+    private toolBundleRevoker?: (ticketId: string) => number
     /** Explicit deployment opt-in; absent or unreadable is closed and never inferred from an owner message. */
     private personaLearningEnabledSource?: () => boolean
     /** R4 §9: the typed Jev shadow port; its transport is absent until an approved endpoint installs one. */
@@ -669,7 +671,7 @@ export class Runtime extends Service implements SourceHost {
             this.executor = new DshExecutor({
                 context: ctx, get engine() { return runtime.engine }, store, effects, health: board.claim('worker'), machine,
                 get deployment() { return setup.deployment }, executionAllowed,
-                cancelToolApprovals: ticketId => this.toolApprovals.cancelTicket(ticketId),
+                cancelToolApprovals: ticketId => { this.toolApprovals.cancelTicket(ticketId); this.revokeToolBundleCodes(ticketId) },
                 trustedTierOrigin: trigger => this.trustedTierOrigin(trigger),
                 tierRevision: () => tierRevisionOf(store.settings().executor.defaultTier),
                 lifetime: this.lifetime, sessions, closing: () => this.closing(), paused: () => this.paused(), environment, sourceLink: link,
@@ -2428,6 +2430,7 @@ export class Runtime extends Service implements SourceHost {
       } catch { return { ok: false, code: 'TIER_APPLY_FAILED' } }
       for (const ticket of this.store.tickets.open()) if (!this.setup.configured() || executionMatches(ticket.execution, this.setup.deployment.mode)) {
         this.toolApprovals.cancelTicket(ticket.id)
+        this.revokeToolBundleCodes(ticket.id)
         this.executor.tierPolicyChanged(ticket.id)
       }
       void approvalRef
@@ -2442,6 +2445,7 @@ export class Runtime extends Service implements SourceHost {
       const actual = ticket.execution?.tier ?? 'read-only'
       if (current.allowed && current.tier === tier && actual === tier) return { ok: true }
       this.toolApprovals.cancelTicket(ticketId)
+      this.revokeToolBundleCodes(ticketId)
       const assignment = runningAssignment(ticket) ?? latestAssignment(ticket)
       const running = assignment !== undefined && (assignment.state === 'running'
         || this.ctx.agents.get(workerSessionId(ticketId, assignment.id) as never) !== undefined)
@@ -2513,8 +2517,10 @@ export class Runtime extends Service implements SourceHost {
             ticket = this.store.tickets.get(record.ticketId)
             if (ticket === undefined) return { ok: false, code: 'TOOL_TARGET_CHANGED' }
         }
-        const merged = [...new Set([...(ticket.execution?.allowedBundles ?? []), ...record.bundles])]
-        this.store.tickets.save({ ...ticket, execution: { ...ticket.execution, allowedBundles: merged } })
+        const execution = ticket.execution
+        if (execution === undefined) return { ok: false, code: 'TOOL_TARGET_CHANGED' }
+        const merged = [...new Set([...(execution.allowedBundles ?? []), ...record.bundles])]
+        this.store.tickets.save({ ...ticket, execution: { ...execution, allowedBundles: merged } })
         this.sessions.refreshWorkerTools(ticket.id)
         void commandId
         void rebuild
@@ -2522,6 +2528,11 @@ export class Runtime extends Service implements SourceHost {
     }
     /** R5 §4.2: the volatile single management owner binding (deployment config); empty means unbound. */
     setManagementOwnerIdSource(read: () => string): void { this.managementOwnerIdSource = read }
+    /** T06: installs the tool-approval code revoker without coupling the runtime to the QQ intake module. */
+    setToolBundleRevoker(revoke: (ticketId: string) => number): void { this.toolBundleRevoker = revoke }
+    private revokeToolBundleCodes(ticketId: string): void {
+        try { this.toolBundleRevoker?.(ticketId) } catch { /* approval-code revocation is best effort; the apply path still revalidates */ }
+    }
     /** Explicit static deployment opt-in; missing/failed reads stay disabled. */
     setPersonaLearningEnabledSource(read: () => boolean): void { this.personaLearningEnabledSource = read }
 

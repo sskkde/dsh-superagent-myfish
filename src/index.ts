@@ -176,6 +176,7 @@ export async function apply(ctx: Context, config: DeploymentConfig): Promise<voi
         deploymentMode: () => runtime.configured() ? runtime.deployment.mode : 'repository',
         applyApproval: (record, commandId, rebuild) => runtime.applyToolBundleApproval(record, commandId, rebuild),
       })
+      runtime.setToolBundleRevoker(ticketId => toolBundleManagement.revokeTicket(ticketId))
       const projectManagement = createProjectManagementIntake({
         store: runtime.store, outbox: runtime.outbox, managementOwnerId: currentManagementOwnerId,
         deploymentMode: () => runtime.configured() ? runtime.deployment.mode : 'repository',
