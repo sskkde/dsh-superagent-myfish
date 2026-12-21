@@ -26,16 +26,17 @@ afterEach(async () => {
 
 describe('durable Brain pending triggers', () => {
   it('keeps an undecided trigger, rotates the generation and records a retry', async () => {
-    host = await startRuntime(undefined, { keep: true })
+    const current = await startRuntime(undefined, { keep: true })
+    host = current
     const trigger = feishu('1', '@bot 帮我查一下今天的天气')
-    internals(host).enqueueBrain(trigger, true)
-    await host.runtime.idle()
+    internals(current).enqueueBrain(trigger, true)
+    await current.runtime.idle()
     await vi.waitFor(() => {
-      const retried = internals(host).pendingTriggerRecords(LOGICAL).find(item => item.triggerId === trigger.id)
+      const retried = internals(current).pendingTriggerRecords(LOGICAL).find(item => item.triggerId === trigger.id)
       expect(retried?.attempts ?? 0).toBeGreaterThanOrEqual(1)
     }, { timeout: 1_000 })
 
-    const records = internals(host).pendingTriggerRecords(LOGICAL)
+    const records = internals(current).pendingTriggerRecords(LOGICAL)
     const record = records.find(item => item.triggerId === trigger.id)
     expect(record).toBeDefined()
     expect(record!.attempts).toBeGreaterThanOrEqual(1)
