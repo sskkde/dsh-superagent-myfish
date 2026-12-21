@@ -1,9 +1,9 @@
 /** Execution status view (active Tickets and pause control) and Execution settings group (Executor capacity and workspace environment). */
-import { useRef, useState } from 'react'
+import { useEffect, useRef, useState } from 'react'
 import { TICKET_FILTERS, type TicketFilter } from '../app/api.ts'
 import { LIMITS } from '../limits.ts'
-import { usePoll, type SettingsView, type SourceView, type StateView } from './api.ts'
-import { DisclosureRow, Icon, InfoTip, Input, Pill } from './controls.tsx'
+import { usePoll, type ExecutorToolRow, type Settings, type SettingsView, type SourceView, type StateView } from './api.ts'
+import { Button, DisclosureRow, Icon, InfoTip, Input, Pill, Switch } from './controls.tsx'
 import { SaveBar } from './draft.tsx'
 import { usePanel } from './provider.tsx'
 import { TicketLine } from './rows.tsx'
@@ -72,21 +72,86 @@ function EnvironmentVariables({ groups, sources,
     </div>
   </DisclosureRow>
 }
-export function ExecutionSettings() {
+type CustomBundle = Settings['executor']['customBundles'][number]
+
+/** Editor for deployment-defined custom capability slots: identity, selected tools, tier and approval mode. */
+function BundleSlots({ bundles, tools, onChange }: {
+  bundles: readonly CustomBundle[]; tools: readonly ExecutorToolRow[]; onChange: (next: CustomBundle[]) => void
+}) {
   const { t } = usePanel()
+  const patch = (index: number, next: Partial<CustomBundle>) => onChange(bundles.map((bundle, at) => at === index ? { ...bundle, ...next } : bundle))
+  const add = () => onChange([...bundles, {
+    id: `slot_${bundles.length + 1}`, name: '', description: '', tools: [], enabled: true,
+    minTier: 'read-only', requiresNetwork: false, approvalMode: 'human',
+  }])
+  return <div className="dt-form dt-block">
+    <h3 className="dt-block-title">{t('customBundles')}<InfoTip text={t('customBundlesHint')} /></h3>
+    {bundles.length === 0 && <Hint>{t('customBundlesEmpty')}</Hint>}
+    {bundles.map((bundle, index) => <div key={index} className="dt-form">
+      <div className="dt-row">
+        <Field label={t('bundleId')} hint={t('bundleIdHint')}><Input className="dt-mono" value={bundle.id}
+          onChange={event => patch(index, { id: event.target.value })} /></Field>
+        <Field label={t('bundleName')}><Input value={bundle.name} onChange={event => patch(index, { name: event.target.value })} /></Field>
+      </div>
+      <Field label={t('bundleDescription')}><Input value={bundle.description}
+        onChange={event => patch(index, { description: event.target.value })} /></Field>
+      <Field label={t('bundleTools')} hint={t('bundleToolsHint')}>
+        <select multiple className="dt-select" value={[...bundle.tools]}
+          onChange={event => patch(index, { tools: [...event.target.selectedOptions].map(option => option.value) })}>
+          {tools.map(tool => <option key={tool.name} value={tool.name}>{tool.name}</option>)}
+        </select>
+      </Field>
+      <div className="dt-row">
+        <Field label={t('bundleMinTier')}>
+          <select className="dt-select" value={bundle.minTier} onChange={event => patch(index, { minTier: event.target.value as CustomBundle['minTier'] })}>
+            <option value="read-only">{t('tier.readOnly')}</option>
+            <option value="workspace-write">{t('tier.workspaceWrite')}</option>
+            <option value="danger-full-access">{t('tier.dangerFullAccess')}</option>
+          </select>
+        </Field>
+        <Field label={t('bundleApprovalMode')}>
+          <select className="dt-select" value={bundle.approvalMode} onChange={event => patch(index, { approvalMode: event.target.value as CustomBundle['approvalMode'] })}>
+            <option value="brain">{t('bundleApprovalBrain')}</option>
+            <option value="human">{t('bundleApprovalHuman')}</option>
+          </select>
+        </Field>
+      </div>
+      <div className="dt-row">
+        <div className="dt-switch-row"><span>{t('bundleEnabled')}</span><Switch checked={bundle.enabled}
+          onChange={enabled => patch(index, { enabled })} label={t('bundleEnabled')} /></div>
+        <div className="dt-switch-row"><span>{t('bundleRequiresNetwork')}</span><Switch checked={bundle.requiresNetwork}
+          onChange={requiresNetwork => patch(index, { requiresNetwork })} label={t('bundleRequiresNetwork')} /></div>
+        <Button variant="outline" onClick={() => onChange(bundles.filter((_bundle, at) => at !== index))}>{t('bundleRemove')}</Button>
+      </div>
+    </div>)}
+    <Button variant="outline" onClick={add}>{t('bundleAdd')}</Button>
+  </div>
+}
+
+export function ExecutionSettings() {
+  const { t, call } = usePanel()
   const { blocks, environment, sources } = useSettings().settings
   // Keep raw user text (such as separators between blocked commands) in the draft and parse only on save.
   const executor = blocks.executor.value
   const saved = { ...executor, maxWorkers: String(executor.maxWorkers), blockedCommands: executor.blockedCommands.join(' '),
-    localProjects: Object.entries(executor.localProjects).map(([name, directory]) => `${name}=${directory}`).join('\n') }
-  const draft = useBlockDraft('executor', saved, blocks.executor.revision,
-    value => ({ ...value, maxWorkers: numberOf(value.maxWorkers), blockedCommands: value.blockedCommands.split(/[\s,]+/).filter(Boolean),
+    localProjects: Object.entries(executor.localProjects).map(([name, directory]) => `${name}=${directory}`).join('\n'),
+    networkDeniedProjectsText: executor.networkDeniedProjects.join('\n') }
+  const draft = useBlockDraft('executor', saved, blocks.executor.revision, value => {
+    const { networkDeniedProjectsText, ...rest } = value
+    return { ...rest, maxWorkers: numberOf(value.maxWorkers), blockedCommands: value.blockedCommands.split(/[\s,]+/).filter(Boolean),
       localProjects: Object.fromEntries(value.localProjects.split('\n').flatMap(line => {
         const at = line.indexOf('=')
         return at > 0 ? [[line.slice(0, at).trim(), line.slice(at + 1).trim()]] : []
-      })) }))
+      })), networkDeniedProjects: networkDeniedProjectsText.split(/[\s,]+/).filter(Boolean) }
+  })
   const value = draft.value
   const edit = (next: Partial<typeof value>) => draft.edit({ ...value, ...next })
+  const [toolCatalog, setToolCatalog] = useState<ExecutorToolRow[]>([])
+  useEffect(() => {
+    let alive = true
+    call('GET executor/tools').then(result => { if (alive) setToolCatalog(result.tools) }, () => { /* the editor remains usable without a catalog */ })
+    return () => { alive = false }
+  }, [call])
   const prepare = useRef<HTMLTextAreaElement>(null)
   const insert = (key: string) => {
     const field = prepare.current
@@ -112,6 +177,16 @@ export function ExecutionSettings() {
               <option value="danger-full-access">{t('tier.dangerFullAccess')}</option>
             </select>
           </Field>
+          <div className="dt-switch-row">
+            <div className="dt-field-head">{t('webResearchEnabled')}<InfoTip text={t('webResearchEnabledHint')} /></div>
+            <Switch checked={value.webResearchEnabled} onChange={webResearchEnabled => edit({ webResearchEnabled })}
+              label={t('webResearchEnabled')} />
+          </div>
+          <Field label={t('networkDeniedProjects')} hint={t('networkDeniedProjectsHint')}>
+            <textarea className="dt-textarea dt-mono" rows={2} spellCheck={false} value={value.networkDeniedProjectsText}
+              onChange={event => edit({ networkDeniedProjectsText: event.target.value })} />
+          </Field>
+          <BundleSlots bundles={value.customBundles} tools={toolCatalog} onChange={customBundles => edit({ customBundles })} />
         </div>
         <div className="dt-form dt-block">
           <h2 className="dt-block-title">{t('term.environment')}<InfoTip text={t('environmentIntro')} /></h2>

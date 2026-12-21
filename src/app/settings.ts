@@ -24,7 +24,8 @@ import { KV } from '../kv.ts'
 export class SettingsConflict extends Error {}
 const now = (): string => new Date().toISOString()
 /** Executor settings that control shell execution paths, prepare commands, and command shims. */
-const environment = ({ executor }: SettingsValue) => JSON.stringify([executor.directory, executor.projectsRoot, executor.prepare, executor.blockedCommands, executor.localProjects, executor.defaultTier])
+const environment = ({ executor }: SettingsValue) => JSON.stringify([executor.directory, executor.projectsRoot, executor.prepare, executor.blockedCommands, executor.localProjects, executor.defaultTier,
+  executor.webResearchEnabled, executor.networkDeniedProjects, executor.customBundles])
 
 /** Schema parser, settings merger, and non-panel origin guard for one settings block kind. */
 interface Block {
@@ -67,7 +68,10 @@ export interface SettingsHost {
   readonly context: Context
   readonly lifetime: AbortSignal
   /** Session manager through which the main Session is notified of saved settings. */
-  readonly sessions: Pick<Sessions, 'notify' | 'delivery'>
+  readonly sessions: Pick<Sessions, 'notify' | 'delivery'> & {
+    /** Optional hot-refresh hook for live Worker tool masks after the executor capability pool changes. */
+    refreshWorkerTools?(ticketId: string): void
+  }
   /** Source host passed to source kinds' policy syncs and label refreshes. */
   readonly sourceHost: SourceHost
   /** Setup state, account/command checks, and restart trigger when setup-read fields change. */
@@ -196,6 +200,8 @@ export class Settings {
     const blocked = settings.executor.blockedCommands
     const changed = blocked.join(' ') !== old.executor.blockedCommands.join(' ')
     if (changed) await this.host.setup.blockCommands(blocked)
+    // The capability pool is read live by every Worker guard; refresh the loaded masks immediately after a pool save.
+    if (block === 'executor') for (const ticket of store.tickets.open()) sessions.refreshWorkerTools?.(ticket.id)
     // When restarting, the notice stays pending until after the restart; `setup.restart()` defers until this call returns.
     const delivery = restarting ? 'pending' : await sessions.delivery(`settings:${block}`)
     if (restarting) this.host.setup.restart()
