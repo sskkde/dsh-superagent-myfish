@@ -7,7 +7,7 @@ import type { } from '@deepseek-ai/dsh-session-persistence'
 import type { } from '@deepseek-ai/dsh-workspace'
 import type { } from '@deepseek-ai/dsh-permission-presets'
 import type { } from '@deepseek-ai/dsh-system-prompt'
-import type { } from '@deepseek-ai/dsh-tools'
+import type { ToolRunContext } from '@deepseek-ai/dsh-tools'
 import type { } from '@deepseek-ai/dsh-skill'
 import type { } from '@deepseek-ai/dsh-subprocess'
 import type { SourceRef } from 'dsh-my-fish'
@@ -34,7 +34,7 @@ import { DshExecutor, sourceTrigger, ticketOfSession, triggerMessage, workerSess
 import { ticketCard } from './cards.ts'
 import { MasterAssessor } from './assessment.ts'
 import { adjustBrainDecision, environmentReportText, ENVIRONMENT_QUEUE_TEXT, shouldDeliverReportAsText } from './intent.ts'
-import { KV, type BrainReplyProjectionEntry, type BrainReplyProjectionRow } from '../kv.ts'
+import { KV, type BrainReplyProjectionEntry, type BrainReplyProjectionRow, type PendingTriggerRecord } from '../kv.ts'
 import { Store } from './store.ts'
 import { evalsHealth } from './views/overview.ts'
 import { TextCache } from './cache.ts'
@@ -104,6 +104,11 @@ const ROLE_MAX_ELAPSED_MS = 120_000
 /** R4 real-run diagnosability: a role turn whose driver never reaches quiescence (a wedged `whenIdle`) is cancelled
  * after this bound so the role's serial tail (`roleTail`) can never stall every later turn of that session silently. */
 const ROLE_TURN_IDLE_TIMEOUT_MS = 120_000
+const BRAIN_PENDING_MAX_RETRIES = 3
+const BRAIN_RETRY_BASE_MS = 1_000
+const BRAIN_COLD_IDLE_MS = 60 * 60_000
+const DIALOGUE_COLD_IDLE_MS = 8 * 60 * 60_000
+const ROLE_HISTORY_LIMIT = 16
 /** 2026-11-21 real-run fix: a ticket is offered as a follow-up attach target only while it was active inside this window. */
 const ATTACH_FOLLOWUP_WINDOW_MS = 30 * 60_000
 /**
@@ -281,8 +286,22 @@ interface BrainCallback {
     readonly documentKind?: string
     consumed?: boolean
 }
+interface BrainDecisionResult {
+    readonly trigger: Trigger
+    readonly kind: 'accept' | 'attach' | 'stop' | 'ignore' | 'request_project'
+    readonly ticketId?: string
+    readonly decisionBasis?: string
+    readonly memorySummary?: string
+    readonly includeMemorySummary?: boolean
+    readonly chatOnlyHandoff?: boolean
+    readonly suppressDialogue?: boolean
+}
 interface BrainJob {
-    readonly trigger: Trigger; readonly scope: string; readonly logicalSessionId: string; readonly control: boolean
+    readonly trigger: Trigger; readonly triggers: readonly Trigger[]
+    readonly scope: string; readonly logicalSessionId: string; readonly control: boolean
+    readonly controlTargets?: ReadonlyMap<string, string>
+    readonly attachTargets?: ReadonlyMap<string, string>
+    readonly decisionResults: Map<string, BrainDecisionResult>
     /** The unique ticket the Router resolved for a stop command; a model-chosen ticket id is never used. */
     readonly controlTarget?: string
     /** The one live ticket on this message's exact channel; attach is allowed only to it (none/several -> refused). */
@@ -303,14 +322,20 @@ interface BrainJob {
     memorySummary?: string
     /** A trusted Worker callback turn; its prompt is a controlled event, never a user message. */
     readonly callback?: BrainCallback
-    /** The Session generation this job was admitted under; a revocation bump invalidates it (E03). */
-    readonly generation: number
+    /** The Session generation this job is admitted under; a revocation bump invalidates it (E03). */
+    generation: number
 }
 interface DialogueHandoff {
     readonly at: string
-    readonly userInput: string
     readonly decisionBasis?: string
     readonly memorySummary?: string
+    readonly messages?: readonly { readonly at: string; readonly text: string }[]
+}
+interface RoleHistoryEntry {
+    readonly id: string
+    readonly at: string
+    readonly kind: 'user' | 'reply'
+    readonly text: string
 }
 interface DialogueJob {
     readonly trigger: Trigger
@@ -332,8 +357,8 @@ interface DialogueJob {
     readonly captureInbound?: boolean
     /** A Jev chat-bypass turn: if it fails before any Outbox receipt exists, fall back to Brain instead of losing the reply. */
     readonly bypass?: boolean
-    /** The Session generation this job was admitted under; a revocation bump invalidates it (E03). */
-    readonly generation: number
+    /** The Session generation this job is admitted under; a revocation bump invalidates it (E03). */
+    generation: number
 }
 
 /** The assistant text produced after `from` events plus its DSH message id, or an empty answer. */
@@ -476,6 +501,7 @@ const MEMORY_PROVENANCE_WINDOW = 32
 const CANONICAL_INBOUND_SOURCE_PREFIX = 'myfish:inbound:'
 const CANONICAL_SENT_SOURCE_PREFIX = 'myfish:sent:'
 const CANONICAL_SOURCE_ID_MAX_LENGTH = 256
+const ROLE_HISTORY_PREFIX = 'router-role-history:'
 /** Bounded retention: capture bindings are small, but they must not grow without limit in the one KV authority. */
 const CAPTURE_BINDING_LIMIT = 512
 // Source plugins interact with dsh-superagent exclusively through the `SourceHost` service interface.
@@ -557,6 +583,10 @@ export class Runtime extends Service implements SourceHost {
     private environmentWatcher?: TestDirectoryWatcher
     private readonly roleBudgets = new Map<string, RoleBudget>()
     private readonly brainJobs = new Map<string, BrainJob>()
+    private readonly queuedBrainTriggers = new Set<string>()
+    private readonly pendingRetryTimers = new Map<string, NodeJS.Timeout>()
+    /** Per-agent-session fingerprints for incremental Router context blocks (projects, context, future capability bundles). */
+    private readonly injectedRoleContext = new Map<string, Map<string, string>>()
     /** The conversation AdmissionScope each logical role session belongs to, for the per-call guard. */
     private readonly roleScopes = new Map<string, string>()
     private readonly roleTail = new Map<string, Promise<void>>()
@@ -1064,13 +1094,14 @@ export class Runtime extends Service implements SourceHost {
                     const ticket = this.taskTicketOf(id)
                     return ticket !== undefined ? (ticket.taskBudget?.dispatches ?? 0) : this.budget(id).dispatches
                 },
-                maxDispatches: (id: string) => { const ticket = this.taskTicketOf(id); return ticket !== undefined ? this.directDispatchLimit(ticket) : ROLE_MAX_DISPATCHES },
+                maxDispatches: (id: string) => { const ticket = this.taskTicketOf(id); return ticket !== undefined ? this.directDispatchLimit(ticket) : this.brainDispatchLimit(id) },
                 elapsedMs: (id: string) => {
                     const ticket = this.taskTicketOf(id)
                     return ticket !== undefined ? (ticket.taskBudget?.toolMs ?? 0) : Date.now() - this.budget(id).startedAt
                 },
                 maxElapsedMs: () => ROLE_MAX_ELAPSED_MS,
                 expectedArgsDigest: (id: string) => this.taskTicketOf(id) !== undefined ? digestOf({ task_execution: true }) : this.budget(id).argsDigest,
+                expectedArgsDigests: (id: string) => this.expectedBrainArgsDigests(id),
                 policyEpoch: (id: string) => {
                     const ticket = this.taskTicketOf(id)
                     return ticket !== undefined ? ticket.assignments.length : this.budget(id).epoch
@@ -2343,6 +2374,7 @@ export class Runtime extends Service implements SourceHost {
         // If stop() was called while awaiting setup, session creation, or policy sync, do not start background loops.
         if (this.closing()) return
         this.executor.resume()
+        this.recoverPendingBrain()
         this.passes.start()
         this.startEnvironmentWatcher()
         this.effects.start()
@@ -2692,8 +2724,8 @@ export class Runtime extends Service implements SourceHost {
             dispatched = true
             try {
                 if (bypass) {
-                    if (!this.enqueueDialogue(trigger, false, undefined, true)) this.enqueueBrain(trigger)
-                } else this.enqueueBrain(trigger)
+                    if (!this.enqueueDialogue(trigger, false, undefined, true)) this.enqueueBrain(trigger, true)
+                } else this.enqueueBrain(trigger, true)
             } catch (error) {
                 this.traceRouter('after-receive-failure', { triggerId: trigger.id, action: decision.action, error: String(error) })
                 this.ctx.logger.warn('dsh-superagent: afterReceive dispatch failed: %s', String(error))
@@ -2758,7 +2790,7 @@ export class Runtime extends Service implements SourceHost {
             }
         }
         const budget = this.budget(id)
-        if (budget.dispatches >= ROLE_MAX_DISPATCHES) return false
+        if (budget.dispatches >= this.brainDispatchLimit(id)) return false
         budget.dispatches += 1
         return true
     }
@@ -2825,11 +2857,11 @@ export class Runtime extends Service implements SourceHost {
         if (input.purpose === 'task-execution') { this.decorateTaskExecution(agentCtx, input); return }
         const ctx = agentCtx as { tools: { register(options: unknown): unknown } }
         const session = input.logicalSessionId
-        const register = (name: string, description: string, schema: z.ZodType, execute: (args: never) => unknown): void => {
+        const register = (name: string, description: string, schema: z.ZodType, execute: (args: never, exec: ToolRunContext) => unknown): void => {
             ctx.tools.register({
                 name, description, parameters: z.toJSONSchema(schema),
                 output: { schema: { type: 'object', additionalProperties: true }, render: (_args: unknown, value: unknown) => [{ type: 'text' as const, text: JSON.stringify(value) }] },
-                execute: async (args: unknown) => execute(schema.parse(args) as never)
+                execute: async (args: unknown, exec: ToolRunContext) => execute(schema.parse(args) as never, exec)
             }) as never
         }
         register('brain_decide',
@@ -2847,7 +2879,11 @@ export class Runtime extends Service implements SourceHost {
                 decision_basis: z.string().max(400).optional(),
                 include_memory_summary: z.boolean().optional(),
             }).strict(),
-            args => this.brainDecide(session, args)) as never
+            (args, exec) => {
+                const result = this.brainDecide(session, args)
+                if (this.brainJobs.get(session)?.decided === true) exec.concludeTurn()
+                return result
+            }) as never
         register('brain_progress_notify',
             'Report one trusted Worker callback progress event to the user (notify) or keep it silent (silent). Only call this in a Worker callback turn, once with that exact event_id.',
             z.object({
@@ -2856,7 +2892,12 @@ export class Runtime extends Service implements SourceHost {
                 summary: z.string().max(300).optional(),
                 next_action: z.string().max(200).optional(),
             }).strict(),
-            args => this.brainProgressNotify(session, args)) as never
+            (args, exec) => {
+                const result = this.brainProgressNotify(session, args)
+                const job = this.brainJobs.get(session)
+                if (job?.callback?.consumed === true && this.store.get(KV.router.brainNotify(job.callback.eventId)) !== undefined) exec.concludeTurn()
+                return result
+            }) as never
     }
     /**
      * Binds the executor's tools of ONE direct execution round to the ticket's current trusted ExecutionRef (R3 §3.1).
@@ -2949,7 +2990,7 @@ export class Runtime extends Service implements SourceHost {
         this.admission.assert(job.scope)
         return true
     }
-    /** Executes one Brain decision. The trigger is bound by the Router, never chosen by the model. */
+    /** Executes one Brain decision bound to any trigger in the active batch. */
     private brainDecide(session: string, args: {
         trigger_id: string; kind: 'accept' | 'attach' | 'stop' | 'ignore' | 'request_project'; title?: string
         scope?: string; worktree_name?: string; project?: string; note?: string; ticket_id?: string; reason?: string
@@ -2957,88 +2998,100 @@ export class Runtime extends Service implements SourceHost {
     }): Record<string, unknown> {
         const job = this.brainJobs.get(session)
         if (job === undefined) throw new Error('BRAIN_JOB_MISSING')
-        // E03 tool-call point: a source revocation clears the in-memory dependency refs, so the stale-ref check
-        // alone cannot stop a decision tool from a turn admitted before the durable generation bump.
         if (this.sessionGeneration(job.logicalSessionId) !== job.generation) throw new Error('ROLE_GENERATION_REVOKED')
-        if (args.trigger_id !== job.trigger.id) throw new Error('BRAIN_TRIGGER_MISMATCH')
-        if (job.decided) return { refused: 'This trigger was already decided in this turn' }
-        if (args.kind === 'request_project') return this.requestProjectApproval(job, args)
-        job.decisionBasis = args.decision_basis
-        job.includeMemorySummary = args.include_memory_summary === true
+        const trigger = job.triggers.find(item => item.id === args.trigger_id)
+        if (trigger === undefined) return { refused: 'TRIGGER_NOT_IN_ACTIVE_BATCH' }
+        if (job.decisionResults.has(trigger.id)) return { refused: 'This trigger was already decided in this turn' }
+        const activeJob: BrainJob = {
+            ...job, trigger, control: trigger.meta?.control === true,
+            ...(job.controlTargets?.has(trigger.id) ? { controlTarget: job.controlTargets.get(trigger.id)! } : {}),
+            ...(job.attachTargets?.has(trigger.id) ? { attachTarget: job.attachTargets.get(trigger.id)! } : {}),
+        }
+        if (args.kind === 'request_project') {
+            const result = this.requestProjectApproval(activeJob, args)
+            if (result.decision === 'request_project') {
+                job.decisionResults.set(trigger.id, { trigger, kind: 'request_project', decisionBasis: args.decision_basis,
+                    includeMemorySummary: args.include_memory_summary === true })
+                job.decisionKind = 'request_project'
+                job.decided = job.triggers.every(item => job.decisionResults.has(item.id))
+                this.removePendingTrigger(job.logicalSessionId, trigger.id)
+            }
+            return result
+        }
+        activeJob.decisionBasis = args.decision_basis
+        activeJob.includeMemorySummary = args.include_memory_summary === true
+        job.includeMemorySummary ||= args.include_memory_summary === true
         let decision = ''
         let ticketId: string | undefined
         let reason = ''
-        // Two chat/task confusions are safety-relevant and must not depend on a sampled model answer: a chat-only
-        // confirmation request must not open a task, and a group execution request must default to the owner's private
-        // conversation. Ordinary messages keep the model's decision.
         let effectiveKind: 'accept' | 'attach' | 'stop' | 'ignore' = args.kind
         let adjustedReason: string | undefined
         if (args.kind === 'accept' || args.kind === 'ignore') {
             const adjusted = adjustBrainDecision({
-                kind: args.kind, text: job.trigger.text,
-                group: job.trigger.channel?.address?.kind === 'group',
-                hasPrivateChannel: job.trigger.privateChannel !== undefined
+                kind: args.kind, text: trigger.text,
+                group: trigger.channel?.address?.kind === 'group', hasPrivateChannel: trigger.privateChannel !== undefined,
             })
             effectiveKind = adjusted.kind
             adjustedReason = adjusted.reason
-            if (adjusted.suppressDialogue === true) job.suppressDialogue = true
+            if (adjusted.suppressDialogue === true) activeJob.suppressDialogue = true
         }
         if (effectiveKind === 'accept') {
             try {
-                const decided = this.engine.decide(job.trigger.id, {
-                    kind: 'accept', title: args.title ?? job.trigger.text.slice(0, 60),
-                    scope: args.scope ?? args.title ?? job.trigger.text.slice(0, 120), reason: { code: 'explicitRouted' },
-                    // R3 §3.1: the Router (never the model) fixes the direct execution mode for a task accepted through this
-                    // controlled decision tool — the Brain executes bounded short tasks itself before any Worker exists.
+                const decided = this.engine.decide(trigger.id, {
+                    kind: 'accept', title: args.title ?? trigger.text.slice(0, 60),
+                    scope: args.scope ?? args.title ?? trigger.text.slice(0, 120), reason: { code: 'explicitRouted' },
                     executionMode: this.setup.deployment.mode === 'local' ? 'delegated' : 'direct',
-                    ...(args.worktree_name ? { name: args.worktree_name } : {}), ...(args.project ? { project: args.project } : {}), ...(args.note ? { note: args.note } : {})
+                    ...(args.worktree_name ? { name: args.worktree_name } : {}), ...(args.project ? { project: args.project } : {}), ...(args.note ? { note: args.note } : {}),
                 })
                 decision = decided.kind; ticketId = decided.ticketId; reason = reasonText(decided.reason)
             } catch (error) {
                 if (error instanceof UserError && (error.code === 'localProjectMissing'
-                    || error.code === 'localProjectUnknown' || error.code === 'localProjectUnavailable')) {
-                    this.enqueueBrainLocalProjectNotice(job, error.code)
-                }
+                    || error.code === 'localProjectUnknown' || error.code === 'localProjectUnavailable')) this.enqueueBrainLocalProjectNotice(activeJob, error.code)
                 throw error
             }
         } else if (args.kind === 'attach') {
             if (!args.ticket_id) return { refused: 'attach needs ticket_id' }
-            // The Router must have resolved exactly one live ticket on this message's exact channel (source + audience + thread).
-            // A model-chosen id (two tickets in one group, a colliding group/private id) is never a follow-up target (R1 §7.1/§8.4).
-            if (job.attachTarget === undefined || args.ticket_id !== job.attachTarget) {
+            if (activeJob.attachTarget === undefined || args.ticket_id !== activeJob.attachTarget) {
                 return { refused: 'Attach needs exactly one live ticket on this conversation; reply to its message instead' }
             }
-            const ticket = this.engine.attach(args.ticket_id, job.trigger.id, args.note)
+            const ticket = this.engine.attach(args.ticket_id, trigger.id, args.note)
             decision = 'attach'; ticketId = ticket.id; reason = 'Attached to the ticket'
         } else if (args.kind === 'stop') {
-            if (!job.control) return { refused: 'A stop needs an explicit stop command from the person, not an ordinary message' }
-            // The target is the Router-resolved reply/thread owner, never the decider's own ticket_id (no cross-ticket stop).
-            if (job.controlTarget === undefined) return { refused: 'Stop needs a specific ticket; reply to its message or write in its private conversation' }
-            const decided = this.engine.decide(job.trigger.id, { kind: 'stop', ticketId: job.controlTarget, reason: { code: 'humanStop' } })
+            if (!activeJob.control) return { refused: 'A stop needs an explicit stop command from the person, not an ordinary message' }
+            if (activeJob.controlTarget === undefined) return { refused: 'Stop needs a specific ticket; reply to its message or write in its private conversation' }
+            const decided = this.engine.decide(trigger.id, { kind: 'stop', ticketId: activeJob.controlTarget, reason: { code: 'humanStop' } })
             decision = decided.kind; ticketId = decided.ticketId; reason = reasonText(decided.reason)
         } else {
             try {
-                const decided = this.engine.decide(job.trigger.id, { kind: 'ignore', reason: adjustedReason ?? args.reason ?? 'No work needed' })
+                const decided = this.engine.decide(trigger.id, { kind: 'ignore', reason: adjustedReason ?? args.reason ?? 'No work needed' })
                 decision = decided.kind; reason = reasonText(decided.reason)
             } catch (error) {
                 if (!(error instanceof UserError) || error.code !== 'notAdmissible' || error.values.reason !== 'not_a_member'
-                    || !this.canHandOffChatOnly(job)) throw error
-                this.traceRouter('brain-chat-only-ignore', { logicalSessionId: job.logicalSessionId, triggerId: job.trigger.id })
-                job.chatOnlyHandoff = true
+                    || !this.canHandOffChatOnly(activeJob)) throw error
+                this.traceRouter('brain-chat-only-ignore', { logicalSessionId: job.logicalSessionId, triggerId: trigger.id })
+                activeJob.chatOnlyHandoff = true
                 decision = 'ignore'; reason = 'Ordinary chat; hand to Dialogue'
             }
         }
-        job.decided = true
+        job.decisionResults.set(trigger.id, {
+            trigger, kind: effectiveKind, ...(ticketId === undefined ? {} : { ticketId }),
+            ...(args.decision_basis === undefined ? {} : { decisionBasis: args.decision_basis }),
+            includeMemorySummary: args.include_memory_summary === true,
+            ...(activeJob.chatOnlyHandoff === true ? { chatOnlyHandoff: true } : {}),
+            ...(activeJob.suppressDialogue === true ? { suppressDialogue: true } : {}),
+        })
+        job.decided = job.triggers.every(item => job.decisionResults.has(item.id))
         job.decisionKind = effectiveKind
         if (ticketId !== undefined) job.ticketId = ticketId
+        this.removePendingTrigger(job.logicalSessionId, trigger.id)
         if (ticketId !== undefined) {
             const consumer = `ticket:${ticketId}`
-            try { this.rememberSourceConsumer(job.trigger.id, consumer) } catch (error) {
-                this.ctx.logger.warn('dsh-superagent: origin consumer persist failed for %s: %s', job.trigger.id, String(error))
+            try { this.rememberSourceConsumer(trigger.id, consumer) } catch (error) {
+                this.ctx.logger.warn('dsh-superagent: origin consumer persist failed for %s: %s', trigger.id, String(error))
             }
             this.sourceDependencies.bind(consumer, {
-                id: job.trigger.id, revision: job.trigger.meta.event_key === undefined ? 'qq' : String(job.trigger.meta.event_key),
-                generation: 1, audience: job.trigger.channel?.address?.kind === 'private' ? 'private' : 'group', purpose: 'origin'
+                id: trigger.id, revision: trigger.meta.event_key === undefined ? 'qq' : String(trigger.meta.event_key),
+                generation: 1, audience: trigger.channel?.address?.kind === 'private' ? 'private' : 'group', purpose: 'origin',
             })
         }
         return { decision, ticket: ticketId ?? null, reason }
@@ -3221,7 +3274,7 @@ export class Runtime extends Service implements SourceHost {
             if (decision.action === 'dialogue') this.enqueueDialogue(trigger, decision.needsClarification)
             else if (decision.action === 'brain') {
                 if (this.jevMode() === 'bypass') this.dispatchBrainWithJevBypass(trigger, decision)
-                else this.enqueueBrain(trigger)
+                else this.enqueueBrain(trigger, true)
             }
         } catch (error) {
             // The receive transaction has already committed: a dispatch failure here must stay explainable durably. The
@@ -3383,6 +3436,223 @@ export class Runtime extends Service implements SourceHost {
         }
         return generation
     }
+    private bumpRoleGeneration(logicalSessionId: string, reason: string): number {
+        const generation = this.sessionGeneration(logicalSessionId) + 1
+        try { this.store.set(KV.router.sessionGeneration(logicalSessionId), generation) }
+        catch (error) { this.ctx.logger.warn('dsh-superagent: Session generation persist failed for %s: %s', logicalSessionId, String(error)) }
+        this.roleGenerations.set(logicalSessionId, generation)
+        this.roleSessions.fenceLogicalSession(logicalSessionId, reason)
+        this.traceRouter('role-generation-rotated', { logicalSessionId, generation, reason })
+        return generation
+    }
+    private touchRoleActivity(logicalSessionId: string): void {
+        try { this.store.set(KV.router.roleActivity(logicalSessionId), { lastActivityAt: new Date().toISOString() }) }
+        catch (error) { this.traceRouter('role-activity-persist-failed', { logicalSessionId, error: taskErrorCode(error) }) }
+    }
+    private hasActiveTicketForLogical(logicalSessionId: string): boolean {
+        const match = /^(?:brain|dialogue):(group|private):(.+)$/u.exec(logicalSessionId)
+        if (match === null) return false
+        const [, audience, thread] = match
+        return this.store.tickets.active().some(ticket => ticket.channels.some(channel =>
+            channel.thread === thread && channel.address.kind === audience))
+    }
+    private rotateColdRole(logicalSessionId: string, role: 'brain' | 'dialogue'): boolean {
+        const activity = this.store.get(KV.router.roleActivity(logicalSessionId))
+        const lastAt = activity?.lastActivityAt
+        if (typeof lastAt !== 'string') return false
+        const time = Date.parse(lastAt)
+        if (!Number.isFinite(time)) return false
+        const threshold = role === 'brain' ? BRAIN_COLD_IDLE_MS : DIALOGUE_COLD_IDLE_MS
+        if (Date.now() - time < threshold || role === 'brain' && this.hasActiveTicketForLogical(logicalSessionId)) return false
+        this.bumpRoleGeneration(logicalSessionId, `${role} cold idle`)
+        return true
+    }
+    private roleHistory(logicalSessionId: string): RoleHistoryEntry[] {
+        const raw = this.store.get<unknown>(`${ROLE_HISTORY_PREFIX}${logicalSessionId}`)
+        if (!Array.isArray(raw)) return []
+        return raw.filter((entry): entry is RoleHistoryEntry => isPlainObject(entry)
+            && typeof entry.id === 'string' && typeof entry.at === 'string'
+            && (entry.kind === 'user' || entry.kind === 'reply') && typeof entry.text === 'string')
+            .slice(-ROLE_HISTORY_LIMIT)
+    }
+    private recordRoleHistory(logicalSessionId: string, entry: RoleHistoryEntry): void {
+        try {
+            const history = this.roleHistory(logicalSessionId)
+            if (history.some(item => item.id === entry.id)) return
+            this.store.set(`${ROLE_HISTORY_PREFIX}${logicalSessionId}`, [...history, {
+                ...entry, text: Array.from(entry.text).slice(0, 600).join(''),
+            }].slice(-ROLE_HISTORY_LIMIT))
+        } catch (error) { this.traceRouter('role-history-persist-failed', { logicalSessionId, error: taskErrorCode(error) }) }
+    }
+    private roleHandoffSeed(logicalSessionId: string, role: 'brain' | 'dialogue'): string {
+        const history = this.roleHistory(logicalSessionId).slice(-8)
+        const turns = history.map(entry => ({ at: entry.at, kind: entry.kind, text: entry.text }))
+        if (role === 'dialogue') return turns.length === 0 ? '' : `\nRecent conversation handoff seed (context only): ${JSON.stringify(turns)}`
+        const match = /^(?:brain):(group|private):(.+)$/u.exec(logicalSessionId)
+        const tickets = match === null ? [] : this.store.tickets.list().filter(ticket => ticket.channels.some(channel =>
+            channel.thread === match[2] && channel.address.kind === match[1]))
+        const active = tickets.filter(ticket => liveTicket(ticket)).map(ticket => ({ id: ticket.id, title: ticket.title.slice(0, 160) }))
+        const ended = tickets.filter(ticket => ticket.ended !== undefined).slice(0, 3).map(ticket => ({
+            id: ticket.id, title: ticket.title.slice(0, 160), outcome: ticket.ended?.outcome ?? 'ended',
+        }))
+        const seed = { recent_turns: turns, active_tickets: active, recently_ended_tickets: ended }
+        return turns.length === 0 && active.length === 0 && ended.length === 0 ? ''
+            : `\nLightweight cross-generation handoff seed: ${JSON.stringify(seed)}`
+    }
+    private injectedContext(agentSessionId: string, key: string, value: string): string {
+        let fingerprints = this.injectedRoleContext.get(agentSessionId)
+        if (fingerprints === undefined) { fingerprints = new Map(); this.injectedRoleContext.set(agentSessionId, fingerprints) }
+        const fingerprint = digestOf(value)
+        if (fingerprints.get(key) === fingerprint) return ''
+        fingerprints.set(key, fingerprint)
+        return value === '' ? '' : `\n${key}: ${value}`
+    }
+    private brainDispatchLimit(logicalSessionId: string): number {
+        const job = this.brainJobs.get(logicalSessionId)
+        return job === undefined || job.callback !== undefined ? ROLE_MAX_DISPATCHES
+            : ROLE_MAX_DISPATCHES + Math.max(0, job.triggers.length - 1)
+    }
+    private expectedBrainArgsDigests(logicalSessionId: string): ReadonlySet<string> {
+        if (this.taskTicketOf(logicalSessionId) !== undefined) return new Set([digestOf({ task_execution: true })])
+        const job = this.brainJobs.get(logicalSessionId)
+        if (job?.callback !== undefined) return new Set([digestOf({ event_id: job.callback.eventId })])
+        if (job === undefined) return new Set()
+        return new Set(job.triggers.filter(trigger => !job.decisionResults.has(trigger.id))
+            .map(trigger => digestOf({ trigger_id: trigger.id })))
+    }
+    private pendingTriggerRecords(logicalSessionId: string): PendingTriggerRecord[] {
+        const records = this.store.get(KV.router.pendingTriggers(logicalSessionId))
+        return Array.isArray(records) ? records.filter(record => record !== null && typeof record === 'object'
+            && typeof record.triggerId === 'string' && typeof record.at === 'string' && Number.isSafeInteger(record.attempts)) : []
+    }
+    private persistPendingTrigger(logicalSessionId: string, trigger: Trigger): void {
+        const records = this.pendingTriggerRecords(logicalSessionId)
+        const existing = records.find(record => record.triggerId === trigger.id)
+        if (existing !== undefined) return
+        this.store.set(KV.router.pendingTriggers(logicalSessionId), [...records, {
+            triggerId: trigger.id, at: trigger.at, attempts: 0,
+        }])
+    }
+    private removePendingTrigger(logicalSessionId: string, triggerId: string): void {
+        const records = this.pendingTriggerRecords(logicalSessionId).filter(record => record.triggerId !== triggerId)
+        if (records.length === 0) this.store.delete(KV.router.pendingTriggers(logicalSessionId))
+        else this.store.set(KV.router.pendingTriggers(logicalSessionId), records)
+    }
+    private resetExhaustedPendingTriggers(logicalSessionId: string): void {
+        const records = this.pendingTriggerRecords(logicalSessionId)
+        if (!records.some(record => record.attempts > BRAIN_PENDING_MAX_RETRIES)) return
+        this.store.set(KV.router.pendingTriggers(logicalSessionId), records.map(record => record.attempts > BRAIN_PENDING_MAX_RETRIES
+            ? { triggerId: record.triggerId, at: record.at, attempts: 0 } : record))
+    }
+    private makeBrainJob(trigger: Trigger, logicalSessionId: string): BrainJob {
+        const attachTarget = this.attachTargetFor(trigger)
+        const controlTarget = typeof trigger.meta?.controlTarget === 'string' ? trigger.meta.controlTarget : undefined
+        return {
+            trigger, triggers: Object.freeze([trigger]), scope: this.roleScope(trigger), logicalSessionId,
+            decided: false, terminal: false, decisionResults: new Map(), generation: this.sessionGeneration(logicalSessionId),
+            control: trigger.meta?.control === true,
+            ...(controlTarget === undefined ? {} : { controlTarget }),
+            ...(attachTarget === undefined ? {} : { attachTarget }),
+        }
+    }
+    private batchBrainJob(base: BrainJob, ids: readonly string[]): BrainJob | undefined {
+        if (base.callback !== undefined) return base
+        const unique = [...new Set(ids)]
+        const triggers = unique.map(id => this.store.triggers.get(id)).filter((item): item is Trigger => item !== undefined)
+        if (triggers.length === 0) return undefined
+        const attachTargets = new Map<string, string>()
+        const controlTargets = new Map<string, string>()
+        for (const trigger of triggers) {
+            const attach = this.attachTargetFor(trigger)
+            const control = trigger.meta?.controlTarget
+            if (attach !== undefined) attachTargets.set(trigger.id, attach)
+            if (typeof control === 'string') controlTargets.set(trigger.id, control)
+        }
+        return {
+            ...base, trigger: triggers[0]!, triggers: Object.freeze(triggers), decided: false,
+            decisionResults: new Map(), generation: this.sessionGeneration(base.logicalSessionId),
+            control: triggers.some(trigger => trigger.meta?.control === true),
+            ...(controlTargets.size === 0 ? {} : { controlTargets }),
+            ...(attachTargets.size === 0 ? {} : { attachTargets }),
+        }
+    }
+    /** Re-enqueue every durable unresolved Brain trigger before background passes start (restart recovery). */
+    private recoverPendingBrain(): void {
+        for (const key of this.store.keys(KV.router.pendingTriggers.prefix)) {
+            const logicalSessionId = key.slice(KV.router.pendingTriggers.prefix.length)
+            if (logicalSessionId === '') continue
+            try { this.enqueuePendingBrain(logicalSessionId) } catch (error) {
+                this.traceRouter('brain-pending-recovery-failed', { logicalSessionId, error: taskErrorCode(error) })
+            }
+        }
+    }
+    private schedulePendingRetry(logicalSessionId: string, retryAt: number): void {
+        const previous = this.pendingRetryTimers.get(logicalSessionId)
+        if (previous !== undefined) clearTimeout(previous)
+        const timer = setTimeout(() => {
+            this.pendingRetryTimers.delete(logicalSessionId)
+            if (!this.closing()) this.enqueuePendingBrain(logicalSessionId)
+        }, Math.max(0, retryAt - Date.now()))
+        timer.unref?.()
+        this.pendingRetryTimers.set(logicalSessionId, timer)
+    }
+    private enqueuePendingBrain(logicalSessionId: string): void {
+        if (this.closing()) return
+        const records = this.pendingTriggerRecords(logicalSessionId)
+        const now = Date.now()
+        const future = records.map(record => Date.parse(record.nextRetryAt ?? '')).filter(time => Number.isFinite(time) && time > now)
+        if (future.length > 0) this.schedulePendingRetry(logicalSessionId, Math.min(...future))
+        const due = records.filter(record => record.attempts <= BRAIN_PENDING_MAX_RETRIES
+            && (record.nextRetryAt === undefined || Date.parse(record.nextRetryAt) <= now))
+        let base: BrainJob | undefined
+        for (const record of due) {
+            if (this.queuedBrainTriggers.has(record.triggerId)) continue
+            const trigger = this.store.triggers.get(record.triggerId)
+            if (trigger === undefined || trigger.channel === undefined) continue
+            const queued = this.roleQueues.enqueue('brain', logicalSessionId, { id: trigger.id, at: Date.parse(record.at) || Date.now() })
+            if (!queued.accepted) {
+                this.traceRouter('brain-queue-refused', { logical: logicalSessionId, triggerId: trigger.id, code: queued.code ?? 'unknown' })
+                continue
+            }
+            this.queuedBrainTriggers.add(trigger.id)
+            base ??= this.makeBrainJob(trigger, logicalSessionId)
+            this.roleScopes.set(logicalSessionId, base.scope)
+        }
+        if (base === undefined) return
+        this.traceRouter('brain-enqueued', { logical: logicalSessionId, triggerIds: due.map(record => record.triggerId) })
+        this.schedule(`brain:${logicalSessionId}`, async () => {
+            const batch = this.roleQueues.next('brain', logicalSessionId)
+            if (batch === undefined) return
+            for (const item of batch.items) this.queuedBrainTriggers.delete(item.id)
+            const job = this.batchBrainJob(base!, batch.items.map(item => item.id))
+            try {
+                if (job !== undefined) await this.brainTurn(job)
+            } catch (error) {
+                if (job !== undefined) await this.retryPendingBrainJob(job, error)
+                this.ctx.logger.warn('dsh-superagent: Brain batch failed for %s: %s', logicalSessionId, String(error))
+            } finally { this.roleQueues.complete('brain', logicalSessionId, batch.batchId) }
+        })
+    }
+    private async retryPendingBrainJob(job: BrainJob, error: unknown): Promise<void> {
+        const unresolved = job.triggers.filter(trigger => !job.decisionResults.has(trigger.id))
+        if (unresolved.length === 0) return
+        this.bumpRoleGeneration(job.logicalSessionId, 'brain decision failed; discard stale transcript')
+        const at = Date.now()
+        const records = this.pendingTriggerRecords(job.logicalSessionId)
+        let nextRetryAt = Number.POSITIVE_INFINITY
+        const updated = records.map(record => {
+            if (!unresolved.some(trigger => trigger.id === record.triggerId)) return record
+            const attempts = record.attempts + 1
+            const next = attempts <= BRAIN_PENDING_MAX_RETRIES
+                ? new Date(at + BRAIN_RETRY_BASE_MS * 2 ** (attempts - 1)).toISOString() : undefined
+            if (next !== undefined) nextRetryAt = Math.min(nextRetryAt, Date.parse(next))
+            return { triggerId: record.triggerId, at: record.at, attempts,
+                lastError: taskErrorCode(error), ...(next === undefined ? {} : { nextRetryAt: next }) }
+        })
+        this.store.set(KV.router.pendingTriggers(job.logicalSessionId), updated)
+        this.touchRoleActivity(job.logicalSessionId)
+        if (Number.isFinite(nextRetryAt)) this.schedulePendingRetry(job.logicalSessionId, nextRetryAt)
+    }
     /** Consume or revoke the referenced approval for the ticket ledger's current owner, then say so privately. */
     private handleApproval(trigger: Trigger, approval: { id: string; decision?: unknown }): void {
         const channel = trigger.channel
@@ -3434,32 +3704,20 @@ export class Runtime extends Service implements SourceHost {
             try { await this.dialogueTurn(job) } finally { if (batch !== undefined) this.roleQueues.complete('dialogue', logical, batch.batchId) }
         })
     }
-    /** Schedules the Brain's decision turn for a message the Router addressed to it. */
-    private enqueueBrain(trigger: Trigger): void {
+    /** Persist and schedule all currently due undecided triggers for one Brain conversation. */
+    private enqueueBrain(trigger: Trigger, freshMessage = false): void {
         const channel = trigger.channel
         if (channel === undefined) return
         const audience: 'group' | 'private' = channel.address.kind === 'private' ? 'private' : 'group'
-        // Source kind + audience are part of the logical identity: a private user id may equal a group id (R2 §8.4).
         const logical = `brain:${audience}:${channel.thread}`
-        const queued = this.roleQueues.enqueue('brain', logical, { id: trigger.id, at: Date.now() })
-        if (!queued.accepted) {
-            this.traceRouter('brain-queue-refused', { logical, triggerId: trigger.id, code: queued.code ?? 'unknown' })
-            this.ctx.logger.warn('dsh-superagent: brain queue full for %s', logical); return
-        }
-        const attachTarget = this.attachTargetFor(trigger)
+        if (freshMessage) this.resetExhaustedPendingTriggers(logical)
+        this.persistPendingTrigger(logical, trigger)
+        this.recordRoleHistory(logical, { id: trigger.id, at: trigger.at, kind: 'user', text: trigger.text })
         if (audience === 'private') this.privateThreadOwners.set(channel.thread, trigger.actor.id)
-        const job: BrainJob = {
-            trigger, scope: this.roleScope(trigger), logicalSessionId: logical, decided: false, terminal: false, generation: this.sessionGeneration(logical),
-            control: trigger.meta?.control === true,
-            ...(typeof trigger.meta?.controlTarget === 'string' ? { controlTarget: trigger.meta.controlTarget } : {}),
-            ...(attachTarget !== undefined ? { attachTarget } : {})
-        }
-        this.roleScopes.set(logical, job.scope)
-        this.traceRouter('brain-enqueued', { logical, triggerId: trigger.id, attachTarget: attachTarget ?? null })
-        this.schedule(`brain:${logical}`, async () => {
-            const batch = this.roleQueues.next('brain', logical)
-            try { await this.brainTurn(job) } finally { if (batch !== undefined) this.roleQueues.complete('brain', logical, batch.batchId) }
-        })
+        const scope = this.roleScope(trigger)
+        this.roleScopes.set(logical, scope)
+        this.traceRouter('brain-enqueued', { logical, triggerId: trigger.id })
+        this.enqueuePendingBrain(logical)
     }
     private wakeBrainForEvent(event: { type: string; data: Record<string, unknown> }): void {
         try {
@@ -3513,8 +3771,8 @@ export class Runtime extends Service implements SourceHost {
             return
         }
         const job: BrainJob = {
-            trigger: origin, scope: this.roleScope({ ...origin, channel: callback.channel }), logicalSessionId: logical,
-            decided: false, terminal: false, generation: this.sessionGeneration(logical), control: false, callback,
+            trigger: origin, triggers: Object.freeze([origin]), scope: this.roleScope({ ...origin, channel: callback.channel }), logicalSessionId: logical,
+            decided: false, terminal: false, decisionResults: new Map(), generation: this.sessionGeneration(logical), control: false, callback,
         }
         this.roleScopes.set(logical, job.scope)
         this.traceRouter('brain-callback-enqueued', { logical, eventId: callback.eventId, ticketId: callback.ticketId })
@@ -3540,6 +3798,7 @@ export class Runtime extends Service implements SourceHost {
         if (job.callback.consumed === true) return { refused: 'This callback event was already consumed in this turn' }
         job.callback.consumed = true
         if (args.action === 'silent') {
+            this.store.set(KV.router.brainNotify(args.event_id), { schema_version: 1, at: new Date().toISOString(), kind: 'notify' })
             this.traceRouter('brain-progress-silent', { logicalSessionId: job.logicalSessionId, eventId: args.event_id })
             return { action: 'silent' }
         }
@@ -3650,107 +3909,103 @@ export class Runtime extends Service implements SourceHost {
         return timer
     }
     private async brainTurn(job: BrainJob): Promise<void> {
-        this.traceRouter('brain-turn-start', { logicalSessionId: job.logicalSessionId, triggerId: job.trigger.id })
-        // Prepare point of the four-barrier (E03): a denied scope or a revoked consumed source never opens a decision turn.
+        this.traceRouter('brain-turn-start', { logicalSessionId: job.logicalSessionId, triggerIds: job.triggers.map(trigger => trigger.id) })
         this.admission.assert(job.scope)
         this.assertSourcesCurrent(job.logicalSessionId, job.generation)
+        for (const trigger of job.triggers) this.persistPendingTrigger(job.logicalSessionId, trigger)
+        const rotated = job.callback === undefined && this.rotateColdRole(job.logicalSessionId, 'brain')
+        job.generation = this.sessionGeneration(job.logicalSessionId)
         const previous = this.brainJobs.get(job.logicalSessionId)
         if (previous !== undefined) previous.terminal = true
         this.brainJobs.set(job.logicalSessionId, job)
         const callback = job.callback
-        // R2 §8.3: the budget is per decision turn, and the approved operation is the bound trigger/event, not the decider's payload.
         this.budget(job.logicalSessionId).dispatches = 0
         this.budget(job.logicalSessionId).argsDigest = digestOf(callback === undefined ? { trigger_id: job.trigger.id } : { event_id: callback.eventId })
         this.budget(job.logicalSessionId).startedAt = Date.now()
-        this.traceRouter('brain-open-start', { logicalSessionId: job.logicalSessionId, generation: this.sessionGeneration(job.logicalSessionId) })
+        this.traceRouter('brain-open-start', { logicalSessionId: job.logicalSessionId, generation: job.generation })
         const now = new Date().toISOString()
         const callbackChannel = callback?.channel ?? job.trigger.channel
         const handle = await this.roleSessions.open({
             logicalSessionId: job.logicalSessionId, role: 'brain', purpose: 'decision', ...(callback === undefined ? {} : { turn: 'progress' as const }),
-            generation: this.sessionGeneration(job.logicalSessionId),
-            audience: callbackChannel?.address?.kind === 'private' ? 'private' : 'group',
-            groupId: callbackChannel?.address?.kind === 'group' ? callbackChannel.thread : null,
-            at: now
+            generation: job.generation, audience: callbackChannel?.address?.kind === 'private' ? 'private' : 'group',
+            groupId: callbackChannel?.address?.kind === 'group' ? callbackChannel.thread : null, at: now,
         })
         this.traceRouter('brain-open-done', { logicalSessionId: job.logicalSessionId, agentSessionId: handle.agentSessionId })
         const agent = this.ctx.agents.get(handle.agentSessionId as SessionId)
         if (agent === undefined) throw new Error('BRAIN_AGENT_MISSING')
-        // E03: the Router (never the model) consumes the audience-filtered SessionIndex here — owner, group and purpose
-        // derive from the authenticated trigger; slices are bounded (600 chars), bound to THIS role consumer as the real
-        // source dependency, and re-checked current before the model round. No open retrieval tool or OV call exists.
-        const card = {
-            trigger_id: job.trigger.id, from: job.trigger.actor.id, at: job.trigger.at, now,
-            channel: job.trigger.channel?.address?.kind ?? 'group', text: job.trigger.text.slice(0, 2000),
-            ...(this.configured() && this.deployment.mode === 'local'
-                ? { registered_projects: Object.keys(this.store.settings().executor.localProjects).sort(), can_create_project: this.canCreateProject(job) }
-                : { registered_projects: [], can_create_project: false }),
-        }
-        const contextBlock = callback === undefined ? this.routerContextBlock(job) : ''
+        const projectNames = this.configured() && this.deployment.mode === 'local'
+            ? Object.keys(this.store.settings().executor.localProjects).sort() : []
+        const cards = job.triggers.map(trigger => ({
+            trigger_id: trigger.id, from: trigger.actor.id, at: trigger.at, channel: trigger.channel?.address?.kind ?? 'group',
+            text: trigger.text.slice(0, 2000), can_create_project: this.canCreateProject({ ...job, trigger }),
+        }))
+        const projectContext = this.injectedContext(handle.agentSessionId, 'registered_projects', JSON.stringify(projectNames))
+        const contextBlock = callback === undefined ? this.injectedContext(handle.agentSessionId, 'router_context', this.routerContextBlock(job)) : ''
+        const seed = rotated ? this.roleHandoffSeed(job.logicalSessionId, 'brain') : ''
         const replyProjection = this.pendingBrainReplyProjection(job.logicalSessionId)
         const callbackPayload = callback === undefined ? undefined : {
             event_id: callback.eventId, ticket_id: callback.ticketId, assignment_id: callback.assignmentId,
             state: callback.state, summary: callback.summary, next_action: callback.nextAction, document_kind: callback.documentKind,
         }
         const prompt = callback === undefined
-            ? `A message reached the Router. Decide it with brain_decide and echo its trigger_id exactly.\n${JSON.stringify(card)}${contextBlock}${replyProjection.text}`
-            : `A trusted Worker callback event reached the Router. This is not a new user request: call brain_progress_notify exactly once with event_id ${JSON.stringify(callback.eventId)}; never call brain_decide, never create/attach/stop a ticket or start an execution round.\n${JSON.stringify(callbackPayload)}${replyProjection.text}`
+            ? `Only decide listed trigger cards; call brain_decide with the exact trigger_id for each decision.\n${JSON.stringify(cards)}${projectContext}${contextBlock}${seed}${replyProjection.text}`
+            : `Trusted Worker callback, not a new user request. Call brain_progress_notify once with this exact event_id; do not call brain_decide or change ticket state.\n${JSON.stringify(callbackPayload)}${replyProjection.text}`
         const from = agent.session.snapshotEvents().length
         let completed = false
         const watchdog = this.armIdleWatchdog('brain', job, agent)
         try {
             agent.followup(createUserMessage({ content: [{ type: 'text', text: prompt }], source: { kind: 'user', origin: 'myfish-router' } }))
-            this.traceRouter('brain-followup-sent', { logicalSessionId: job.logicalSessionId, triggerId: job.trigger.id })
+            this.traceRouter('brain-followup-sent', { logicalSessionId: job.logicalSessionId, triggerIds: job.triggers.map(trigger => trigger.id) })
             await agent.whenIdle()
             completed = true
         } finally { clearTimeout(watchdog) }
-        if (job.includeMemorySummary === true) {
-            job.memorySummary = openVikingSummaryFromEvents(agent.session.snapshotEvents().slice(from))
-        }
+        if (job.includeMemorySummary === true) job.memorySummary = openVikingSummaryFromEvents(agent.session.snapshotEvents().slice(from))
         if (completed) this.markBrainReplyProjection(job.logicalSessionId, replyProjection.receiptIds)
-        this.traceRouter('brain-idle', { logicalSessionId: job.logicalSessionId, triggerId: job.trigger.id, decided: job.decided, ticketId: job.ticketId ?? null })
-        if (job.callback !== undefined) {
-            if (job.callback.consumed !== true) this.enqueueBrainProgressNotice(job, undefined, undefined, true)
-            this.traceRouter('brain-callback-done', {
-                logicalSessionId: job.logicalSessionId, eventId: job.callback.eventId, consumed: job.callback.consumed === true,
-            })
+        this.traceRouter('brain-idle', { logicalSessionId: job.logicalSessionId, triggerIds: job.triggers.map(trigger => trigger.id), decided: job.decided })
+        if (callback !== undefined) {
+            if (callback.consumed !== true) this.enqueueBrainProgressNotice(job, undefined, undefined, true)
+            this.touchRoleActivity(job.logicalSessionId)
+            this.traceRouter('brain-callback-done', { logicalSessionId: job.logicalSessionId, eventId: callback.eventId, consumed: callback.consumed === true })
             return
         }
-        // The round ended without brain_decide (model answered without the tool, or the turn died mid-round): record it —
-        // otherwise the trigger stays a routed `none` with no ticket, no outbox and no explanation anywhere.
-        if (!job.decided) this.traceRouter('brain-undecided', { logicalSessionId: job.logicalSessionId, triggerId: job.trigger.id })
-        else if (job.decisionKind === 'ignore' && job.trigger.human === true && !job.control && job.suppressDialogue !== true) {
-            // An `ignore` of an ordinary human chat message must not end the conversation in silence (the R4 real run's
-            // 19:33 greeting swallowed by a decision turn with no trace and no reply). The Brain decided no task exists;
-            // chat expression is the Dialogue role's job — the Router hands the SAME admitted trigger to it once. Control
-            // messages and non-human (injected/system) events keep the task semantics of ignore (deliberately silent).
-            if (job.chatOnlyHandoff === true) {
-                let allowed = false
-                try { allowed = this.canHandOffChatOnly(job) } catch { allowed = false }
-                if (!allowed) {
-                    this.traceRouter('brain-chat-only-handoff-denied', { logicalSessionId: job.logicalSessionId, triggerId: job.trigger.id })
-                    return
+        const ignored: BrainDecisionResult[] = []
+        for (const result of job.decisionResults.values()) {
+            if (result.kind === 'ignore' && result.trigger.human === true && result.trigger.meta?.control !== true && result.suppressDialogue !== true) {
+                if (result.chatOnlyHandoff === true) {
+                    let allowed = false
+                    try { allowed = this.canHandOffChatOnly({ ...job, trigger: result.trigger, control: false }) } catch { allowed = false }
+                    if (!allowed) {
+                        this.traceRouter('brain-chat-only-handoff-denied', { logicalSessionId: job.logicalSessionId, triggerId: result.trigger.id })
+                        continue
+                    }
                 }
+                ignored.push(result)
+            } else if (result.kind === 'ignore' && result.suppressDialogue === true) {
+                this.traceRouter('brain-ignore-suppressed', { logicalSessionId: job.logicalSessionId, triggerId: result.trigger.id })
             }
-            this.traceRouter('brain-ignore-handoff', { logicalSessionId: job.logicalSessionId, triggerId: job.trigger.id, chatOnly: job.chatOnlyHandoff === true })
-            this.enqueueDialogue(job.trigger, false, {
-                at: now,
-                userInput: job.trigger.text,
-                ...(job.decisionBasis === undefined ? {} : { decisionBasis: job.decisionBasis }),
-                ...(job.includeMemorySummary === true && job.memorySummary !== undefined ? { memorySummary: job.memorySummary } : {}),
+        }
+        if (ignored.length > 0) {
+            const messages = ignored.map(result => ({ at: result.trigger.at, text: result.trigger.text.slice(0, 2000) }))
+            const basis = ignored.map(result => result.decisionBasis).filter((value): value is string => value !== undefined).join('; ')
+            const includeMemory = ignored.some(result => result.includeMemorySummary === true)
+            this.traceRouter('brain-ignore-handoff', { logicalSessionId: job.logicalSessionId, triggerIds: ignored.map(result => result.trigger.id) })
+            this.enqueueDialogue(ignored[0]!.trigger, false, {
+                at: now, messages, ...(basis === '' ? {} : { decisionBasis: basis }),
+                ...(includeMemory && job.memorySummary !== undefined ? { memorySummary: job.memorySummary } : {}),
             })
         }
-        else if (job.decisionKind === 'ignore' && job.suppressDialogue === true) {
-            // A group task from a sender with no verified owner-private target is refused without a group explanation.
-            this.traceRouter('brain-ignore-suppressed', { logicalSessionId: job.logicalSessionId, triggerId: job.trigger.id })
-        }
-        // R3 §3.1: after the decision transaction committed, the Router opens the ticket's direct execution round — a NEW
-        // purpose-isolated session whose task tool profile is bound before its first assembly, never grafted onto this
-        // decision turn (which only ever had brain_decide).
-        if (job.ticketId !== undefined) {
-            const ticket = this.store.tickets.get(job.ticketId)
+        const ticketIds = new Set([...job.decisionResults.values()].flatMap(result => result.ticketId === undefined ? [] : [result.ticketId]))
+        for (const ticketId of ticketIds) {
+            const ticket = this.store.tickets.get(ticketId)
             const current = ticket === undefined ? undefined : runningAssignment(ticket) ?? latestAssignment(ticket)
             if (ticket !== undefined && liveTicket(ticket) && current?.mode === 'direct') this.enqueueTaskExecution(ticket.id)
         }
+        if (!job.decided) {
+            this.traceRouter('brain-undecided', { logicalSessionId: job.logicalSessionId,
+                triggerIds: job.triggers.filter(trigger => !job.decisionResults.has(trigger.id)).map(trigger => trigger.id) })
+            throw new Error('BRAIN_UNDECIDED')
+        }
+        this.touchRoleActivity(job.logicalSessionId)
     }
     /**
      * Bounded, audience-filtered session context for one Brain turn (E03): the default 20-entry list plus at most
@@ -3793,18 +4048,22 @@ export class Runtime extends Service implements SourceHost {
             this.ctx.logger.warn('dsh-superagent: dialogue queue full for %s', logical); return false
         }
         const instruction = clarification
-            ? '当前有多个任务可能对应这条消息，请用一句简短自然的话向对方确认指的是哪一个，不要说出具体任务内容。'
-            : '请按你的日常说话风格自然回复这条消息（跟随对方语言），不要编造事实、数字、链接或未执行的操作。'
+            ? '请简短自然地确认对方指的是哪一个任务，不要透露任务细节。'
+            : '请自然回复并跟随对方语言；不要编造事实、数字、链接或未执行的操作。'
+        const messages = handoff?.messages?.length ? handoff.messages : [{ at: trigger.at, text: trigger.text }]
+        const inputBlock = messages.length === 1
+            ? `\n对方（${trigger.actor.id}）发来消息：${messages[0]!.text.slice(0, 2000)}`
+            : `\n对方（${trigger.actor.id}）发来多条消息：${JSON.stringify(messages.map(message => ({ at: message.at, text: message.text.slice(0, 2000) })))}`
         const handoffBlock = handoff === undefined ? '' : `\n本轮交接：${JSON.stringify({
             at: handoff.at,
-            user_input: handoff.userInput.slice(0, 2000),
             ...(handoff.decisionBasis === undefined ? {} : { decision_basis: handoff.decisionBasis }),
             ...(handoff.memorySummary === undefined ? {} : { memory_summary: handoff.memorySummary }),
         })}`
         if (audience === 'private') this.privateThreadOwners.set(channel.thread, trigger.actor.id)
+        this.recordRoleHistory(logical, { id: trigger.id, at: trigger.at, kind: 'user', text: trigger.text })
         const job: DialogueJob = {
             trigger, logicalSessionId: logical, scope: this.roleScope(trigger), audience, generation: this.sessionGeneration(logical),
-            prompt: `${instruction}\n对方（${trigger.actor.id}）发来消息：${trigger.text.slice(0, 2000)}${handoffBlock}`,
+            prompt: `${instruction}${inputBlock}${handoffBlock}`,
             receiptId: `dialogue:${trigger.id}`, kind: 'reply', captureInbound: trigger.human,
             ...(bypass ? { bypass: true } : {})
         }
@@ -4077,6 +4336,9 @@ export class Runtime extends Service implements SourceHost {
     }
     private async dialogueTurn(job: DialogueJob): Promise<void> {
         this.traceRouter('dialogue-turn-start', { logicalSessionId: job.logicalSessionId, triggerId: job.trigger.id, kind: job.kind })
+        // D5: only a long idle period rotates a Dialogue generation; the rotated first turn gets a lightweight handoff seed.
+        const rotated = this.rotateColdRole(job.logicalSessionId, 'dialogue')
+        job.generation = this.sessionGeneration(job.logicalSessionId)
         // Prepare point of the four-barrier (E03): a denied scope or a revoked consumed source never opens a turn.
         this.admission.assert(job.scope)
         this.assertSourcesCurrent(job.logicalSessionId, job.generation)
@@ -4107,7 +4369,8 @@ export class Runtime extends Service implements SourceHost {
             return assistantMessageSince(agent, from)
         }
         let inboundMessageId: string | null = null
-        let reply = await ask(`${job.prompt}\n\n现在时间：${now}`, true)
+        const seed = rotated ? this.roleHandoffSeed(job.logicalSessionId, 'dialogue') : ''
+        let reply = await ask(`${job.prompt}${seed}\n\n现在时间：${now}`, true)
         let text = reply.text
         let sentMessageId: string | null = reply.messageId
         let checked = validateDialogueFinal({ kind: 'chat', text })
@@ -4162,6 +4425,7 @@ export class Runtime extends Service implements SourceHost {
             },
         })
         this.recordBrainReplyProjection(job, text, new Date().toISOString())
+        this.touchRoleActivity(job.logicalSessionId)
         this.traceRouter('dialogue-sent', { logicalSessionId: job.logicalSessionId, receiptId: job.receiptId, captureBound: sentMessageId !== null })
         // 2026-11-21 real-run fix: the committed canonical owner interaction feeds the bounded diary/sample aggregates.
         await this.observeOwnerDiary(job, inboundMessageId)
