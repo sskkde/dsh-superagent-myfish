@@ -149,7 +149,14 @@ jobs:
             tests/local-worker-permissions.spec.ts \
             tests/worker-subagent-guard.spec.ts \
             tests/r4-jev-http.spec.ts \
-            tests/jev-bypass.spec.ts
+            tests/jev-bypass.spec.ts \
+            tests/tool-bundle-policy.spec.ts \
+            tests/role-sessions-lock-and-guard.spec.ts \
+            tests/worker-tool-bundles.spec.ts \
+            tests/http-executor-bundles.spec.ts \
+            tests/brain-pending-recovery.spec.ts \
+            tests/context-hygiene-rotation.spec.ts \
+            tests/worker-bundles-e2e.spec.ts
 
       - name: Build
         run: pnpm build

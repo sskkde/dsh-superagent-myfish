@@ -34,7 +34,7 @@ import { DshExecutor, sourceTrigger, ticketOfSession, triggerMessage, workerSess
 import { ticketCard } from './cards.ts'
 import { MasterAssessor } from './assessment.ts'
 import { adjustBrainDecision, environmentReportText, ENVIRONMENT_QUEUE_TEXT, shouldDeliverReportAsText } from './intent.ts'
-import { KV, type BrainReplyProjectionEntry, type BrainReplyProjectionRow, type PendingTriggerRecord } from '../kv.ts'
+import { KV, type BrainReplyProjectionEntry, type BrainReplyProjectionRow, type PendingTriggerRecord, type ToolApprovalRequestRecord } from '../kv.ts'
 import { Store } from './store.ts'
 import { evalsHealth } from './views/overview.ts'
 import { TextCache } from './cache.ts'
@@ -64,7 +64,9 @@ import { Settings } from './settings.ts'
 import { sourceContextOf, type SourceContextDeps } from './source-context.ts'
 import type { ResourceHost } from './resources.ts'
 import { mainTools, type MainToolsHost } from './tools/main.ts'
-import { executorTools, type ExecutorToolsHost } from './tools/executor.ts'
+import { executorTools, type ExecutorToolsHost, type WorkerToolBundleRequest } from './tools/executor.ts'
+import { issueToolBundleApproval, type ToolBundleApplyResult } from '../router/tool-bundle-management.ts'
+import { classifyBundleRequest } from '../router/tool-bundle-policy.ts'
 import { createUserMessage } from '@deepseek-ai/dsh-llm'
 import { z } from 'zod'
 import { validateDialogueFinal, executionStateProjection } from '../core/replies.ts'
@@ -874,6 +876,7 @@ export class Runtime extends Service implements SourceHost {
                 context: ctx, engine, store, prompts, sessions, settings: this.settings, assessor, resources,
                 get github() { return runtime.context({ kind: 'github', health: ['github'] }) },
                 requestPass: () => { passes.request() }, sendReplies: () => outbox.sent(),
+                onToolBundleRequest: request => this.handleWorkerToolBundleRequest(request),
                 quietly: run => { this.quiet++; try { return run() } finally { this.quiet-- } }
             }
             // R2 product composition: approvals and admission live in the same Store as the ticket ledger; role sessions,
@@ -2457,9 +2460,68 @@ export class Runtime extends Service implements SourceHost {
       this.engine.rebuildTicketForTier(ticketId, 'Permission tier changed; this Assignment starts under the new authorization.')
       return { ok: true, rebuild: 'complete' }
     }
+    /**
+     * Worker-initiated capability request. Same-tier in-pool bundles are trusted Router/Brain decisions and apply hot;
+     * out-of-pool or cross-tier requests become owner-private one-time codes in the independent `tool-approval:` family.
+     */
+    private async handleWorkerToolBundleRequest(request: WorkerToolBundleRequest): Promise<Record<string, unknown>> {
+        const ticket = this.store.tickets.get(request.ticketId)
+        if (ticket === undefined || !liveTicket(ticket) || !executionMatches(ticket.execution, this.setup.deployment.mode)) {
+            return { ok: false, code: 'TOOL_TARGET_CHANGED' }
+        }
+        const currentTier = ticket.execution?.tier ?? 'read-only'
+        const executor = this.store.settings().executor
+        const classification = classifyBundleRequest({ bundles: request.bundles, executor, project: ticket.execution?.project, currentTier })
+        if (classification.kind === 'refused') return { ok: false, code: classification.code }
+        if (classification.kind === 'owner') {
+            const owner = this.managementOwnerId()
+            const conversation = owner === '' ? undefined : this.store.get(KV.tierApproval.management(owner))?.conversation
+            const issued = issueToolBundleApproval({
+                store: this.store, outbox: this.outbox, managementOwnerId: () => this.managementOwnerId(),
+                managementConversation: () => conversation,
+                deploymentMode: () => this.setup.deployment.mode,
+                applyApproval: (record, commandId, rebuild) => this.applyToolBundleApproval(record, commandId, rebuild),
+            }, { ticketId: request.ticketId, bundles: [...request.bundles], reason: request.reason })
+            return issued.ok
+                ? { ok: true, status: 'owner_approval', request_id: issued.record.id, expires_at: issued.record.expiresAt }
+                : { ok: false, code: issued.code }
+        }
+        const applied = await this.applyToolBundleApproval({
+            id: `tool-request-${request.ticketId}-${request.requestNumber}`,
+            codeHash: '', owner: this.managementOwnerId(), conversation: '', createdAt: new Date().toISOString(),
+            expiresAt: new Date(Date.now() + 5 * 60_000).toISOString(), consumedAt: null, revokedAt: null,
+            ticketId: request.ticketId, assignmentId: request.execution.assignmentId, ownerEpoch: request.execution.ownerEpoch,
+            bundles: [...request.bundles], reason: request.reason, currentTier,
+        }, `tool-request:${request.ticketId}:${request.requestNumber}`, false)
+        return applied.ok ? { ok: true, status: 'brain_approved', bundles: request.bundles } : { ok: false, code: applied.code }
+    }
+    /** Persists an approved bundle set and, for a cross-tier approval, stops the old Session before rebuilding it. */
+    async applyToolBundleApproval(record: ToolApprovalRequestRecord, commandId: string, rebuild: boolean): Promise<ToolBundleApplyResult> {
+        let ticket = this.store.tickets.get(record.ticketId)
+        if (ticket === undefined || !liveTicket(ticket) || !executionMatches(ticket.execution, this.setup.deployment.mode)) {
+            return { ok: false, code: 'TOOL_TARGET_CHANGED' }
+        }
+        const assignment = runningAssignment(ticket) ?? latestAssignment(ticket)
+        const epoch = assignment === undefined ? 0 : ticket.assignments.findIndex(item => item.id === assignment.id) + 1
+        if (assignment === undefined || assignment.id !== record.assignmentId || epoch !== record.ownerEpoch) {
+            return { ok: false, code: 'TOOL_TARGET_CHANGED' }
+        }
+        const requestedTier = record.requestedTier ?? ticket.execution?.tier ?? 'read-only'
+        if (requestedTier !== (ticket.execution?.tier ?? 'read-only')) {
+            const tierResult = await this.applyTierTicket(ticket.id, requestedTier, tierRevisionOf(this.store.settings().executor.defaultTier), record.id)
+            if (!tierResult.ok) return tierResult
+            ticket = this.store.tickets.get(record.ticketId)
+            if (ticket === undefined) return { ok: false, code: 'TOOL_TARGET_CHANGED' }
+        }
+        const merged = [...new Set([...(ticket.execution?.allowedBundles ?? []), ...record.bundles])]
+        this.store.tickets.save({ ...ticket, execution: { ...ticket.execution, allowedBundles: merged } })
+        this.sessions.refreshWorkerTools(ticket.id)
+        void commandId
+        void rebuild
+        return { ok: true, ...(requestedTier !== (record.currentTier ?? 'read-only') ? { rebuild: 'complete' as const } : {}) }
+    }
     /** R5 §4.2: the volatile single management owner binding (deployment config); empty means unbound. */
     setManagementOwnerIdSource(read: () => string): void { this.managementOwnerIdSource = read }
-
     /** Explicit static deployment opt-in; missing/failed reads stay disabled. */
     setPersonaLearningEnabledSource(read: () => boolean): void { this.personaLearningEnabledSource = read }
 
@@ -2878,6 +2940,8 @@ export class Runtime extends Service implements SourceHost {
                 reason: z.string().max(500).optional(),
                 decision_basis: z.string().max(400).optional(),
                 include_memory_summary: z.boolean().optional(),
+                tool_bundles: z.array(z.string().regex(/^[a-z][a-z0-9_-]{0,31}$/)).max(16).optional()
+                    .describe('Optional capability bundle ids selected for an accepted ticket.'),
             }).strict(),
             (args, exec) => {
                 const result = this.brainDecide(session, args)
@@ -2994,7 +3058,7 @@ export class Runtime extends Service implements SourceHost {
     private brainDecide(session: string, args: {
         trigger_id: string; kind: 'accept' | 'attach' | 'stop' | 'ignore' | 'request_project'; title?: string
         scope?: string; worktree_name?: string; project?: string; note?: string; ticket_id?: string; reason?: string
-        decision_basis?: string; include_memory_summary?: boolean
+        decision_basis?: string; include_memory_summary?: boolean; tool_bundles?: string[]
     }): Record<string, unknown> {
         const job = this.brainJobs.get(session)
         if (job === undefined) throw new Error('BRAIN_JOB_MISSING')
@@ -3042,7 +3106,8 @@ export class Runtime extends Service implements SourceHost {
                     scope: args.scope ?? args.title ?? trigger.text.slice(0, 120), reason: { code: 'explicitRouted' },
                     executionMode: this.setup.deployment.mode === 'local' ? 'delegated' : 'direct',
                     ...(args.worktree_name ? { name: args.worktree_name } : {}), ...(args.project ? { project: args.project } : {}), ...(args.note ? { note: args.note } : {}),
-                })
+                    ...(args.tool_bundles === undefined ? {} : { tool_bundles: args.tool_bundles }),
+                } as never)
                 decision = decided.kind; ticketId = decided.ticketId; reason = reasonText(decided.reason)
             } catch (error) {
                 if (error instanceof UserError && (error.code === 'localProjectMissing'
@@ -3940,6 +4005,17 @@ export class Runtime extends Service implements SourceHost {
             text: trigger.text.slice(0, 2000), can_create_project: this.canCreateProject({ ...job, trigger }),
         }))
         const projectContext = this.injectedContext(handle.agentSessionId, 'registered_projects', JSON.stringify(projectNames))
+        const executor = this.store.settings().executor
+        const bundleCatalog = [
+            { id: 'fs_write', name: 'File write', description: 'Write and edit files in the ticket workspace.', minTier: 'workspace-write', requiresNetwork: false, approvalMode: 'brain' },
+            { id: 'shell_exec', name: 'Shell', description: 'Run shell commands and background jobs in the ticket workspace.', minTier: 'workspace-write', requiresNetwork: false, approvalMode: 'brain' },
+            { id: 'web_research', name: 'Web research', description: 'Search and fetch public web pages.', minTier: 'read-only', requiresNetwork: true, approvalMode: 'brain' },
+            ...executor.customBundles.filter(bundle => bundle.enabled).map(bundle => ({
+                id: bundle.id, name: bundle.name, description: bundle.description, minTier: bundle.minTier,
+                requiresNetwork: bundle.requiresNetwork, approvalMode: bundle.approvalMode,
+            })),
+        ]
+        const bundleContext = this.injectedContext(handle.agentSessionId, 'worker_bundles', JSON.stringify(bundleCatalog))
         const contextBlock = callback === undefined ? this.injectedContext(handle.agentSessionId, 'router_context', this.routerContextBlock(job)) : ''
         const seed = rotated ? this.roleHandoffSeed(job.logicalSessionId, 'brain') : ''
         const replyProjection = this.pendingBrainReplyProjection(job.logicalSessionId)
@@ -3948,7 +4024,7 @@ export class Runtime extends Service implements SourceHost {
             state: callback.state, summary: callback.summary, next_action: callback.nextAction, document_kind: callback.documentKind,
         }
         const prompt = callback === undefined
-            ? `Only decide listed trigger cards; call brain_decide with the exact trigger_id for each decision.\n${JSON.stringify(cards)}${projectContext}${contextBlock}${seed}${replyProjection.text}`
+            ? `Only decide listed trigger cards; call brain_decide with the exact trigger_id for each decision.\n${JSON.stringify(cards)}${projectContext}${bundleContext}${contextBlock}${seed}${replyProjection.text}`
             : `Trusted Worker callback, not a new user request. Call brain_progress_notify once with this exact event_id; do not call brain_decide or change ticket state.\n${JSON.stringify(callbackPayload)}${replyProjection.text}`
         const from = agent.session.snapshotEvents().length
         let completed = false
