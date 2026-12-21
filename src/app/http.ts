@@ -1,6 +1,7 @@
 /** Loopback-only management HTTP routes with same-origin enforcement for the web panel. */
 import type { Context } from '@deepseek-ai/cordis'
 import type {} from '@deepseek-ai/dsh-host-webserver'
+import type {} from '@deepseek-ai/dsh-tools'
 import type { IncomingMessage, ServerResponse } from 'node:http'
 import { z } from 'zod'
 import { THREAD_FILTERS, TICKET_FILTERS, type Api, type ApiResponse, type RouteParams } from './api.ts'
@@ -9,6 +10,7 @@ import type { ModelCatalog } from '@deepseek-ai/dsh-api-session-controller/types
 import { PromptConflict, SKILL_NAME, SKILL_PREFIX, TEAM_SECTIONS, builtInBase, builtInParts, defaultPrompts, savePrompts, type Prompts }
   from './prompts.ts'
 import { policyVersion } from '../policy.ts'
+import { isPermanentlyDeniedWorkerTool } from '../router/tool-bundle-policy.ts'
 import { SettingsConflict, type Settings } from './settings.ts'
 import { SetupError, type SetupProblem } from '../setup.ts'
 import { UserError, type EngineForPeople, type Ticket } from '../core/index.ts'
@@ -235,7 +237,7 @@ const SourceBlock = z.templateLiteral(['source:', z.string().regex(/^[a-z][a-z0-
 const SettingsBlockSchema = z.union([z.enum(['policy', 'eval', 'executor']), SourceBlock])
 const SaveRequest = z.object({ value: z.unknown(), revision: z.number().int().nonnegative() })
 
-function routes(runtime: HttpHost, peer: { id: string }, commandReplay: { run<T>(key: string, digest: string, work: () => Promise<T>): Promise<T> }): Routes {
+function routes(runtime: HttpHost, ctx: Context, peer: { id: string }, commandReplay: { run<T>(key: string, digest: string, work: () => Promise<T>): Promise<T> }): Routes {
   const { store } = runtime
   const ticket = (id: string) => { if (!store.tickets.get(id)) throw new RouteError(404, 'Ticket not found'); return id }
   const promptBody = (input: { body: (maxBytes?: number) => Promise<unknown> }) => input.body(4 * runtime.machine.promptMaxChars.get() + 4096)
@@ -280,6 +282,10 @@ function routes(runtime: HttpHost, peer: { id: string }, commandReplay: { run<T>
     'POST tickets/:id/retry': ({ params }) => { const id = ticket(params.id); runtime.engine.retryTicket(id); return { retried: true } },
     'POST tickets/:id/stop': ({ params }) => { const id = ticket(params.id); runtime.engine.stopTicket(id); return { stopped: true } },
     'POST executor/pause': async ({ body }) => runtime.settings.pause(z.object({ paused: z.boolean() }).parse(await body()).paused, 'panel'),
+    'GET executor/tools': () => ({
+      tools: (ctx.tools.schemas() ?? []).map(tool => tool.name)
+        .filter(name => !isPermanentlyDeniedWorkerTool(name)).sort().map(name => ({ name })),
+    }),
     'PUT settings/:block': async ({ params, body }) => {
       const block = SettingsBlockSchema.parse(params.block)
       const known = !block.startsWith('source:') || runtime.sources.instances().some(instance => `source:${instance.id}` === block)
@@ -370,7 +376,7 @@ export function registerHttp(ctx: Context, runtime: HttpHost): () => void {
   }
   // The table is immutable; the admitted peer id is threaded through a per-request holder so a MyFish mutation binds it.
   const peerHolder = { id: '' }
-  const table = routes(runtime, peerHolder, commandReplay)
+  const table = routes(runtime, ctx, peerHolder, commandReplay)
   // RC2: `webServer.port` 可能为 undefined（alpha 时代是 number）；管理 API 必须显式拒绝。
   if (ctx.webServer.port === undefined) throw new Error('Orchestrator management requires a Web server port')
   const disposers = [

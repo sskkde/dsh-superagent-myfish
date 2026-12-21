@@ -121,6 +121,7 @@ export function caller(messages: () => ApiMessages): Call {
 export type StateView = ApiResponse<'GET state'>
 export type SetupView = StateView['setup']
 export type SettingsView = ApiResponse<'GET settings'>
+export type ExecutorToolRow = ApiResponse<'GET executor/tools'>['tools'][number]
 export type Settings = { [B in keyof SettingsView['blocks']]: SettingsView['blocks'][B]['value'] }
 export type SourceView = SettingsView['sources'][number]
 export type SourceStatusRow = ApiResponse<'GET sources'>[number]
