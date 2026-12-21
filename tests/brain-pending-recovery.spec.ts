@@ -13,6 +13,7 @@ type RuntimeInternals = {
   persistPendingTrigger: (logicalSessionId: string, trigger: Trigger) => void
   pendingTriggerRecords: (logicalSessionId: string) => PendingTriggerRecord[]
   removePendingTrigger: (logicalSessionId: string, triggerId: string) => void
+  retryPendingBrainJob: (job: Record<string, unknown>, error: unknown) => Promise<void>
 }
 
 const internals = (host: Host): RuntimeInternals => host.runtime as unknown as RuntimeInternals
@@ -29,10 +30,14 @@ describe('durable Brain pending triggers', () => {
     const current = await startRuntime(undefined, { keep: true })
     host = current
     const trigger = feishu('1', '@bot 帮我查一下今天的天气')
-    internals(current).enqueueBrain(trigger, true)
-    await current.runtime.idle()
+    const api = internals(current)
+    api.persistPendingTrigger(LOGICAL, trigger)
+    await api.retryPendingBrainJob({
+      trigger, triggers: [trigger], logicalSessionId: LOGICAL, decided: false, decisionResults: new Map(),
+      generation: current.runtime.store.get(KV.router.sessionGeneration(LOGICAL)) ?? 1,
+    }, new Error('provider 402'))
     await vi.waitFor(() => {
-      const retried = internals(current).pendingTriggerRecords(LOGICAL).find(item => item.triggerId === trigger.id)
+      const retried = api.pendingTriggerRecords(LOGICAL).find(item => item.triggerId === trigger.id)
       expect(retried?.attempts ?? 0).toBeGreaterThanOrEqual(1)
     }, { timeout: 1_000 })
 

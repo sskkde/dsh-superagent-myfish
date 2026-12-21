@@ -4136,7 +4136,7 @@ export class Runtime extends Service implements SourceHost {
         }
         const instruction = clarification
             ? '请简短自然地确认对方指的是哪一个任务，不要透露任务细节。'
-            : '请自然回复并跟随对方语言；不要编造事实、数字、链接或未执行的操作。'
+            : '请按你的日常说话风格自然回复；不要编造事实、数字、链接或未执行的操作。'
         const messages = handoff?.messages?.length ? handoff.messages : [{ at: trigger.at, text: trigger.text }]
         const inputBlock = messages.length === 1
             ? `\n对方（${trigger.actor.id}）发来消息：${messages[0]!.text.slice(0, 2000)}`

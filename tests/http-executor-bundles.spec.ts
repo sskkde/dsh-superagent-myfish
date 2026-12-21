@@ -40,9 +40,9 @@ describe('executor capability bundle management', () => {
     const current = host.runtime.store.settings()
     const revision = host.runtime.store.blockRevision('executor')
     await expect(host.runtime.settings.save('executor', { ...current.executor, webResearchEnabled: true }, revision, 'tool'))
-      .rejects.toThrow('panelOnlyEnvironment')
+      .rejects.toMatchObject({ code: 'panelOnlyEnvironment' })
     await expect(host.runtime.settings.save('executor', { ...current.executor, networkDeniedProjects: ['demo'] }, revision, 'tool'))
-      .rejects.toThrow('panelOnlyEnvironment')
+      .rejects.toMatchObject({ code: 'panelOnlyEnvironment' })
   })
 
   it('validates custom bundle slots and rejects duplicates', async () => {

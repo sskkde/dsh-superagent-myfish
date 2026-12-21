@@ -162,7 +162,7 @@ describe('worker capability bundle execution', () => {
   })
 
   it('persists only Brain-class initial bundles and leaves owner-class requests empty', () => {
-    const mandate = { strength: 'explicit', basis: { rules: [] } } as Ticket['mandate']
+    const mandate = { strength: 'explicit', basis: { rules: [] } } as unknown as Ticket['mandate']
     const baseTicket = ticket({ mandate })
     const settings = SettingsSchema.parse({ executor: { customBundles: [
       { id: 'brain_docs', name: 'Brain docs', description: 'Read documentation', tools: ['docs_tool'], approvalMode: 'brain' },

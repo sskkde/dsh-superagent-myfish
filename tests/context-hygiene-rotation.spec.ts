@@ -38,7 +38,8 @@ describe('Dialogue/Brain context hygiene and cold rotation', () => {
     const seed = api.roleHandoffSeed(DIALOGUE, 'dialogue')
     expect(seed).toContain('Recent conversation handoff seed')
     expect(seed).toContain('你好')
-    expect(seed.match(/m1/g)?.length).toBe(1)
+    expect(seed.match(/"kind":"user"/g)?.length).toBe(1)
+    expect(seed.match(/"kind":"reply"/g)?.length).toBe(1)
   })
 
   it('rotates after the cold-idle threshold and not while the role is fresh', async () => {

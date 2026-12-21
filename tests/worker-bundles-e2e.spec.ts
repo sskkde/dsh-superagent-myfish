@@ -20,7 +20,7 @@ const WORKSPACE = '/srv/worker-bundles'
 
 function ticket(): Ticket {
   return {
-    id: TICKET_ID, title: 'bundle e2e', decisionId: 'decision', mandate: { strength: 'explicit', basis: { rules: [] } } as Ticket['mandate'],
+    id: TICKET_ID, title: 'bundle e2e', decisionId: 'decision', mandate: { strength: 'explicit', basis: { rules: [] } } as unknown as Ticket['mandate'],
     channels: [], assignments: [{ id: ASSIGNMENT_ID, state: 'running', createdAt: '2026-12-22T00:00:00.000Z' }],
     inputs: [], undelivered: [], createdAt: '2026-12-22T00:00:00.000Z', updatedAt: '2026-12-22T00:00:00.000Z',
     origin: { triggerId: 'trigger', triggerIds: ['trigger'] },
