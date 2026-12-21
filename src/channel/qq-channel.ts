@@ -32,6 +32,7 @@ import { NotSubmittedError } from '../sources/kind.ts'
 import type { ManagementIntakeResult, MyFishManagementIntake } from '../router/myfish-management.ts'
 import type { ProjectManagementIntake } from '../router/project-management.ts'
 import type { TierManagementIntake } from '../router/tier-management.ts'
+import type { ToolBundleManagementIntake } from '../router/tool-bundle-management.ts'
 
 export type QqChannelReceipt =
   | { status: 'accepted'; receive_id: string; management?: QqManagementDispatch }
@@ -107,6 +108,8 @@ export interface QqChannelHostDeps {
   myFishManagement?: MyFishManagementIntake
   /** Owner-private tier management commands; checked before ordinary management/chat. */
   tierManagement?: TierManagementIntake
+  /** Owner-private tool-bundle approval codes; checked after tier management and before project/MyFish management. */
+  toolBundleManagement?: ToolBundleManagementIntake
   /** Owner-private project-creation commands; checked after tier management and before MyFish management. */
   projectManagement?: ProjectManagementIntake
   /**
@@ -289,7 +292,11 @@ export function createQqChannelHost(deps: QqChannelHostDeps): QqChannelHost {
       ownerIds: policy.owner_ids, human: !inbound.signals.injected && !inbound.signals.replayed,
       sourceEventRef: inbound.source_event_id, at: isoTime(new Date(inbound.received_at_ms).toISOString()),
     })
-    const projectManagement = tierManagement ?? await deps.projectManagement?.handle({
+    const toolBundleManagement = tierManagement ?? await deps.toolBundleManagement?.handle({
+      text: inbound.content.text, actorId: inbound.actor.id, channel: inbound.channel, conversationId: inbound.conversation_id,
+      human: !inbound.signals.injected && !inbound.signals.replayed, sourceEventRef: inbound.source_event_id,
+    })
+    const projectManagement = toolBundleManagement ?? await deps.projectManagement?.handle({
       text: inbound.content.text, actorId: inbound.actor.id, channel: inbound.channel, conversationId: inbound.conversation_id,
       ownerIds: policy.owner_ids, human: !inbound.signals.injected && !inbound.signals.replayed,
       sourceEventRef: inbound.source_event_id, at: isoTime(new Date(inbound.received_at_ms).toISOString()),

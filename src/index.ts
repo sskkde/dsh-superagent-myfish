@@ -10,6 +10,7 @@ import { Config, machineOf, type DeploymentConfig } from './deployment.ts'
 import { createMyFishManagementIntake, validateManagementSurface } from './router/myfish-management.ts'
 import { createManagedProjectDispatch, createProjectManagementIntake } from './router/project-management.ts'
 import { createTierManagementIntake } from './router/tier-management.ts'
+import { createToolBundleManagementIntake } from './router/tool-bundle-management.ts'
 import { tierRevision as tierRevisionOf } from './app/local-tiers.ts'
 import { checkB5BudgetPin, installRound2ModelBudget } from './app/myfish-round2-model-budget.ts'
 import { b5ModelTaskLive } from './app/myfish-round2-text-budget.ts'
@@ -166,6 +167,15 @@ export async function apply(ctx: Context, config: DeploymentConfig): Promise<voi
         applyTicketTier: (ticketId, tier, revision, approvalRef) => runtime.applyTierTicket(ticketId, tier, revision, approvalRef),
         consumeToolApproval: async record => runtime.toolApprovals.consume(record),
       })
+      const toolBundleManagement = createToolBundleManagementIntake({
+        store: runtime.store, outbox: runtime.outbox, managementOwnerId: currentManagementOwnerId,
+        managementConversation: () => {
+          const owner = currentManagementOwnerId().trim()
+          return owner === '' ? undefined : runtime.store.get(KV.tierApproval.management(owner))?.conversation
+        },
+        deploymentMode: () => runtime.configured() ? runtime.deployment.mode : 'repository',
+        applyApproval: (record, commandId, rebuild) => runtime.applyToolBundleApproval(record, commandId, rebuild),
+      })
       const projectManagement = createProjectManagementIntake({
         store: runtime.store, outbox: runtime.outbox, managementOwnerId: currentManagementOwnerId,
         deploymentMode: () => runtime.configured() ? runtime.deployment.mode : 'repository',
@@ -180,7 +190,7 @@ export async function apply(ctx: Context, config: DeploymentConfig): Promise<voi
       const channel = createQqChannelHost({ store: runtime.store, receive: trigger => runtime.receive(trigger), policy: currentPolicy,
         transportToken: currentToken, sendViaBridge, sendViaBridgeFile, fileCapabilities, paused: () => runtime.processingPaused,
         afterReceive: (trigger, decision) => runtime.afterReceive(trigger, decision), myFishManagement, tierManagement, projectManagement,
-        jevObservation: input => runtime.observeJev(input) })
+        toolBundleManagement, jevObservation: input => runtime.observeJev(input) })
       child.effect(() => () => channel.close())
       // router-only 出站走原 Outbox → SourceRegistry → 桥发送 seam（唯一发送事实源）
       runtime.sources.register(qqSourceKind({ sendViaBridge, sendViaBridgeFile, fileCapabilities, policy: currentPolicy }) as never)
