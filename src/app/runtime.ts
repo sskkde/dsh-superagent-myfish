@@ -569,7 +569,7 @@ export class Runtime extends Service implements SourceHost {
     private myFishCoreSource?: () => unknown
     /** R5 §4.2: the single deployment management owner read fresh from the volatile channel policy. */
     private managementOwnerIdSource?: () => string
-    /** T06 lifecycle: revokes unused `tool-approval:` codes when a ticket stops, rebuilds, or changes tier. */
+    /** T06 lifecycle: revokes unused tool-approval codes when a ticket stops, rebuilds, or changes tier. */
     private toolBundleRevoker?: (ticketId: string) => number
     /** Explicit deployment opt-in; absent or unreadable is closed and never inferred from an owner message. */
     private personaLearningEnabledSource?: () => boolean
@@ -2466,7 +2466,7 @@ export class Runtime extends Service implements SourceHost {
     }
     /**
      * Worker-initiated capability request. Same-tier in-pool bundles are trusted Router/Brain decisions and apply hot;
-     * out-of-pool or cross-tier requests become owner-private one-time codes in the independent `tool-approval:` family.
+     * out-of-pool or cross-tier requests become owner-private one-time codes in the independent tool-approval family.
      */
     private async handleWorkerToolBundleRequest(request: WorkerToolBundleRequest): Promise<Record<string, unknown>> {
         const ticket = this.store.tickets.get(request.ticketId)
