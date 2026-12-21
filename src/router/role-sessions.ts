@@ -100,6 +100,8 @@ export interface RoleSessionHost {
      * the same digest an Approval binds), so a call whose arguments drift away from the approved operation is refused.
      */
     expectedArgsDigest(logicalSessionId: string): string
+    /** Active approved trigger argument digests for a batch; omitted hosts keep single-operation validation. */
+    expectedArgsDigests?(logicalSessionId: string): ReadonlySet<string>
     /**
      * R3 §3.1: projects the actual call arguments onto the operation the Router approved (e.g. the bound trigger id for a
      * decision tool, or the bound task for the executor tools). Forwarded into the per-call guard; without it the guard
@@ -264,8 +266,8 @@ export class RoleSessions {
             this.#persistPromptMaterialManifest(existing.handle.agentSessionId, fingerprints)
             existing.promptMaterialFingerprints = [...fingerprints]
             existing.basePin.text = snapshot.sections.find((section) => section.id === 'identity')?.text ?? ''
-            existing.diaryPin.text = sectionText(snapshot, 'diary', (snapshot.diary ?? []).map(entry => entry.text))
-            existing.expressionPin.text = sectionText(snapshot, 'expression-samples', (snapshot.expressionSamples ?? []).map(sample => sample.text))
+            // Dialogue diary/expression prompt text is frozen for this generation to preserve system/message prefixes.
+            // Fingerprints above still accumulate new material so later withdrawal checks remain generation-fatal.
             existing.personaPin.revision = snapshot.personaRevision
             existing.personaPin.sourceValid = sourceValid
             existing.personaPin.text = sourceValid ? personaBehaviorText(snapshot) : ''
@@ -417,12 +419,16 @@ export class RoleSessions {
             policyEpoch: host.policyEpoch(input.logicalSessionId),
             ticketId: input.taskRef ?? input.logicalSessionId,
         }
+        const readExpectedArgsDigests = host.expectedArgsDigests === undefined
+            ? undefined
+            : () => host.expectedArgsDigests!(input.logicalSessionId)
         return installProfile(agentCtx, profile, expected, {
             expectedEpoch: () => host.policyEpoch(input.logicalSessionId),
             admissionDenied: () => host.admissionDenied(input.logicalSessionId, input.generation),
             terminal: () => host.terminal(input.logicalSessionId),
             // 每次调用都读当前授权摘要，不是装配时的快照（R2 §8.3）。
             expectedArgsDigest: () => host.expectedArgsDigest(input.logicalSessionId),
+            ...(readExpectedArgsDigests === undefined ? {} : { expectedArgsDigests: readExpectedArgsDigests }),
             // R3 §3.1: the host's projection reaches the guard — the approved operation, not the raw payload, is what
             // the digest binds (a decision tool's payload is the decider's own; a task round's payload is the task).
             projectArguments: (toolName, args) => host.projectArguments?.(toolName, args),
