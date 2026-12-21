@@ -88,6 +88,32 @@ export const EvalConfigSchema = z.object({
 export const ExecutionTierSchema = z.enum(['read-only', 'workspace-write', 'danger-full-access'])
 export const ProjectNameSchema = z.string().regex(/^[a-z][a-z0-9_-]{0,63}$/, 'Use 1-64 lowercase characters: a-z, 0-9, _ or -, starting with a letter')
 export const LocalProjectsSchema = z.record(ProjectNameSchema, z.string().trim().min(1).refine(path => path.startsWith('/'), 'An absolute path'))
+/** Worker tools that remain unavailable regardless of bundle, tier, or one-time approval. */
+export const PERMANENTLY_DENIED_WORKER_TOOLS = Object.freeze([
+  'ask_user', 'ask_user_question', 'present', 'schedule', 'schedule_create', 'schedule_delete', 'schedule_list', 'schedule_update',
+  'goal', 'create_goal', 'get_goal', 'update_goal', 'plugin_manager', 'session_create', 'session_send_message', 'feishu_doc_edit',
+  'dev_build_plugin', 'dev_release_plugin', 'dev_scaffold_plugin', 'dev_install_package', 'dev_inject_plugin', 'dev_uninject_plugin',
+  'dev_plugin_status', 'dev_reload_package', 'dev_self_test', 'dev_stage_add', 'dev_stage_call', 'dev_stage_demote', 'dev_stage_list',
+  'dev_stage_promote',
+] as const)
+const PERMANENT_WORKER_TOOL_SET: ReadonlySet<string> = new Set(PERMANENTLY_DENIED_WORKER_TOOLS)
+/** Match the permanent controls plus whole scheduling, goal, and plugin-administration name families. */
+export const isPermanentlyDeniedWorkerTool = (name: string): boolean => PERMANENT_WORKER_TOOL_SET.has(name)
+  || name.startsWith('schedule_') || name.startsWith('goal_') || name.startsWith('plugin_') || name.startsWith('dev_')
+
+const BUILT_IN_BUNDLE_IDS = new Set(['fs_write', 'shell_exec', 'web_research'])
+export const CustomBundleSchema = z.object({
+  id: z.string().regex(/^[a-z][a-z0-9_-]{0,31}$/).refine(id => !BUILT_IN_BUNDLE_IDS.has(id), 'Custom bundle id conflicts with a built-in bundle'),
+  name: z.string().trim().min(1).max(60),
+  description: z.string().trim().min(1).max(200),
+  tools: z.array(z.string().min(1).max(100)).min(1).max(64)
+    .refine(tools => tools.every(tool => !isPermanentlyDeniedWorkerTool(tool)), 'Permanently denied worker tools cannot be assigned'),
+  enabled: z.boolean().default(true),
+  minTier: ExecutionTierSchema.default('read-only'),
+  requiresNetwork: z.boolean().default(false),
+  approvalMode: z.enum(['brain', 'human']).default('human'),
+}).strict()
+export type CustomBundle = z.infer<typeof CustomBundleSchema>
 const CommandNameSchema = z.string().regex(/^[A-Za-z0-9._-]+$/).refine(name => name !== '.' && name !== '..', 'Not a command name')
   .refine(name => !WORKER_COMMANDS.includes(name), `${WORKER_COMMANDS.join(', ')} cannot be blocked`)
 /** Executor settings: worker model, concurrency, ticket directory root (empty defaults to `<stateDir>/work`), `prepare` command, and blocked commands. */
@@ -101,6 +127,13 @@ export const ExecutorConfigSchema = z.object({
   projectsRoot: z.string().trim().refine(path => path === '' || path.startsWith('/'), 'An absolute path, or empty to disable Brain project creation').default(''),
   /** Deployment-registered local projects: a safe project name to an absolute directory; accepting a local ticket binds one. */
   localProjects: LocalProjectsSchema.default({}),
+  /** Deployment-wide switch for network research tools, independent of the Worker permission tier. */
+  webResearchEnabled: z.boolean().default(false),
+  /** Local projects that must not receive network-research tools, even when enabled for the deployment. */
+  networkDeniedProjects: z.array(ProjectNameSchema).default([]),
+  /** Deployment-configured custom capability slots, uniquely named and capped at sixteen. */
+  customBundles: z.array(CustomBundleSchema).max(16)
+    .refine(bundles => new Set(bundles.map(bundle => bundle.id)).size === bundles.length, 'Duplicate custom bundle IDs').default([]),
   prepare: z.string().max(LIMITS.prepareCommand).default(''),
   blockedCommands: z.array(CommandNameSchema).default([]),
   /**

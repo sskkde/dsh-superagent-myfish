@@ -7,6 +7,36 @@ import type { SettingsVersion } from './app/store.ts'
 import type { SettingsSave } from './policy.ts'
 import type { Retry } from './sources/github.ts'
 import type { RolePromptMaterialManifest } from './router/role-sessions.ts'
+import type { ExecutionTier } from './core/model.ts'
+
+/** One durable Brain trigger awaiting a decision or a scheduled retry. */
+export interface PendingTriggerRecord {
+  triggerId: string
+  at: string
+  attempts: number
+  lastError?: string
+  nextRetryAt?: string
+}
+
+/** Owner-private one-time approval request for a Worker capability-bundle change. */
+export interface ToolApprovalRequestRecord {
+  id: string
+  codeHash: string
+  owner: string
+  conversation: string
+  createdAt: string
+  expiresAt: string
+  consumedAt: string | null
+  revokedAt: string | null
+  ticketId: string
+  assignmentId: string
+  ownerEpoch: number
+  bundles: string[]
+  reason: string
+  currentTier: ExecutionTier
+  requestedTier?: ExecutionTier
+  project?: string
+}
 
 /** One Dialogue reply recorded for the matching Brain logical session, projected once after its Outbox receipt is sent. */
 export interface BrainReplyProjectionEntry {
@@ -58,6 +88,8 @@ export const KV = {
   /** Router: independent one-time project-creation approvals, stored only by SHA-256 hash. */
   projectApproval: { request: family<import('./router/project-management.ts').ProjectApprovalRecord, [codeHash: string]>('project-approval:'),
     byTrigger: family<{ codeHash: string; id: string; at: string }, [triggerId: string]>('project-approval-trigger:') },
+  /** Router: tool-bundle approval codes, stored independently from file, tier, and project approvals. */
+  toolApproval: { request: family<ToolApprovalRequestRecord, [codeHash: string]>('tool-approval:') },
   /** R3 artifacts: the immutable manifest view, its independent publication control, staging refs, and the archive quota. */
   artifacts: {
     manifest: family<import('./app/artifacts.ts').ArtifactManifestV1, [id: string]>('artifact-manifest:'),
@@ -77,6 +109,10 @@ export const KV = {
   channel: { capability: family<import('./app/artifacts.ts').ChannelCapabilitiesV1, [source: string]>('channel-capability:') },
   /** Router: durable admission barrier records, one per scope, in the same authority (R2 §8.4). */
   router: { admission: family<import('./router/admission.ts').AdmissionRecord, [scope: string]>('router-admission:'),
+    /** D6: Brain triggers awaiting a decision or scheduled retry, grouped by logical role Session. */
+    pendingTriggers: family<PendingTriggerRecord[], [logicalSessionId: string]>('router-pending-triggers:'),
+    /** D5: last activity time for one logical Brain or Dialogue role Session. */
+    roleActivity: family<{ lastActivityAt: string }, [logicalSessionId: string]>('router-role-activity:'),
     /** E03 revocation chain: the persisted Session generation per logical role session; a swap is written BEFORE the next open so a restart never reuses a polluted transcript. */
     sessionGeneration: family<number, [logicalSession: string]>('router-session-generation:'),
     /** Content-free Diary/Expression fingerprints ever exposed to one exact role transcript; used to fence stale restores. */
