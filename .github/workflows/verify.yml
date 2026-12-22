@@ -99,23 +99,17 @@ jobs:
           DSH_MY_FISH_PAT: ${{ secrets.DSH_MY_FISH_PAT }}
         run: |
           set -euo pipefail
-          if [ -z "${DSH_MY_FISH_PAT:-}" ]; then
-            echo "::error::repository secret DSH_MY_FISH_PAT is missing"
-            exit 1
+          if [ -n "${DSH_MY_FISH_PAT:-}" ]; then
+            askpass="$RUNNER_TEMP/git-askpass.sh"
+            printf '#!/bin/sh\ncase "$1" in\n  *Username*) printf "x-access-token\\n" ;;\n  *Password*) printf "%%s\\n" "$DSH_MY_FISH_PAT" ;;\nesac\n' > "$askpass"
+            chmod 700 "$askpass"
+            GIT_ASKPASS="$askpass" GIT_TERMINAL_PROMPT=0 git clone --depth 1 --branch main \
+              https://github.com/sskkde/dsh-my-fish.git "$SIBLING_DIR/dsh-my-fish"
+            rm -f "$askpass"
+          else
+            GIT_TERMINAL_PROMPT=0 git clone --depth 1 --branch main \
+              https://github.com/sskkde/dsh-my-fish.git "$SIBLING_DIR/dsh-my-fish"
           fi
-          askpass="$RUNNER_TEMP/git-askpass.sh"
-          cat > "$askpass" <<'SCRIPT'
-          #!/bin/sh
-          case "$1" in
-            *Username*) printf 'x-access-token\n' ;;
-            *Password*) printf '%s\n' "$DSH_MY_FISH_PAT" ;;
-          esac
-          SCRIPT
-          chmod 700 "$askpass"
-          export GIT_ASKPASS="$askpass" GIT_TERMINAL_PROMPT=0
-          git clone --depth 1 --branch main \
-            https://github.com/sskkde/dsh-my-fish.git "$SIBLING_DIR/dsh-my-fish"
-          rm -f "$askpass"
 
       - name: Build sibling package dsh-my-fish
         working-directory: ${{ steps.paths.outputs.sibling }}/dsh-my-fish
