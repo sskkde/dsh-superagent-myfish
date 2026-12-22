@@ -6,9 +6,9 @@ name: verify
 
 on:
   push:
-    branches: [myfish-r1]
+    branches: [main]
   pull_request:
-    branches: [myfish-r1]
+    branches: [main]
   workflow_dispatch:
 
 permissions:
