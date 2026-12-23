@@ -76,6 +76,29 @@ export interface QqBridgeFileResult {
   reason?: string
 }
 
+/**
+ * T06: one owner-private onboarding/profile turn offered at the trusted intake. `handle()` returns the reply the
+ * channel must deliver (the state itself is already durable) or `undefined` when the message must fall through to the
+ * ordinary Brain/Dialogue route. Every state transition is gated again inside the intake; the channel only narrows
+ * the candidate set to authenticated human owner-private traffic.
+ */
+export interface QqOnboardingInput {
+  readonly text: string
+  readonly actorId: string
+  readonly channel: ChannelV1
+  readonly conversationId: string
+  readonly ownerIds: readonly string[]
+  readonly human: boolean
+  readonly at: string
+  readonly eventKey: string
+}
+export interface QqOnboardingDispatch {
+  readonly reply: string
+}
+export interface QqOnboardingIntake {
+  handle(input: QqOnboardingInput): Promise<QqOnboardingDispatch | undefined>
+}
+
 export interface QqChannelHostDeps {
   /** 原权威仓储（orchestrator.sqlite）。 */
   store: Store
@@ -112,6 +135,12 @@ export interface QqChannelHostDeps {
   toolBundleManagement?: ToolBundleManagementIntake
   /** Owner-private project-creation commands; checked after tier management and before MyFish management. */
   projectManagement?: ProjectManagementIntake
+  /**
+   * T06: first-run onboarding and daily oral profile edits. Checked after every management command and BEFORE the
+   * ordinary Router decision (`resolveDecision`), so an active onboarding turn can never be misrouted to Brain or the
+   * Jev chat bypass. The intake itself enforces owner_private + human + authenticated owner.
+   */
+  onboarding?: QqOnboardingIntake
   /**
    * R4 §9: one shadow Jev observation per accepted, non-management input — after the durable receipt and before any
    * role turn. It never changes the decision (the Router already decided deterministically); undefined keeps Jev at 0.
@@ -312,6 +341,26 @@ export function createQqChannelHost(deps: QqChannelHostDeps): QqChannelHost {
       at: isoTime(new Date(inbound.received_at_ms).toISOString()),
     })
 
+    // T06: first-run onboarding and daily two-step profile edits are consumed BEFORE `resolveDecision`, so an active
+    // onboarding turn cannot leak into Brain/Jev routing. Only authenticated human owner-private traffic is offered;
+    // management commands already won above, and a duplicate event is never processed twice.
+    const onboarding = management === undefined && deps.onboarding !== undefined
+      && store.channelReceive.get(inbound.event_key) === undefined
+      && inbound.channel === 'private'
+      && inbound.signals.injected !== true && inbound.signals.replayed !== true
+      && policy.owner_ids.includes(inbound.actor.id)
+      ? await deps.onboarding.handle({
+          text: inbound.content.text,
+          actorId: inbound.actor.id,
+          channel: inbound.channel,
+          conversationId: inbound.conversation_id,
+          ownerIds: policy.owner_ids,
+          human: !inbound.signals.injected && !inbound.signals.replayed,
+          at: isoTime(new Date(inbound.received_at_ms).toISOString()),
+          eventKey: inbound.event_key,
+        })
+      : undefined
+
     // R1 §7.1: an execution task asked for in a group is private. The owner's private conversation is derived from the
     // server-side policy (actor listed as owner) and the transport's own conversation id — never from message content. When
     // the actor is not a known owner the mapping is absent and the Engine refuses to create a group-visible task.
@@ -372,13 +421,16 @@ export function createQqChannelHost(deps: QqChannelHostDeps): QqChannelHost {
     // R4 §8.4：管理控制消息仍留一条可靠接收记录（幂等/对账），但绝不进 Engine.receive ——
     // 不建 Ticket、不算学习证据、不触发普通 Brain 决策；结构化回执挂在 accepted 上。
     const managementDispatch = management === undefined ? undefined : toDispatch(management)
+    // Onboarding owns its state transition already; it still gets the same durable receive row for idempotency.
+    const onboardingReply = onboarding?.reply
     let result: { status: 'accepted' } | { status: 'duplicate' } | { status: 'conflict' }
     try {
       result = store.atomic(() => {
         const existing = store.channelReceive.get(inbound.event_key)
         if (existing !== undefined) {
           if (existing.payload_sha256 !== digest) return { status: 'conflict' as const }
-          void deps.receive(trigger) // 已入库：幂等重放，Engine 以 trigger.id 去重
+          // Onboarding traffic never enters Engine.receive; a replay must not invent a chat trigger.
+          if (existing.args_digest !== 'onboarding') void deps.receive(trigger) // 已入库：幂等重放，Engine 以 trigger.id 去重
           return { status: 'duplicate' as const }
         }
         if (m34View) {
@@ -387,11 +439,11 @@ export function createQqChannelHost(deps: QqChannelHostDeps): QqChannelHost {
           const claimed = claimM34RunPermit(store, inbound.event_key)
           if (!claimed.ok) throw new Error(claimed.code)
         }
-        if (managementDispatch === undefined) void deps.receive(trigger)
+        if (managementDispatch === undefined && onboardingReply === undefined) void deps.receive(trigger)
         store.channelReceive.put({
           event_key: inbound.event_key,
           payload_sha256: digest,
-          args_digest: '',
+          args_digest: onboardingReply === undefined ? '' : 'onboarding',
           trigger_id: inbound.event_key,
           audience: bound.value.audience,
           received_at_ms: Date.now(),
@@ -403,7 +455,14 @@ export function createQqChannelHost(deps: QqChannelHostDeps): QqChannelHost {
     }
     if (result.status === 'conflict') return { status: 'conflict', code: 'IDEMPOTENCY_CONFLICT' }
     if (result.status === 'accepted') {
-      if (managementDispatch === undefined) {
+      if (onboardingReply !== undefined) {
+        // The onboarding state transition is durable before this courtesy reply is attempted. A send failure must not
+        // turn a committed receive into a false rejection; the next user message resumes from the stored state.
+        try {
+          await deps.sendViaBridge({ channel: 'private', conversation_id: inbound.conversation_id, text: onboardingReply,
+            client_msg_id: `onboarding:${inbound.event_key}` })
+        } catch { /* state is durable; a lost reply is retried by the user's next turn */ }
+      } else if (managementDispatch === undefined) {
         // Shadow observation only: local filter + typed adapter; its result is never consulted by the Router.
         try { deps.jevObservation?.({ text: inbound.content.text, scope: `qq:${inbound.channel}:${inbound.conversation_id}` }) } catch { /* shadow never blocks delivery */ }
         // The receive transaction has committed above: a hook failure here must NOT turn this receipt into a false

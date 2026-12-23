@@ -191,7 +191,7 @@ export async function apply(ctx: Context, config: DeploymentConfig): Promise<voi
       const channel = createQqChannelHost({ store: runtime.store, receive: trigger => runtime.receive(trigger), policy: currentPolicy,
         transportToken: currentToken, sendViaBridge, sendViaBridgeFile, fileCapabilities, paused: () => runtime.processingPaused,
         afterReceive: (trigger, decision) => runtime.afterReceive(trigger, decision), myFishManagement, tierManagement, projectManagement,
-        toolBundleManagement, jevObservation: input => runtime.observeJev(input) })
+        toolBundleManagement, onboarding: runtime.onboarding, jevObservation: input => runtime.observeJev(input) })
       child.effect(() => () => channel.close())
       // router-only 出站走原 Outbox → SourceRegistry → 桥发送 seam（唯一发送事实源）
       runtime.sources.register(qqSourceKind({ sendViaBridge, sendViaBridgeFile, fileCapabilities, policy: currentPolicy }) as never)
@@ -215,8 +215,10 @@ export type { Deployment, DeploymentConfig } from './deployment.ts'
 export * from './core/index.ts'
 // R1 isolated-host fixture surface: the composition roots the batch harness drives
 export { Store } from './app/store.ts'
+export { OnboardingRuntime } from './app/runtime.ts'
+export type { OnboardingRuntimeDeps, OpenVikingMemoryPort } from './app/runtime.ts'
 export { createQqChannelHost, qqSourceKind, NotSubmittedError, QQ_SOURCE } from './channel/qq-channel.ts'
-export type { QqChannelReceipt, QqBridgeSendResult, QqChannelHost } from './channel/qq-channel.ts'
+export type { QqChannelReceipt, QqBridgeSendResult, QqChannelHost, QqOnboardingInput, QqOnboardingDispatch, QqOnboardingIntake } from './channel/qq-channel.ts'
 export { Effects } from './app/effects.ts'
 export { Outbox } from './app/outbox.ts'
 export { Engine, MemoryRepositories } from './core/index.ts'
