@@ -429,11 +429,11 @@ const ROUTES: { [K in keyof Api]: Route<K> } = {
   // exhaustive map stays assignable to `Api`. Answering a typed refusal keeps the fixture honest about not supporting them.
   'GET console/overview': { answer: () => refuse(500, 'Console overview is not configured in this fixture') },
   'GET myfish/profile': { answer: () => refuse(500, 'Profile is not configured in this fixture') },
-  'PUT myfish/profile': { answer: () => refuse(500, 'Profile writes are not configured in this fixture') },
+  'PUT myfish/profile': { body: true, answer: () => refuse(500, 'Profile writes are not configured in this fixture') },
   'POST myfish/profile/retry-ov-sync': { answer: () => refuse(500, 'Profile sync is not configured in this fixture') },
   'POST myfish/profile/restart-onboarding': { answer: () => refuse(500, 'Profile onboarding is not configured in this fixture') },
   'GET console/qq': { answer: () => refuse(500, 'QQ console is not configured in this fixture') },
-  'PUT console/qq/settings': { answer: () => refuse(500, 'QQ settings are not configured in this fixture') },
+  'PUT console/qq/settings': { body: true, answer: () => refuse(500, 'QQ settings are not configured in this fixture') },
   'GET console/qq/napcat/qr': { answer: () => refuse(500, 'NapCat QR is not configured in this fixture') },
   'POST console/qq/napcat/relogin': { answer: () => refuse(500, 'NapCat relogin is not configured in this fixture') },
   'GET console/memory': { answer: () => refuse(500, 'Memory console is not configured in this fixture') },
