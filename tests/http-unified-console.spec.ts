@@ -223,8 +223,9 @@ it('keeps the admitted peer id request-local under concurrent MyFish commands', 
   const ready = new Promise<void>(resolve => { release = resolve })
   const calls: { peer: string; command: string }[] = []
   const port = myfishPort()
-  port.management.execute = vi.fn(async (command: { command_id?: string }, auth: { sourceEventRef: string }) => {
-    calls.push({ peer: auth.sourceEventRef.split(':')[1] ?? '', command: String(command.command_id ?? '') })
+  port.management.execute = vi.fn(async (_command: unknown, auth: { sourceEventRef: string }) => {
+    const [, peer = '', ...command] = auth.sourceEventRef.split(':')
+    calls.push({ peer, command: command.join(':') })
     return { command_id: auth.sourceEventRef, source_event_ref: auth.sourceEventRef, verified_actor_ref: 'owner',
       operation: 'expression_review', object_id: 's1', before_revision: 'rev-0', after_revision: 'rev-1',
       policy_epoch: 7, disposition: 'accepted' }
