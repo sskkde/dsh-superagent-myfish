@@ -3,19 +3,69 @@
  * receives raw OpenViking bodies, other audiences' rows, hidden session metadata or file downloads.
  */
 import type {
+  BaseProfileFieldKey,
   ContractAudience,
   DiaryAdminView,
   ForgetProgressView,
   MyFishAdminSurface,
+  MyFishProfileWriteSurface,
   MyFishStatusView,
+  OnboardingProfileRecord,
+  OnboardingStatus,
   PersonaHistoryEntry,
   RuleUnit,
   SamplesAdminView,
 } from 'dsh-my-fish'
+import { PROFILE_FIELD_KEYS, PROFILE_FIELD_LIMITS } from 'dsh-my-fish'
 
 export interface MyFishOwnerPort {
   readonly storage: { readonly mode: string }
   readonly admin: MyFishAdminSurface
+  /** T01: optional controlled profile write surface; legacy core shapes without it stay readable only. */
+  readonly profileWrite?: MyFishProfileWriteSurface
+}
+
+/** The two identity items the onboarding flow treats as its core completion gate. */
+export const PROFILE_REQUIRED_FIELDS = Object.freeze(['aiName', 'ownerAddress'] as const)
+
+export interface ProfileFieldView {
+  readonly key: BaseProfileFieldKey
+  readonly value: string
+  readonly maxLength: number
+}
+
+/** Bounded profile page DTO: the durable record plus the form layout (field keys and limits), never storage internals. */
+export interface ProfilePage {
+  readonly profile: OnboardingProfileRecord
+  readonly fields: readonly ProfileFieldView[]
+  readonly requiredFields: readonly BaseProfileFieldKey[]
+}
+
+export function profilePage(record: OnboardingProfileRecord): ProfilePage {
+  return {
+    profile: record,
+    fields: PROFILE_FIELD_KEYS.map(key => ({ key, value: record.fields[key] ?? '', maxLength: PROFILE_FIELD_LIMITS[key] })),
+    requiredFields: [...PROFILE_REQUIRED_FIELDS],
+  }
+}
+
+/** Result of one memory-plugin `syncOwnerProfile()` call; only this closed status crosses the host boundary. */
+export interface ProfileSyncResult {
+  readonly status: 'synced' | 'local_only' | 'pending_retry' | 'failed'
+  readonly reason?: string
+}
+
+export interface ProfileSaveView {
+  readonly ok: boolean
+  readonly code?: string
+  readonly profile: OnboardingProfileRecord | null
+}
+
+export interface RestartOnboardingView {
+  readonly ok: boolean
+  readonly code?: string
+  readonly profile: OnboardingProfileRecord | null
+  readonly status?: OnboardingStatus
 }
 
 export interface PersonaRuleView {

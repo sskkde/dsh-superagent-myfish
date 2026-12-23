@@ -8,8 +8,32 @@ import type { SettingsView } from './views/settings.ts'
 import type { SourceStatusView } from './views/sources.ts'
 import type { DecisionListView, SearchView, ThreadDetailView, ThreadListView } from './views/threads.ts'
 import type { TicketListView } from './views/tickets.ts'
-import type { DiaryPage, EnvironmentRuleView, PersonaPage, StatusPage } from './views/myfish.ts'
-import type { ForgetProgressView, ManagementReceipt, SamplesAdminView } from 'dsh-my-fish'
+import type {
+  ConsoleMemoryDrainView,
+  ConsoleMemoryHealthView,
+  ConsoleMemoryView,
+  ConsoleNapcatQrView,
+  ConsoleNapcatReloginView,
+  ConsoleOverviewView,
+  ConsoleQqSettingsView,
+  ConsoleQqView,
+} from './views/console.ts'
+import type {
+  DiaryPage,
+  EnvironmentRuleView,
+  PersonaPage,
+  ProfilePage,
+  ProfileSaveView,
+  RestartOnboardingView,
+  StatusPage,
+} from './views/myfish.ts'
+import type {
+  BaseProfileFields,
+  ForgetProgressView,
+  ManagementReceipt,
+  OnboardingStatus,
+  SamplesAdminView,
+} from 'dsh-my-fish'
 
 export const TICKET_FILTERS = ['open', 'person', 'working', 'idle', 'ended'] as const
 export const THREAD_FILTERS = ['subscribed', 'evaluating', 'recent', 'all'] as const
@@ -54,6 +78,19 @@ export interface Api {
   'GET myfish/environment-rule': { response: EnvironmentRuleView }
   'POST myfish/samples/:id/approve': { body: { command_id: string; quote_sha256: string; review_revision: string }; response: ManagementReceipt | { ok: false; code: string } }
   'POST myfish/samples/:id/revoke': { body: { command_id: string; expected_revision: string }; response: ManagementReceipt | { ok: false; code: string } }
+  // T05 unified aggregation API. Every route below is owner-bound in the host (same-origin + admitOwner + binding).
+  'GET console/overview': { response: ConsoleOverviewView }
+  'GET myfish/profile': { response: ProfilePage }
+  'PUT myfish/profile': { body: { fields?: BaseProfileFields; status?: OnboardingStatus; expectedRevision?: string }; response: ProfileSaveView }
+  'POST myfish/profile/retry-ov-sync': { response: ProfileSaveView }
+  'POST myfish/profile/restart-onboarding': { response: RestartOnboardingView }
+  'GET console/qq': { response: ConsoleQqView }
+  'PUT console/qq/settings': { body: { entries: { key: string; value: unknown }[] }; response: ConsoleQqSettingsView | { installed: false } }
+  'GET console/qq/napcat/qr': { response: ConsoleNapcatQrView | { installed: false } }
+  'POST console/qq/napcat/relogin': { response: ConsoleNapcatReloginView | { installed: false } }
+  'GET console/memory': { response: ConsoleMemoryView }
+  'POST console/memory/health-check': { response: ConsoleMemoryHealthView | { installed: false } }
+  'POST console/memory/drain': { response: ConsoleMemoryDrainView | { installed: false } }
 }
 type Path<K> = K extends `${string} ${infer P}` ? P : never
 type Params<P> = P extends `${string}:${infer Name}/${infer Rest}` ? Record<Name, string> & Params<Rest>
