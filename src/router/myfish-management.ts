@@ -120,18 +120,31 @@ export function createMyFishManagementIntake(deps: {
 }
 
 /**
- * R5 §5: runtime validation of the core's bounded owner port. A shape-valid snapshot/management core without the
- * durable-mode declaration or without every admin method is refused (the page then reports the core as unavailable).
+ * R5 §5 / T05: runtime validation of the core's bounded owner port. A shape-valid snapshot/management core without the
+ * durable-mode declaration or without every original admin method is refused (the page then reports the core as
+ * unavailable). The T01 profile surface (`admin.profile` and `core.profileWrite`) is recognized and passed through
+ * when present, but is not required here: legacy core mocks without it keep working read-only pages.
  */
 export function validateMyFishOwnerPort(value: unknown): (MyFishOwnerPort & Pick<MyFishCore, 'management'>) | undefined {
   if (!validateMyFishCoreShape(value)) return undefined
-  const core = value as unknown as { storage?: { mode?: unknown }; admin?: unknown }
+  const core = value as unknown as { storage?: { mode?: unknown }; admin?: unknown; profileWrite?: unknown }
   const mode = core.storage?.mode
   if (mode !== 'domain' && mode !== 'memory' && mode !== 'injected') return undefined
   const admin = core.admin
   if (typeof admin !== 'object' || admin === null) return undefined
   for (const name of ['status', 'persona', 'personaHistory', 'diaryView', 'samplesView', 'forgetProgress'] as const) {
     if (typeof (admin as Record<string, unknown>)[name] !== 'function') return undefined
+  }
+  // T01 optional additions: when the object advertises them, they must be the real function shapes; never pass a
+  // half-installed surface through (the profile routes then fail closed instead of crashing mid-write).
+  const profile = (admin as Record<string, unknown>).profile
+  if (profile !== undefined && typeof profile !== 'function') return undefined
+  const profileWrite = core.profileWrite
+  if (profileWrite !== undefined) {
+    if (typeof profileWrite !== 'object' || profileWrite === null) return undefined
+    for (const name of ['save', 'setStatus', 'updateOvSync'] as const) {
+      if (typeof (profileWrite as Record<string, unknown>)[name] !== 'function') return undefined
+    }
   }
   return value as unknown as MyFishOwnerPort & Pick<MyFishCore, 'management'>
 }
