@@ -7,7 +7,10 @@ import type { SettingsVersion } from './app/store.ts'
 import type { SettingsSave } from './policy.ts'
 import type { Retry } from './sources/github.ts'
 import type { RolePromptMaterialManifest } from './router/role-sessions.ts'
+import type { OnboardingSessionRecord, PendingProfileEditRecord } from './router/onboarding.ts'
 import type { ExecutionTier } from './core/model.ts'
+
+export type { OnboardingSessionRecord, PendingProfileEditRecord } from './router/onboarding.ts'
 
 /** One durable Brain trigger awaiting a decision or a scheduled retry. */
 export interface PendingTriggerRecord {
@@ -80,6 +83,11 @@ export const KV = {
   sessions: { prompts: family<number[], [session: string]>('session-prompts:'),
     /** R2 generation fence: the verified role-session record `Sessions.ensure` writes when it created the session through the setup path. */
     verified: family<{ generation: number; at: string }, [session: string]>('session-verified:') },
+  /** Onboarding: the owner-private first-run draft and the pending two-step profile edit (its expiry is in the record). */
+  onboarding: {
+    session: family<OnboardingSessionRecord, [ownerId: string]>('myfish:onboarding:session:'),
+    pendingEdit: family<PendingProfileEditRecord, [ownerId: string]>('myfish:onboarding:pending-edit:'),
+  },
   /** Router: one-time file approvals, durably held in the same KV authority as the ticket ledger (R2 §8.3). */
   approvals: { request: family<import('./router/approval.ts').StoredApproval, [id: string]>('approval-request:') },
   /** Router: one-time tier-management codes, stored only by SHA-256 hash. */
