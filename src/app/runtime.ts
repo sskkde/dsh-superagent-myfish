@@ -10,7 +10,7 @@ import type { } from '@deepseek-ai/dsh-system-prompt'
 import type { ToolRunContext } from '@deepseek-ai/dsh-tools'
 import type { } from '@deepseek-ai/dsh-skill'
 import type { } from '@deepseek-ai/dsh-subprocess'
-import type { SourceRef } from 'dsh-my-fish'
+import type { BaseProfileFields, OnboardingProfileRecord, OnboardingStatus, OvSyncStatus, ProfileWriteAuthContext, ProfileWriteResult, SourceRef } from 'dsh-my-fish'
 import { closeSync, existsSync, fsyncSync, mkdirSync, openSync, readFileSync, renameSync, unlinkSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { lockSync } from 'proper-lockfile'
@@ -35,6 +35,11 @@ import { ticketCard } from './cards.ts'
 import { MasterAssessor } from './assessment.ts'
 import { adjustBrainDecision, environmentReportText, ENVIRONMENT_QUEUE_TEXT, shouldDeliverReportAsText } from './intent.ts'
 import { KV, type BrainReplyProjectionEntry, type BrainReplyProjectionRow, type PendingTriggerRecord, type ToolApprovalRequestRecord } from '../kv.ts'
+import {
+    advanceOnboarding, beginOnboarding, buildOnboardingSkippedReply, detectProfileEditIntent, extractProfileFields,
+    isOwnerPrivateActor, isSkipReply, isWorkInstruction, resolvePendingProfileEdit, resumeOnboarding,
+    type OnboardingSessionRecord, type OnboardingStep, type OwnerActorContext,
+} from '../router/onboarding.ts'
 import { Store } from './store.ts'
 import { evalsHealth } from './views/overview.ts'
 import { TextCache } from './cache.ts'
@@ -47,7 +52,7 @@ import { eventNotice, followupNotice } from './notices.ts'
 import { pullEndNotices } from '../sources/github-pull.ts'
 import { HealthBoard } from '../infra/health.ts'
 import { Outbox } from './outbox.ts'
-import { QQ_SOURCE } from '../channel/qq-channel.ts'
+import { QQ_SOURCE, type QqOnboardingDispatch, type QqOnboardingInput, type QqOnboardingIntake } from '../channel/qq-channel.ts'
 import { Artifacts } from './artifacts.ts'
 import { consumeMyFishFileApproval, createMyFishFileGate, hasB5FileSupplementMarker, MYFISH_FILE_MAX_BYTES, myFishFileManifestExecutionCode, myFishFileOriginScopeCode, requestMyFishFileApproval } from './myfish-file-gate.ts'
 import { createRound2TextReservation, hasRound2TextBudgetMarker } from './myfish-round2-text-budget.ts'
@@ -85,7 +90,8 @@ import { JEV_DEADLINE_MS_DEFAULT, type JevAudit, type JevSignalPort, type JevTra
 import { JEVAUDIT_MAX_ENTRIES, JevPersistedAudit, type JevAuditRecord } from '../router/jev-persisted-audit.ts'
 import { configuredJevMode, createConfiguredJevTransport } from '../router/jev-openai-chat.ts'
 import { createMyFishMemoryAuthority, MYFISH_POLICY_SCOPE, type AuthorityMaintenanceSessionScope, type AuthorityMaintenanceSource, type AuthorityMemoryScope, type AuthorityProvenanceSource, type MaintenanceSourceRef, type MaintenanceView, type MaintenanceWithdrawal, type MyFishMemoryAuthority } from '../router/myfish-memory-authority.ts'
-import type { EnvironmentRuleView } from './views/myfish.ts'
+import type { EnvironmentRuleView, MyFishOwnerPort, ProfileSyncResult, RestartOnboardingView } from './views/myfish.ts'
+import type { MemoryControlPort, QqControlPort } from './views/console.ts'
 import {
     MYFISH_TEST_DIRECTORY,
     TestDirectoryWatcher,
@@ -510,6 +516,310 @@ const CAPTURE_BINDING_LIMIT = 512
 declare module '@deepseek-ai/cordis' { interface Context { orchestrator: SourceHost } }
 const now = (): string => new Date().toISOString()
 
+/** The control subset of the `openvikingMemory` plugin that T06 binds into the aggregate console and onboarding flow. */
+export interface OpenVikingMemoryPort extends MemoryControlPort {
+    syncOwnerProfile(fields: BaseProfileFields, options?: { readonly dshSessionId?: string }): Promise<ProfileSyncResult>
+}
+
+export interface OnboardingRuntimeDeps {
+    readonly store: Store
+    /** The validated MyFish owner port (profile read/write), re-read per decision; absent means the core is missing. */
+    readonly profile: () => MyFishOwnerPort | undefined
+    /** The optional memory plugin control surface; absent means OV sync degrades to local-only. */
+    readonly memory: () => OpenVikingMemoryPort | undefined
+    /** The single bound deployment owner (empty when unbound). */
+    readonly ownerId: () => string
+    /** The live DSH Agent session id backing one owner-private logical role session, when one is open. */
+    readonly dshSessionId: (ownerId: string) => string | undefined
+    /** Bump the live Brain generation after a successful OV profile sync so the memory plugin re-delivers its block. */
+    readonly refreshBrain: (ownerId: string) => void
+}
+
+const ONBOARDING_SAVE_FAILED = '档案保存失败，请稍后重试。'
+
+function onboardingAuth(updatedBy: ProfileWriteAuthContext['updatedBy']): ProfileWriteAuthContext {
+    return { actor: 'owner', audience: 'owner_private', ...(updatedBy === undefined ? {} : { updatedBy }) }
+}
+
+/** Map the memory plugin's closed sync result onto the durable `ovSync` status (never persist raw provider detail). */
+function ovSyncStatusOf(result: ProfileSyncResult | undefined): OvSyncStatus {
+    if (result === undefined) return { state: 'local_only', detail: 'ov_sync_unavailable' }
+    if (result.status === 'synced') return { state: 'synced', syncedAt: new Date().toISOString() }
+    const code = typeof result.reason === 'string' && /^[a-z0-9_:-]{1,64}$/u.test(result.reason) ? result.reason : result.status
+    return { state: result.status, detail: code }
+}
+
+/**
+ * T06 / Issue #29: runtime-side orchestration for the first-run QQ onboarding and daily two-step profile edits.
+ *
+ * Every state transition is decided by the pure policy layer (`src/router/onboarding.ts`); this class only persists
+ * the records in KV, writes the owner profile through the validated `profileWrite` surface and triggers the controlled
+ * OV sync. It is invoked at the trusted QQ intake seam before `resolveDecision`, so an active onboarding turn never
+ * reaches Brain, Dialogue or the Jev bypass.
+ */
+export class OnboardingRuntime implements QqOnboardingIntake {
+    readonly #deps: OnboardingRuntimeDeps
+
+    constructor(deps: OnboardingRuntimeDeps) {
+        this.#deps = deps
+    }
+
+    async handle(input: QqOnboardingInput): Promise<QqOnboardingDispatch | undefined> {
+        // Strict owner-private gate: group chats, Worker traffic, injected/replayed frames and non-owners never enter.
+        if (input.human !== true || input.channel !== 'private' || !input.ownerIds.includes(input.actorId)) return undefined
+        const context: OwnerActorContext = { ownerId: input.actorId, actorId: input.actorId, audience: 'owner_private' }
+        if (!isOwnerPrivateActor(context)) return undefined
+        const port = this.#profilePort()
+        if (port === undefined) return undefined
+        const record = await this.#readProfile(port)
+        if (record === undefined) return undefined
+        const ownerId = context.ownerId
+        const at = input.at
+
+        // 1) A pending daily edit owns confirmation/cancellation answers before anything else.
+        const pending = this.#deps.store.get(KV.onboarding.pendingEdit(ownerId))
+        if (pending !== undefined) {
+            const resolution = resolvePendingProfileEdit({ context, proposal: pending, text: input.text, at })
+            if (resolution.kind === 'confirmed') {
+                const updated = await this.#applyFields(port, ownerId, resolution.fields, 'qq_confirmed_edit')
+                // Keep the proposal pending when the write failed so the owner can confirm again instead of losing the edit.
+                if (updated === undefined) return { reply: ONBOARDING_SAVE_FAILED }
+                this.#deps.store.delete(KV.onboarding.pendingEdit(ownerId))
+                return { reply: resolution.reply }
+            }
+            if (resolution.kind === 'cancelled') {
+                this.#deps.store.delete(KV.onboarding.pendingEdit(ownerId))
+                return { reply: resolution.reply }
+            }
+            if (resolution.kind === 'expired') {
+                this.#deps.store.delete(KV.onboarding.pendingEdit(ownerId))
+                // An expired proposal only answers an actual confirm/cancel attempt; an unrelated message falls through.
+                if (resolution.reply !== '') return { reply: resolution.reply }
+            } else if (resolution.kind === 'invalid' || resolution.kind === 'refused') {
+                this.#deps.store.delete(KV.onboarding.pendingEdit(ownerId))
+            }
+            // `unrelated`: keep the proposal pending and keep evaluating this message as a fresh turn.
+        }
+
+        // 2) An active onboarding session consumes every ordinary owner-private turn.
+        const session = this.#deps.store.get(KV.onboarding.session(ownerId))
+        if (session !== undefined) {
+            if (session.stage === 'paused_for_task') {
+                // A formal task keeps the guide paused and the message goes to the ordinary Brain route.
+                if (isWorkInstruction(input.text)) return undefined
+                if (isSkipReply(input.text)) {
+                    return this.#applyStep(port, ownerId, session, { kind: 'skipped', reply: buildOnboardingSkippedReply() })
+                }
+                // The guide resumes only once no task is live; otherwise a task follow-up would be hijacked.
+                if (this.#hasLiveTicket()) return undefined
+                const resumed = resumeOnboarding({ context, session, at })
+                if (resumed.kind !== 'reply') return undefined
+                this.#deps.store.set(KV.onboarding.session(ownerId), resumed.session)
+                // A message that already carries profile fields is a real answer, not just "continue".
+                if (extractProfileFields(input.text).keys.length === 0) return { reply: resumed.reply }
+                return this.#applyStep(port, ownerId, resumed.session,
+                    advanceOnboarding({ context, session: resumed.session, text: input.text, at }))
+            }
+            return this.#applyStep(port, ownerId, session, advanceOnboarding({ context, session, text: input.text, at }))
+        }
+
+        // 3) First owner-private contact on an uninitialized instance: legacy exemption vs. true empty instance.
+        if (record.status === 'uninitialized') {
+            if (await this.#hasHistory()) {
+                await this.#setStatus(port, 'legacy_exempt', 'system_migration')
+                return undefined
+            }
+            return this.#beginGuide(port, ownerId, context, input.text, at, 'system_migration', record.fields)
+        }
+        // A status write may have succeeded before a crash lost the session; restart the guide from the durable status.
+        if (record.status === 'in_progress') {
+            return this.#beginGuide(port, ownerId, context, input.text, at, 'qq_onboarding', record.fields)
+        }
+
+        // 4) Daily owner-private oral edit: only an explicit whitelisted change produces a TTL proposal.
+        const detection = detectProfileEditIntent({ context, text: input.text, current: record.fields, at })
+        if (detection.kind === 'proposal') {
+            this.#deps.store.set(KV.onboarding.pendingEdit(ownerId), detection.proposal)
+            return { reply: detection.reply }
+        }
+        return undefined
+    }
+
+    /** Persist and fan out one policy step; the caller owns the fallback session for a failed completion write. */
+    async #applyStep(port: MyFishOwnerPort, ownerId: string, session: OnboardingSessionRecord, step: OnboardingStep): Promise<QqOnboardingDispatch | undefined> {
+        if (step.kind === 'reply') {
+            this.#deps.store.set(KV.onboarding.session(ownerId), step.session)
+            return { reply: step.reply }
+        }
+        if (step.kind === 'paused_for_task') {
+            this.#deps.store.set(KV.onboarding.session(ownerId), step.session)
+            return undefined
+        }
+        if (step.kind === 'completed') {
+            const updated = await this.#complete(port, ownerId, step.fields)
+            if (updated === undefined) {
+                // Keep the awaiting_confirm session so the owner can confirm again after a transient write failure.
+                this.#deps.store.set(KV.onboarding.session(ownerId), session)
+                return { reply: ONBOARDING_SAVE_FAILED }
+            }
+            this.#deps.store.delete(KV.onboarding.session(ownerId))
+            return { reply: step.reply }
+        }
+        if (step.kind === 'skipped') {
+            const updated = await this.#setStatus(port, 'skipped', 'qq_onboarding')
+            if (updated === undefined) return { reply: ONBOARDING_SAVE_FAILED }
+            this.#deps.store.delete(KV.onboarding.session(ownerId))
+            return { reply: step.reply }
+        }
+        // `ignored` (already paused) or `refused` (gate): hand the turn back without inventing a reply.
+        return undefined
+    }
+
+    /** True while any task is live; a paused guide must not hijack a task's follow-up traffic. */
+    #hasLiveTicket(): boolean {
+        try { return this.#deps.store.tickets.open().length > 0 } catch { return true }
+    }
+
+    /** HTTP `syncOwnerProfile` port: sync the currently bound owner's profile fields with the live DSH session id. */
+    async syncOwnerProfile(fields: BaseProfileFields): Promise<ProfileSyncResult | undefined> {
+        return this.#syncForOwner(this.#deps.ownerId(), fields)
+    }
+
+    /** HTTP `restartOnboarding` port: clear this owner's guide records and return the profile to `in_progress`. */
+    async restartOnboarding(): Promise<RestartOnboardingView | undefined> {
+        const port = this.#profilePort()
+        if (port === undefined || port.profileWrite === undefined) return { ok: false, code: 'PROFILE_UNAVAILABLE', profile: null }
+        const ownerId = this.#deps.ownerId()
+        if (ownerId === '') return { ok: false, code: 'MANAGEMENT_OWNER_UNBOUND', profile: null }
+        try {
+            this.#deps.store.delete(KV.onboarding.session(ownerId))
+            this.#deps.store.delete(KV.onboarding.pendingEdit(ownerId))
+            const updated = await this.#setStatus(port, 'in_progress', 'web_panel')
+            if (updated === undefined) {
+                return { ok: false, code: 'RESTART_ONBOARDING_FAILED', profile: await this.#readProfile(port) ?? null }
+            }
+            return { ok: true, status: 'in_progress', profile: updated }
+        } catch {
+            return { ok: false, code: 'RESTART_ONBOARDING_FAILED', profile: null }
+        }
+    }
+
+    /** Start the guide unless the very first message is already a formal task; then pause and hand it to Brain. */
+    async #beginGuide(port: MyFishOwnerPort, ownerId: string, context: OwnerActorContext, text: string, at: string,
+        updatedBy: ProfileWriteAuthContext['updatedBy'], draft?: BaseProfileFields): Promise<QqOnboardingDispatch | undefined> {
+        const begun = beginOnboarding({ context, at, ...(draft === undefined ? {} : { draft }) })
+        if (begun.kind !== 'reply') return undefined
+        if (isWorkInstruction(text)) {
+            const paused = advanceOnboarding({ context, session: begun.session, text, at })
+            if (paused.kind === 'paused_for_task') {
+                await this.#setStatus(port, 'in_progress', updatedBy)
+                this.#deps.store.set(KV.onboarding.session(ownerId), paused.session)
+                return undefined
+            }
+        }
+        // A first message that already contains profile fields is a real answer, not a greeting: answer it directly.
+        if (extractProfileFields(text).keys.length > 0) {
+            const first = advanceOnboarding({ context, session: begun.session, text, at })
+            if (first.kind === 'reply') {
+                await this.#setStatus(port, 'in_progress', updatedBy)
+                this.#deps.store.set(KV.onboarding.session(ownerId), first.session)
+                return { reply: first.reply }
+            }
+        }
+        await this.#setStatus(port, 'in_progress', updatedBy)
+        this.#deps.store.set(KV.onboarding.session(ownerId), begun.session)
+        return { reply: begun.reply }
+    }
+
+    #profilePort(): MyFishOwnerPort | undefined {
+        const port = this.#deps.profile()
+        if (port === undefined || typeof port.admin?.profile !== 'function' || port.profileWrite === undefined) return undefined
+        return port
+    }
+
+    async #readProfile(port: MyFishOwnerPort): Promise<OnboardingProfileRecord | undefined> {
+        try { return await port.admin.profile() } catch { return undefined }
+    }
+
+    async #setStatus(port: MyFishOwnerPort, status: OnboardingStatus, updatedBy: ProfileWriteAuthContext['updatedBy']): Promise<OnboardingProfileRecord | undefined> {
+        const write = port.profileWrite
+        if (write === undefined) return undefined
+        const current = await this.#readProfile(port)
+        if (current === undefined) return undefined
+        try {
+            const result = await write.setStatus(status, current.revision, onboardingAuth(updatedBy), { ...(updatedBy === undefined ? {} : { updatedBy }) })
+            return result.ok ? result.record : undefined
+        } catch { return undefined }
+    }
+
+    /** Write the completed draft fields, mark the lifecycle, then persist the mapped OV sync status. */
+    async #complete(port: MyFishOwnerPort, ownerId: string, fields: BaseProfileFields): Promise<OnboardingProfileRecord | undefined> {
+        return this.#applyFields(port, ownerId, fields, 'qq_onboarding', 'completed')
+    }
+
+    async #applyFields(port: MyFishOwnerPort, ownerId: string, fields: BaseProfileFields, updatedBy: ProfileWriteAuthContext['updatedBy'],
+        status?: OnboardingStatus): Promise<OnboardingProfileRecord | undefined> {
+        const write = port.profileWrite
+        if (write === undefined) return undefined
+        const current = await this.#readProfile(port)
+        if (current === undefined) return undefined
+        let saved: ProfileWriteResult
+        try {
+            saved = await write.save(fields, current.revision, onboardingAuth(updatedBy),
+                status === undefined ? { ...(updatedBy === undefined ? {} : { updatedBy }) } : { ...(updatedBy === undefined ? {} : { updatedBy }), status })
+        } catch { return undefined }
+        if (!saved.ok) return undefined
+        const sync = await this.#syncForOwner(ownerId, saved.record.fields)
+        try {
+            const updated = await write.updateOvSync(ovSyncStatusOf(sync), saved.record.revision)
+            return updated.ok ? updated.record : saved.record
+        } catch { return saved.record }
+    }
+
+    async #syncForOwner(ownerId: string, fields: BaseProfileFields): Promise<ProfileSyncResult | undefined> {
+        let memory: OpenVikingMemoryPort | undefined
+        try { memory = this.#deps.memory() } catch { return undefined }
+        if (memory === undefined || typeof memory.syncOwnerProfile !== 'function') return undefined
+        const dshSessionId = this.#deps.dshSessionId(ownerId)
+        let result: ProfileSyncResult | undefined
+        try {
+            result = await memory.syncOwnerProfile(fields, dshSessionId === undefined ? {} : { dshSessionId })
+        } catch { return { status: 'failed', reason: 'ov_sync_failed' } }
+        if (result?.status === 'synced') {
+            try { this.#deps.refreshBrain(ownerId) } catch { /* generation refresh is best effort; the local profile is authoritative */ }
+        }
+        return result
+    }
+
+    /** A true empty instance has no local trigger/thread history and no OV memory activity; anything else is a legacy install. */
+    async #hasHistory(): Promise<boolean> {
+        try {
+            if (this.#deps.store.db.prepare('SELECT 1 AS present FROM trigger LIMIT 1').get() !== undefined) return true
+            if (this.#deps.store.threads.list().length > 0) return true
+        } catch { /* fall through to the OV probe */ }
+        let memory: OpenVikingMemoryPort | undefined
+        try { memory = this.#deps.memory() } catch { return false }
+        if (memory === undefined || typeof memory.getControlSnapshot !== 'function') return false
+        try {
+            const snapshot = await memory.getControlSnapshot() as {
+                readonly activeSessions?: { readonly pendingWrites?: unknown }
+                readonly pendingQueueCount?: unknown
+                readonly heldCount?: unknown
+                readonly lastCommitAt?: unknown
+            } | undefined
+            // `activeSessions.total` also counts the host's own bootstrap Session on a fresh install, so it is NOT a
+            // history signal. Pending OV writes/queue/held rows or a real commit prove previous memory activity.
+            const pendingWrites = snapshot?.activeSessions?.pendingWrites
+            const pending = snapshot?.pendingQueueCount
+            const held = snapshot?.heldCount
+            return (typeof pendingWrites === 'number' && pendingWrites > 0)
+                || (typeof pending === 'number' && pending > 0)
+                || (typeof held === 'number' && held > 0)
+                || typeof snapshot?.lastCommitAt === 'string'
+        } catch { return false }
+    }
+}
+
 /**
  * Composition root of dsh-superagent that connects `Store`, `Setup`, `Engine`, `SourceRegistry`, `Effects`, `Outbox`, `Passes`, `Sessions`, `Settings`, `Prompts`, `DshExecutor`, and `MasterAssessor`.
  * Exposes the `SourceHost` service on the Cordis context for source plugins and coordinates startup, setup checks, HTTP route registration, and graceful shutdown.
@@ -549,6 +859,8 @@ export class Runtime extends Service implements SourceHost {
     readonly admission: AdmissionBarrier
     readonly roleQueues: RoleQueues
     readonly roleSessions: RoleSessions
+    /** T06: first-run onboarding / daily profile-edit orchestrator consumed at the trusted QQ intake seam. */
+    readonly onboarding: OnboardingRuntime
     readonly sessionIndex: SessionIndex
     readonly sourceDependencies: SourceDependencies
     /** Trusted host channel-policy accessor (volatile: the config port is re-read, never cached from model input). */
@@ -1113,6 +1425,15 @@ export class Runtime extends Service implements SourceHost {
                 },
             }
             this.roleSessions = new RoleSessions(roleHost)
+            this.onboarding = new OnboardingRuntime({
+                store: this.store,
+                profile: () => this.myFish(),
+                memory: () => this.openVikingMemoryControl(),
+                ownerId: () => this.managementOwnerId(),
+                dshSessionId: ownerId => this.roleSessions.agentSessionIdOf(`brain:private:${ownerId}`)
+                    ?? this.roleSessions.agentSessionIdOf(`dialogue:private:${ownerId}`),
+                refreshBrain: ownerId => this.refreshOwnerBrainGeneration(ownerId),
+            })
             this.ready = this.initialize()
         } catch (error) {
             // Release the database and state lock if initialization fails so an in-process restart can reacquire them.
@@ -2399,7 +2720,13 @@ export class Runtime extends Service implements SourceHost {
             managementOwnerId: () => runtime.managementOwnerId(),
             managementEpoch: scope => runtime.managementEpoch(scope),
             myFish: () => runtime.myFish(),
-            environmentRule: () => runtime.environmentRuleStatus()
+            environmentRule: () => runtime.environmentRuleStatus(),
+            // T06: optional aggregation ports; a component that is absent (or only half-installed) reports
+            // `{ installed: false }` through the HTTP layer instead of failing the whole console.
+            qqControl: () => runtime.qqBridgeControl(),
+            memoryControl: () => runtime.openVikingMemoryControl(),
+            syncOwnerProfile: fields => runtime.onboarding.syncOwnerProfile(fields),
+            restartOnboarding: () => runtime.onboarding.restartOnboarding()
         }
     }
     // ---- R2 product roles: Router → Brain/Dialogue through the real composition root (R2 §8).
@@ -2542,6 +2869,41 @@ export class Runtime extends Service implements SourceHost {
 
     /** The validated owner page port; absent while the core is absent (the route then refuses). */
     myFish(): ReturnType<typeof validateMyFishOwnerPort> { return validateMyFishOwnerPort(this.myFishCoreSource?.()) }
+
+    /**
+     * T06: the optional QQ bridge control surface (`ctx.qqBridge`). A missing or half-installed service returns
+     * undefined so the console degrades to `{ installed: false }`; it never throws through the HTTP layer.
+     */
+    qqBridgeControl(): QqControlPort | undefined {
+        let service: Record<string, unknown> | null | undefined
+        try { service = this.ctx.get('qqBridge' as never) as Record<string, unknown> | null | undefined } catch { return undefined }
+        if (service === undefined || service === null) return undefined
+        const required = ['panelSnapshot', 'applyPanelPatch', 'napcatStatus', 'napcatQr', 'napcatRelogin'] as const
+        if (!required.every(name => typeof service[name] === 'function')) return undefined
+        return service as unknown as QqControlPort
+    }
+
+    /**
+     * T06: the optional OpenViking memory control surface (`ctx.openvikingMemory`). Only a full control port is
+     * exposed; an absent plugin degrades the memory console and the profile sync to local-only behavior.
+     */
+    openVikingMemoryControl(): OpenVikingMemoryPort | undefined {
+        let service: Record<string, unknown> | null | undefined
+        try { service = this.ctx.get('openvikingMemory' as never) as Record<string, unknown> | null | undefined } catch { return undefined }
+        if (service === undefined || service === null) return undefined
+        const required = ['getControlSnapshot', 'checkHealthNow', 'triggerDrainNow', 'syncOwnerProfile'] as const
+        if (!required.every(name => typeof service[name] === 'function')) return undefined
+        return service as unknown as OpenVikingMemoryPort
+    }
+
+    /** T06/D5: after an OV profile sync, rotate only the live Brain generation so `profileDelivered` is re-evaluated. */
+    private refreshOwnerBrainGeneration(ownerId: string): void {
+        if (ownerId === '') return
+        const logical = `brain:private:${ownerId}`
+        if (!this.roleGenerations.has(logical) && !this.roleScopes.has(logical)) return
+        try { this.bumpRoleGeneration(logical, 'owner-profile-synced') }
+        catch (error) { this.ctx.logger.warn('dsh-superagent: Brain generation refresh after profile sync failed: %s', String(error)) }
+    }
 
     /** R5 §7.3: status of the test-directory Source (undefined when that kind is not installed). */
     setEnvironmentStatusSource(read: () => Omit<EnvironmentRuleView, 'kind'> | undefined): void { this.environmentStatusSource = read }

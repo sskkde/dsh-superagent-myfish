@@ -124,6 +124,8 @@ interface RoleRecord {
     handle: RoleHandle
     /** Mutable only between serialized outer role turns; the callback reads this fixed prompt projection per assembly. */
     basePin: { text: string }
+    /** T06: the owner-confirmed `onboarding-profile` section, refreshed on every open (never generation-locked). */
+    profilePin: { text: string }
     personaPin: { revision: string; text: string; sourceValid: boolean }
     diaryPin: { text: string }
     expressionPin: { text: string }
@@ -151,6 +153,13 @@ function roleKey(input: RoleOpenInput): string {
 
 function personaBehaviorText(snapshot: RoleSnapshot): string {
     return snapshot.sections.find((section) => section.id === 'persona-behavior')?.text ?? ''
+}
+
+/** T06: the owner-confirmed onboarding profile projection; an all-empty profile keeps the legacy base prompt unchanged. */
+function onboardingProfilePin(snapshot: RoleSnapshot, role: RoleName): string {
+    if (role === 'worker') return ''
+    const text = snapshot.sections.find((section) => section.id === 'onboarding-profile')?.text ?? ''
+    return /(?:^|\n)-\s*（尚未填写）\s*$/u.test(text) ? '' : text
 }
 
 export function isRolePromptMaterialManifest(value: unknown): value is RolePromptMaterialManifest {
@@ -266,6 +275,9 @@ export class RoleSessions {
             this.#persistPromptMaterialManifest(existing.handle.agentSessionId, fingerprints)
             existing.promptMaterialFingerprints = [...fingerprints]
             existing.basePin.text = snapshot.sections.find((section) => section.id === 'identity')?.text ?? ''
+            // T06: the onboarding profile is intentionally NOT generation-locked like diary/expression: a profile edit
+            // must be visible in the very next assembled prompt of the same physical Session.
+            existing.profilePin.text = onboardingProfilePin(snapshot, input.role)
             // Dialogue diary/expression prompt text is frozen for this generation to preserve system/message prefixes.
             // Fingerprints above still accumulate new material so later withdrawal checks remain generation-fatal.
             existing.personaPin.revision = snapshot.personaRevision
@@ -353,6 +365,16 @@ export class RoleSessions {
     current(key: string): RoleHandle | undefined {
         const handle = this.#records.get(key)?.handle
         return handle && !handle.fenced ? handle : undefined
+    }
+
+    /** The live Agent session id of one logical role session (used as the DSH session binding for OV profile sync). */
+    agentSessionIdOf(logicalSessionId: string): string | undefined {
+        for (const [key, record] of this.#records) {
+            let owner: unknown
+            try { owner = (JSON.parse(key) as unknown[])[0] } catch { continue }
+            if (owner === logicalSessionId && !record.handle.fenced) return record.handle.agentSessionId
+        }
+        return undefined
     }
 
     fence(key: string, reason: string): void {
@@ -445,6 +467,9 @@ export class RoleSessions {
         const profile = this.#host.profile({ role: input.role, purpose: input.purpose, taskRef: input.taskRef, turn: input.turn })
         const disposers: (() => void)[] = []
         const basePin = { text: snapshot.sections.find((section) => section.id === 'identity')?.text ?? '' }
+        // T06/D4: the onboarding profile is a high-priority section right after the identity anchor for Brain and
+        // Dialogue; Worker sessions never receive the owner's private profile.
+        const profilePin = { text: onboardingProfilePin(snapshot, input.role) }
         const personaPin = { revision: snapshot.personaRevision, text: sourceValid ? personaBehaviorText(snapshot) : '', sourceValid }
         const diaryPin = { text: sectionText(snapshot, 'diary', (snapshot.diary ?? []).map(entry => entry.text)) }
         const expressionPin = { text: sectionText(snapshot, 'expression-samples', (snapshot.expressionSamples ?? []).map(sample => sample.text)) }
@@ -467,7 +492,7 @@ export class RoleSessions {
             if (this.#fenced.has(key)) throw new Error('ROLE_SESSION_FENCED')
             const diary = input.role === 'dialogue' ? refreshPromptProjection('diary') : ''
             const expression = input.role === 'dialogue' ? refreshPromptProjection('expression-samples') : ''
-            return [basePin.text, personaPin.text, diary, expression].filter((text) => text.length > 0).join('\n\n')
+            return [basePin.text, profilePin.text, personaPin.text, diary, expression].filter((text) => text.length > 0).join('\n\n')
         }
         let setupReady = false
         let agentCtxRef: RoleAgentContext | undefined
@@ -529,7 +554,7 @@ export class RoleSessions {
                 agentSessionId,
                 fenced: false,
             })
-            this.#records.set(key, { handle, basePin, personaPin, diaryPin, expressionPin,
+            this.#records.set(key, { handle, basePin, profilePin, personaPin, diaryPin, expressionPin,
                 promptMaterialFingerprints: [...materialFingerprints],
                 ...(created.dispose ? { disposeAgent: created.dispose } : {}), disposers,
                 ...(agentCtxRef === undefined ? {} : { agentCtx: agentCtxRef }),
