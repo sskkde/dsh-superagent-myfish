@@ -127,6 +127,7 @@ function serve(runtime: Partial<Record<keyof HttpHost, unknown>>,
   registerHttp(ctx as never, {
     ready: options.ready ?? Promise.resolve(),
     managementOwnerId: options.managementOwnerId ?? (() => '10001'),
+    managementEpoch: () => 7,
     store: { settings: () => ({ paused: false }), tickets: { open: () => [] } },
     ...runtime,
   } as unknown as HttpHost)
