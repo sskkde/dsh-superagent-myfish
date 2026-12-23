@@ -1,8 +1,8 @@
 name: verify
 
-# Typecheck, the currently green targeted tests, build and the deployable tarball.
-# The full suite still has 18 known baseline failures; this workflow only runs the
-# six spec files that are green as of 2026-12-08 (58 cases).
+# Typecheck, the targeted green tests, build and the deployable tarball.
+# The full suite still has known baseline failures; this workflow only runs the
+# spec files listed under Targeted tests (all green in CI).
 
 on:
   push:
@@ -150,7 +150,11 @@ jobs:
             tests/http-executor-bundles.spec.ts \
             tests/brain-pending-recovery.spec.ts \
             tests/context-hygiene-rotation.spec.ts \
-            tests/worker-bundles-e2e.spec.ts
+            tests/worker-bundles-e2e.spec.ts \
+            tests/onboarding-state-machine.spec.ts \
+            tests/http-unified-console.spec.ts \
+            tests/onboarding-runtime.spec.ts \
+            tests/console-routes-and-ui.spec.ts
 
       - name: Build
         run: pnpm build

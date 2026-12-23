@@ -1,4 +1,8 @@
-/** Browser plugin entry point registering the sidebar icon, main management panel, and Plugin Manager config view. */
+/**
+ * Browser plugin entry point registering the sidebar icon, main management panel, and Plugin Manager config view.
+ * The panel heading is branded "MyFish 控制台" / "MyFish Console" through the localized `title` key, while the
+ * sidebar entry stays "MyFish" through `panel`; PANEL_ID and ENTRY remain unchanged for saved layout routes.
+ */
 import { useCallback, useEffect, useRef } from 'react'
 import type { Context } from '@deepseek-ai/cordis'
 import type { MainPanelId } from '@deepseek-ai/dsh-client-ui-layout/client'

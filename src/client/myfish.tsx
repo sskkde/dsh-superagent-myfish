@@ -1,11 +1,13 @@
-/** R5 §7.1: the MyFish owner page — bounded, audience-checked state only; no memory bodies, no file downloads. */
-import { useState, type ReactNode } from 'react'
-import type { DiaryPage, EnvironmentRuleView, PersonaPage, StatusPage } from '../app/views/myfish.ts'
-import type { ForgetProgressView, SamplesAdminView } from 'dsh-my-fish'
-import { Button, Tag } from './controls.tsx'
+/** Profile & persona page: the onboarding wizard/profile form plus the bounded MyFish owner state. */
+import { useEffect, useState, type ReactNode } from 'react'
+import type { BaseProfileFieldKey, ForgetProgressView, OnboardingStatus, SamplesAdminView } from 'dsh-my-fish'
+import type { DiaryPage, EnvironmentRuleView, PersonaPage, ProfilePage, StatusPage } from '../app/views/myfish.ts'
+import { Button, Input, Tag } from './controls.tsx'
 import { usePoll } from './api.ts'
 import { useAction, usePanel } from './provider.tsx'
 import { errorText, when } from './text.ts'
+import { ConfirmButton, Hint, LoadState } from './widgets.tsx'
+import type { DshSuperagentKey } from './locales.ts'
 
 interface PageData {
   status: StatusPage
@@ -16,12 +18,112 @@ interface PageData {
   environment: EnvironmentRuleView
 }
 
+/** Count a field budget in Unicode code points, matching the host's own validation unit. */
+export function fieldBudget(value: string, maxLength: number): { used: number; max: number; remaining: number } {
+  const used = [...value].length
+  return { used, max: maxLength, remaining: Math.max(0, maxLength - used) }
+}
+
+/** Turn the server's ordered field view into an editable draft covering every whitelisted profile key. */
+export function profileDraft(page: ProfilePage): Record<BaseProfileFieldKey, string> {
+  return Object.fromEntries(page.fields.map(field => [field.key, field.value])) as Record<BaseProfileFieldKey, string>
+}
+
 function Card({ title, hint, children }: { title: string; hint?: string; children: ReactNode }) {
   return <section className="dt-card">
     <div className="dt-card-head"><div className="dt-row-main"><div className="dt-row-title"><span className="dt-card-title">{title}</span></div></div></div>
     {hint && <p className="dt-hint">{hint}</p>}
     {children}
   </section>
+}
+
+function ProfileSummary({ page }: { page: ProfilePage }) {
+  const { t } = usePanel()
+  const record = page.profile
+  const status = t(`profile.status.${record.status}` as DshSuperagentKey)
+  return <Card title={t('profile.summary')} hint={t('profile.summaryHint')}>
+    <dl className="dt-values">
+      <div style={{ display: 'contents' }}><dt>{t('profile.status')}</dt><dd><Tag tone={record.status === 'completed' ? 'success'
+        : record.status === 'skipped' ? 'warning' : 'outline'}>{status}</Tag></dd></div>
+      <div style={{ display: 'contents' }}><dt>{t('profile.revision')}</dt><dd>{record.revision}</dd></div>
+      <div style={{ display: 'contents' }}><dt>{t('profile.updatedAt')}</dt><dd>{when(record.updatedAt, t('lang'))}</dd></div>
+      <div style={{ display: 'contents' }}><dt>{t('profile.updatedBy')}</dt><dd>{t(
+        `profile.updatedBy.${record.updatedBy}` as DshSuperagentKey)}</dd></div>
+      <div style={{ display: 'contents' }}><dt>{t('profile.ovSync')}</dt><dd>{t(
+        `profile.ovSync.${record.ovSync.state}` as DshSuperagentKey)}{record.ovSync.detail ? ` · ${record.ovSync.detail}` : ''}</dd></div>
+      <div style={{ display: 'contents' }}><dt>{t('profile.avatar')}</dt><dd>{t('profile.avatarUnavailable')}</dd></div>
+    </dl>
+  </Card>
+}
+
+function ProfileField({ field, value, disabled, onChange }: {
+  field: ProfilePage['fields'][number]; value: string; disabled: boolean; onChange: (key: BaseProfileFieldKey, value: string) => void
+}) {
+  const { t } = usePanel()
+  const budget = fieldBudget(value, field.maxLength)
+  const id = `profile-field-${field.key}`
+  return <div className="dt-field">
+    <span className="dt-field-head"><label htmlFor={id}>{t(`profile.field.${field.key}` as DshSuperagentKey)}</label>
+      <span className="dt-count">{budget.used}/{field.maxLength}</span></span>
+    {field.maxLength > 60
+      ? <textarea id={id} className="dt-textarea" rows={3} maxLength={field.maxLength} value={value} disabled={disabled}
+          onChange={event => onChange(field.key, event.target.value)} />
+      : <Input id={id} maxLength={field.maxLength} value={value} disabled={disabled}
+          onChange={event => onChange(field.key, event.target.value)} />}
+  </div>
+}
+
+function ProfileEditor({ page, onChanged }: { page: ProfilePage; onChanged: () => Promise<unknown> }) {
+  const { t, call, notify } = usePanel()
+  const [draft, setDraft] = useState(() => profileDraft(page))
+  const [busy, setBusy] = useState(false)
+  useEffect(() => { setDraft(profileDraft(page)) }, [page.profile.revision])
+  const set = (key: BaseProfileFieldKey, value: string) => setDraft(current => ({ ...current, [key]: value }))
+  const missing = page.requiredFields.filter(key => (draft[key] ?? '').trim() === '')
+  const save = async (status?: OnboardingStatus) => {
+    setBusy(true)
+    try {
+      const body = { fields: draft, expectedRevision: page.profile.revision, ...(status === undefined ? {} : { status }) }
+      const result = await call('PUT myfish/profile', { body })
+      if (!result.ok) { notify(t('profile.saveFailed', { code: result.code ?? 'unknown' })); return }
+      notify(status === 'completed' ? t('profile.completed') : t('profile.saved'))
+      await onChanged()
+    } catch (failure) { notify(errorText(failure)) } finally { setBusy(false) }
+  }
+  const retry = useAction(() => call('POST myfish/profile/retry-ov-sync'), { reload: onChanged })
+  const restart = async () => {
+    try {
+      const result = await call('POST myfish/profile/restart-onboarding')
+      if (!result.ok) { notify(t('profile.saveFailed', { code: result.code ?? 'unknown' })); return }
+      notify(t('profile.restartStarted'))
+      await onChanged()
+    } catch (failure) { notify(errorText(failure)) }
+  }
+  return <Card title={t('profile.editor')} hint={t('profile.editorHint')}>
+    {page.fields.map(field => <ProfileField key={field.key} field={field} value={draft[field.key] ?? ''} disabled={busy} onChange={set} />)}
+    {missing.length > 0 && page.profile.status !== 'completed' && <Hint>{t('profile.missingRequired', {
+      fields: missing.map(key => t(`profile.field.${key}` as DshSuperagentKey)).join(t('listSeparator')) })}</Hint>}
+    <div className="dt-row-buttons">
+      <Button variant="primary" disabled={busy} onClick={() => { void save() }}>{t('profile.save')}</Button>
+      {page.profile.status !== 'completed' && <Button variant="outline" disabled={busy || missing.length > 0}
+        onClick={() => { void save('completed') }}>{t('profile.complete')}</Button>}
+      <Button variant="ghost" disabled={retry.busy} onClick={() => { void retry.run() }}>{t('profile.retrySync')}</Button>
+      <ConfirmButton variant="outline" icon="refresh" label={t('profile.restart')} title={t('profile.restart')}
+        message={t('profile.restartConfirm')} onConfirm={restart} />
+    </div>
+  </Card>
+}
+
+function WizardCard({ page }: { page: ProfilePage }) {
+  const { t } = usePanel()
+  const keys = page.fields.map(field => field.key)
+  const missing = page.requiredFields.filter(key => page.fields.find(field => field.key === key)?.value.trim() === '')
+  return <Card title={t('profile.wizard')} hint={t('profile.wizardHint')}>
+    <ol className="dt-values">{keys.map(key => <li key={key}>{t(`profile.field.${key}` as DshSuperagentKey)}</li>)}</ol>
+    <p className="dt-hint">{t('profile.requiredHint')}</p>
+    {missing.length > 0 && <p className="dt-error">{t('profile.missingRequired', {
+      fields: missing.map(key => t(`profile.field.${key}` as DshSuperagentKey)).join(t('listSeparator')) })}</p>}
+  </Card>
 }
 
 function StatusCard({ data }: { data: StatusPage }) {
@@ -133,6 +235,8 @@ function EnvironmentCard({ data }: { data: EnvironmentRuleView }) {
 export function MyFishPage() {
   const { t, call } = usePanel()
   const [diaryLimit, setDiaryLimit] = useState(50)
+  const profile = usePoll(() => call('GET myfish/profile'), [call])
+  const profilePage = profile.data
   const { data, error, reload } = usePoll<PageData>(async () => {
     const [status, persona, samples, diary, forget, environment] = await Promise.all([
       call('GET myfish/status'),
@@ -147,7 +251,12 @@ export function MyFishPage() {
   if (error) return <p className="dt-error" role="alert">{errorText(error)}</p>
   if (!data) return <p className="dt-hint">{t('loading')}</p>
   return <div className="dt-form">
-    <p className="dt-hint">{t('myfish.intro')}</p>
+    <p className="dt-hint">{t('profile.intro')}</p>
+    {profile.error ? <LoadState error={profile.error} loading={false} /> : profilePage ? <>
+      {profilePage.profile.status !== 'completed' && <WizardCard page={profilePage} />}
+      <ProfileSummary page={profilePage} />
+      <ProfileEditor page={profilePage} onChanged={profile.reload} />
+    </> : <p className="dt-hint">{t('loading')}</p>}
     <StatusCard data={data.status} />
     <PersonaCard data={data.persona} />
     <DiaryCard data={data.diary} />
