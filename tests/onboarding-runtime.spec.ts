@@ -171,6 +171,49 @@ describe('QQ first-run onboarding', () => {
     expect(h.runtime.store.get(KV.onboarding.session(OWNER))).toMatchObject({ stage: 'paused_for_task' })
   })
 
+  it('resumes the guide on the next answer once no task is live, and lets the answer count immediately', async () => {
+    const { h } = await boot()
+    const qq = channelHarness(h)
+    await qq.channel.handler(inbound('你好'), { session_id: qq.sessionId })
+    await qq.channel.handler(inbound('帮我修复一下登录页的报错'), { session_id: qq.sessionId })
+    expect(h.runtime.store.get(KV.onboarding.session(OWNER))).toMatchObject({ stage: 'paused_for_task' })
+
+    const resumed = await qq.channel.handler(inbound('叫我小明，你叫小鱼'), { session_id: qq.sessionId })
+    expect(resumed.status).toBe('accepted')
+    expect(qq.sends.at(-1)!.text).toContain('复述')
+    expect(h.runtime.store.get(KV.onboarding.session(OWNER))).toMatchObject({
+      stage: 'awaiting_confirm', draft: { aiName: '小鱼', ownerAddress: '小明' },
+    })
+    // Only the work instruction reached the ordinary route; the resume answer never became a Brain turn.
+    expect(qq.received).toHaveLength(1)
+  })
+
+  it('keeps the guide paused while a task is live, and accepts an explicit skip while paused', async () => {
+    const { h, core } = await boot()
+    const qq = channelHarness(h)
+    await qq.channel.handler(inbound('你好'), { session_id: qq.sessionId })
+    await qq.channel.handler(inbound('帮我修复一下登录页的报错'), { session_id: qq.sessionId })
+    h.runtime.store.tickets.save({
+      id: 'live-task-1', title: 'Live task', decisionId: 'decision-1',
+      mandate: { strength: 'explicit', policyVersion: 'v1', basis: { via: 'listed' }, actor: { source: 'qq', id: OWNER }, scope: 'private' },
+      channels: [], assignments: [], inputs: [], undelivered: [], createdAt: '2026-01-01T00:00:00.000Z',
+      updatedAt: '2026-01-01T00:00:00.000Z', origin: { triggerId: 'trigger-1', triggerIds: ['trigger-1'] }, ledgerRevision: 1,
+    } as never)
+    const sendsBefore = qq.sends.length
+    const followUp = await qq.channel.handler(inbound('继续处理'), { session_id: qq.sessionId })
+    expect(followUp.status).toBe('accepted')
+    expect(qq.sends).toHaveLength(sendsBefore)
+    expect(qq.received).toHaveLength(2)
+    expect(h.runtime.store.get(KV.onboarding.session(OWNER))).toMatchObject({ stage: 'paused_for_task' })
+
+    const skipped = await qq.channel.handler(inbound('跳过吧'), { session_id: qq.sessionId })
+    expect(skipped.status).toBe('accepted')
+    expect(qq.sends.at(-1)!.text).toContain('跳过')
+    expect((await core.admin.profile()).status).toBe('skipped')
+    expect(h.runtime.store.get(KV.onboarding.session(OWNER))).toBeUndefined()
+    expect(qq.received).toHaveLength(2)
+  })
+
   it('ends immediately and durably when the owner says skip', async () => {
     const { h, core } = await boot()
     const qq = channelHarness(h)
@@ -265,6 +308,26 @@ describe('daily owner-private two-step profile edits', () => {
     expect(qq.received).toHaveLength(1)
     expect(h.runtime.store.get(KV.onboarding.pendingEdit(OWNER))).toBeUndefined()
     expect((await core.admin.profile()).fields.aiName).toBe('my-fish')
+  })
+
+  it('keeps the pending proposal when the profile write fails, so confirmation can retry', async () => {
+    const { h, core } = await completedRuntime()
+    const qq = channelHarness(h)
+    await qq.channel.handler(inbound('以后改叫你小鱼'), { session_id: qq.sessionId })
+    const save = vi.spyOn(core.profileWrite!, 'save').mockRejectedValueOnce(new Error('disk full'))
+
+    const failed = await qq.channel.handler(inbound('确认'), { session_id: qq.sessionId })
+    expect(failed.status).toBe('accepted')
+    expect(qq.sends.at(-1)!.text).toContain('失败')
+    expect(h.runtime.store.get(KV.onboarding.pendingEdit(OWNER))).toBeDefined()
+    expect((await core.admin.profile()).fields.aiName).toBe('my-fish')
+
+    const retried = await qq.channel.handler(inbound('确认'), { session_id: qq.sessionId })
+    expect(retried.status).toBe('accepted')
+    expect(qq.sends.at(-1)!.text).toContain('已更新')
+    expect((await core.admin.profile()).fields.aiName).toBe('小鱼')
+    expect(h.runtime.store.get(KV.onboarding.pendingEdit(OWNER))).toBeUndefined()
+    save.mockRestore()
   })
 })
 

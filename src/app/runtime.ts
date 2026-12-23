@@ -36,8 +36,9 @@ import { MasterAssessor } from './assessment.ts'
 import { adjustBrainDecision, environmentReportText, ENVIRONMENT_QUEUE_TEXT, shouldDeliverReportAsText } from './intent.ts'
 import { KV, type BrainReplyProjectionEntry, type BrainReplyProjectionRow, type PendingTriggerRecord, type ToolApprovalRequestRecord } from '../kv.ts'
 import {
-    advanceOnboarding, beginOnboarding, detectProfileEditIntent, extractProfileFields, isOwnerPrivateActor, isWorkInstruction,
-    resolvePendingProfileEdit, type OwnerActorContext,
+    advanceOnboarding, beginOnboarding, buildOnboardingSkippedReply, detectProfileEditIntent, extractProfileFields,
+    isOwnerPrivateActor, isSkipReply, isWorkInstruction, resolvePendingProfileEdit, resumeOnboarding,
+    type OnboardingSessionRecord, type OnboardingStep, type OwnerActorContext,
 } from '../router/onboarding.ts'
 import { Store } from './store.ts'
 import { evalsHealth } from './views/overview.ts'
@@ -580,9 +581,11 @@ export class OnboardingRuntime implements QqOnboardingIntake {
         if (pending !== undefined) {
             const resolution = resolvePendingProfileEdit({ context, proposal: pending, text: input.text, at })
             if (resolution.kind === 'confirmed') {
-                this.#deps.store.delete(KV.onboarding.pendingEdit(ownerId))
                 const updated = await this.#applyFields(port, ownerId, resolution.fields, 'qq_confirmed_edit')
-                return { reply: updated === undefined ? ONBOARDING_SAVE_FAILED : resolution.reply }
+                // Keep the proposal pending when the write failed so the owner can confirm again instead of losing the edit.
+                if (updated === undefined) return { reply: ONBOARDING_SAVE_FAILED }
+                this.#deps.store.delete(KV.onboarding.pendingEdit(ownerId))
+                return { reply: resolution.reply }
             }
             if (resolution.kind === 'cancelled') {
                 this.#deps.store.delete(KV.onboarding.pendingEdit(ownerId))
@@ -601,33 +604,23 @@ export class OnboardingRuntime implements QqOnboardingIntake {
         // 2) An active onboarding session consumes every ordinary owner-private turn.
         const session = this.#deps.store.get(KV.onboarding.session(ownerId))
         if (session !== undefined) {
-            const step = advanceOnboarding({ context, session, text: input.text, at })
-            if (step.kind === 'reply') {
-                this.#deps.store.set(KV.onboarding.session(ownerId), step.session)
-                return { reply: step.reply }
-            }
-            if (step.kind === 'paused_for_task') {
-                // A formal work instruction pauses the guide and falls through to the ordinary Brain route.
-                this.#deps.store.set(KV.onboarding.session(ownerId), step.session)
-                return undefined
-            }
-            if (step.kind === 'completed') {
-                const updated = await this.#complete(port, ownerId, step.fields)
-                if (updated === undefined) {
-                    // Keep the awaiting_confirm session so the owner can say "确认" again after a transient write failure.
-                    this.#deps.store.set(KV.onboarding.session(ownerId), session)
-                    return { reply: ONBOARDING_SAVE_FAILED }
+            if (session.stage === 'paused_for_task') {
+                // A formal task keeps the guide paused and the message goes to the ordinary Brain route.
+                if (isWorkInstruction(input.text)) return undefined
+                if (isSkipReply(input.text)) {
+                    return this.#applyStep(port, ownerId, session, { kind: 'skipped', reply: buildOnboardingSkippedReply() })
                 }
-                this.#deps.store.delete(KV.onboarding.session(ownerId))
-                return { reply: step.reply }
+                // The guide resumes only once no task is live; otherwise a task follow-up would be hijacked.
+                if (this.#hasLiveTicket()) return undefined
+                const resumed = resumeOnboarding({ context, session, at })
+                if (resumed.kind !== 'reply') return undefined
+                this.#deps.store.set(KV.onboarding.session(ownerId), resumed.session)
+                // A message that already carries profile fields is a real answer, not just "continue".
+                if (extractProfileFields(input.text).keys.length === 0) return { reply: resumed.reply }
+                return this.#applyStep(port, ownerId, resumed.session,
+                    advanceOnboarding({ context, session: resumed.session, text: input.text, at }))
             }
-            if (step.kind === 'skipped') {
-                this.#deps.store.delete(KV.onboarding.session(ownerId))
-                await this.#setStatus(port, 'skipped', 'qq_onboarding')
-                return { reply: step.reply }
-            }
-            // `ignored` (paused) or `refused`: hand the turn back without inventing a reply.
-            return undefined
+            return this.#applyStep(port, ownerId, session, advanceOnboarding({ context, session, text: input.text, at }))
         }
 
         // 3) First owner-private contact on an uninitialized instance: legacy exemption vs. true empty instance.
@@ -650,6 +643,41 @@ export class OnboardingRuntime implements QqOnboardingIntake {
             return { reply: detection.reply }
         }
         return undefined
+    }
+
+    /** Persist and fan out one policy step; the caller owns the fallback session for a failed completion write. */
+    async #applyStep(port: MyFishOwnerPort, ownerId: string, session: OnboardingSessionRecord, step: OnboardingStep): Promise<QqOnboardingDispatch | undefined> {
+        if (step.kind === 'reply') {
+            this.#deps.store.set(KV.onboarding.session(ownerId), step.session)
+            return { reply: step.reply }
+        }
+        if (step.kind === 'paused_for_task') {
+            this.#deps.store.set(KV.onboarding.session(ownerId), step.session)
+            return undefined
+        }
+        if (step.kind === 'completed') {
+            const updated = await this.#complete(port, ownerId, step.fields)
+            if (updated === undefined) {
+                // Keep the awaiting_confirm session so the owner can confirm again after a transient write failure.
+                this.#deps.store.set(KV.onboarding.session(ownerId), session)
+                return { reply: ONBOARDING_SAVE_FAILED }
+            }
+            this.#deps.store.delete(KV.onboarding.session(ownerId))
+            return { reply: step.reply }
+        }
+        if (step.kind === 'skipped') {
+            const updated = await this.#setStatus(port, 'skipped', 'qq_onboarding')
+            if (updated === undefined) return { reply: ONBOARDING_SAVE_FAILED }
+            this.#deps.store.delete(KV.onboarding.session(ownerId))
+            return { reply: step.reply }
+        }
+        // `ignored` (already paused) or `refused` (gate): hand the turn back without inventing a reply.
+        return undefined
+    }
+
+    /** True while any task is live; a paused guide must not hijack a task's follow-up traffic. */
+    #hasLiveTicket(): boolean {
+        try { return this.#deps.store.tickets.open().length > 0 } catch { return true }
     }
 
     /** HTTP `syncOwnerProfile` port: sync the currently bound owner's profile fields with the live DSH session id. */
