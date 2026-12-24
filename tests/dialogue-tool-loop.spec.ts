@@ -138,7 +138,8 @@ describe('Dialogue tool loop through the host executor (D1/D2/D4/D8)', () => {
     expect(results.every(result => result.ok === true)).toBe(true)
     expect(await h.runTool(sessionId, 'finish_turn', { mode: 'done' })).toMatchObject({ ok: true, bubbles: 2 })
     agent.status = 'idle'
-    await h.runtime.idle()
+    await h.runtime.pump()
+    await h.runtime.sendReplies()
 
     await waitFor(() => h.runtime.store.receipts.get(`dialogue:${trigger.id}:b0`)?.status === 'sent'
       && h.runtime.store.receipts.get(`dialogue:${trigger.id}:b1`)?.status === 'sent')
@@ -165,7 +166,8 @@ describe('Dialogue tool loop through the host executor (D1/D2/D4/D8)', () => {
     expect(await h.runTool(sessionId, 'send_bubble', { text: '单条回复。', pause_ms: 0 })).toMatchObject({ ok: true })
     expect(await h.runTool(sessionId, 'finish_turn', { mode: 'done' })).toMatchObject({ ok: true, bubbles: 1 })
     agent.status = 'idle'
-    await h.runtime.idle()
+    await h.runtime.pump()
+    await h.runtime.sendReplies()
 
     await waitFor(() => h.runtime.store.receipts.get(`dialogue:${trigger.id}:b0`)?.status === 'sent'
       && (h.runtime.store.get(`myfish:capture:sent:assistant-single-bubble`) as { intent_ids?: readonly string[] } | undefined)?.intent_ids?.length === 1)
@@ -189,7 +191,8 @@ describe('Dialogue tool loop through the host executor (D1/D2/D4/D8)', () => {
     expect(third.ok).toBe(false)
     expect(['BUBBLE_LIMIT', 'TURN_CONCLUDED']).toContain(third.code)
     agent.status = 'idle'
-    await h.runtime.idle()
+    await h.runtime.pump()
+    await h.runtime.sendReplies()
     await waitFor(() => h.runtime.store.receipts.get(`dialogue:${trigger.id}:b1`)?.status === 'sent')
     expect(h.runtime.store.receipts.get(`dialogue:${trigger.id}:b2`)).toBeUndefined()
   })
@@ -207,7 +210,8 @@ describe('Dialogue tool loop through the host executor (D1/D2/D4/D8)', () => {
     expect(fifth.ok).toBe(false)
     expect(['BUBBLE_LIMIT', 'TURN_CONCLUDED']).toContain(fifth.code)
     agent.status = 'idle'
-    await h.runtime.idle()
+    await h.runtime.pump()
+    await h.runtime.sendReplies()
     await waitFor(() => h.runtime.store.receipts.get(`dialogue:${trigger.id}:b3`)?.status === 'sent')
     expect(h.runtime.store.receipts.get(`dialogue:${trigger.id}:b4`)).toBeUndefined()
   })
@@ -228,7 +232,8 @@ describe('Dialogue tool loop through the host executor (D1/D2/D4/D8)', () => {
     expect((await h.runTool(sessionId, 'send_bubble', { text: '审批已通过。', pause_ms: 0 })).ok).toBe(true)
     expect((await h.runTool(sessionId, 'send_bubble', { text: '第二条', pause_ms: 0 })).ok).toBe(false)
     agent.status = 'idle'
-    await h.runtime.idle()
+    await h.runtime.pump()
+    await h.runtime.sendReplies()
     await waitFor(() => h.runtime.store.receipts.get(`${receiptId}:b0`)?.status === 'sent')
     expect(h.runtime.store.receipts.get(`${receiptId}:b1`)).toBeUndefined()
   })
@@ -381,11 +386,13 @@ describe('bare-text fallback and one-click rollback (D7/D9)', () => {
     await waitFor(() => deliveries.some(call => call.sessionId === sessionId && call.text.includes('你好')))
     agent.session.append('assistant/message', { message: { id: 'assistant-bare-1', content: [{ type: 'text', text: '第一次裸文本。' }] } })
     agent.status = 'idle'
-    await h.runtime.idle()
+    await h.runtime.pump()
+    await h.runtime.sendReplies()
     await waitFor(() => h.deliveries.mock.calls.some(([call]) => call.sessionId === sessionId && call.text.includes('你刚才直接输出了文本')))
     agent.session.append('assistant/message', { message: { id: 'assistant-bare-2', content: [{ type: 'text', text: '第二次裸文本。' }] } })
     agent.status = 'idle'
-    await h.runtime.idle()
+    await h.runtime.pump()
+    await h.runtime.sendReplies()
     await waitFor(() => h.runtime.store.receipts.get(`dialogue:${trigger.id}:b0`)?.status === 'sent')
     expect(h.runtime.store.receipts.get(`dialogue:${trigger.id}:b0`)?.text).toBe('第二次裸文本。')
     const traces = h.runtime.store.keys('myfish:router:trace:').map(storeKey => h.runtime.store.get<Record<string, unknown>>(storeKey))
@@ -404,7 +411,8 @@ describe('bare-text fallback and one-click rollback (D7/D9)', () => {
     await waitFor(() => h.deliveries.mock.calls.some(([call]) => call.sessionId === sessionId && call.text.includes('回退')))
     agent.session.append('assistant/message', { message: { id: 'assistant-legacy', content: [{ type: 'text', text: '旧路径回复。' }] } })
     agent.status = 'idle'
-    await h.runtime.idle()
+    await h.runtime.pump()
+    await h.runtime.sendReplies()
     await waitFor(() => h.runtime.store.receipts.get(`dialogue:${trigger.id}`)?.status === 'sent')
     expect(h.runtime.store.receipts.get(`dialogue:${trigger.id}`)?.text).toBe('旧路径回复。')
     expect(h.runtime.store.receipts.get(`dialogue:${trigger.id}:b0`)).toBeUndefined()
@@ -425,7 +433,8 @@ describe('E03 revocation fence (D4/D8)', () => {
     expect(h.runtime.store.receipts.get(`dialogue:${trigger.id}:b0`)).toBeUndefined()
     h.runtime.admission.allow(scope)
     agent.status = 'idle'
-    await h.runtime.idle()
+    await h.runtime.pump()
+    await h.runtime.sendReplies()
     await waitFor(() => h.runtime.store.receipts.get(`dialogue:${trigger.id}:b0`) === undefined)
   })
 })
