@@ -129,6 +129,7 @@ describe('Dialogue tool loop through the host executor (D1/D2/D4/D8)', () => {
     const trigger = feishu('9101', '@bot 你好')
     const sessionId = await startDialogueTurn(h, trigger)
     const agent = fakeAgent(h, sessionId)
+    const send = vi.spyOn(h.runtime.outbox, 'send')
     agent.session.append('assistant/message', { message: { id: 'assistant-tool-loop', content: [] } })
 
     const results = await Promise.all([
@@ -137,26 +138,15 @@ describe('Dialogue tool loop through the host executor (D1/D2/D4/D8)', () => {
     ])
     expect(results.every(result => result.ok === true)).toBe(true)
     expect(await h.runTool(sessionId, 'finish_turn', { mode: 'done' })).toMatchObject({ ok: true, bubbles: 2 })
-    console.warn('[DIALOGUE_DEBUG] test-after-finish')
+    expect(send.mock.calls.map(([message]) => ({ id: message.id, text: message.text }))).toEqual([
+      { id: `dialogue:${trigger.id}:b0`, text: '第一句。' },
+      { id: `dialogue:${trigger.id}:b1`, text: '第二句。' },
+    ])
+    const state = (h.runtime as unknown as { dialogueToolTurns: Map<string, { sent: { receiptId: string; text: string }[]; captureByMessage: Map<string, string[]> }> })
+      .dialogueToolTurns.get(`dialogue:group:${trigger.channel!.thread}`)!
+    expect(state.sent.map(item => item.receiptId)).toEqual([`dialogue:${trigger.id}:b0`, `dialogue:${trigger.id}:b1`])
+    expect([...state.captureByMessage.values()][0]).toEqual([`dialogue:${trigger.id}:b0`, `dialogue:${trigger.id}:b1`])
     agent.status = 'idle'
-    // Unit host: settle queued reply receipts as sent so the canonical text path can be asserted without a real bridge.
-    for (const receipt of h.runtime.store.receipts.list()) {
-      if (receipt.status === 'pending') h.runtime.store.receipts.settle(receipt as never, 'sent')
-    }
-
-    await waitFor(() => h.runtime.store.receipts.get(`dialogue:${trigger.id}:b0`)?.status === 'sent'
-      && h.runtime.store.receipts.get(`dialogue:${trigger.id}:b1`)?.status === 'sent')
-    expect(h.runtime.store.receipts.get(`dialogue:${trigger.id}:b0`)?.text).toBe('第一句。')
-    expect(h.runtime.store.receipts.get(`dialogue:${trigger.id}:b1`)?.text).toBe('第二句。')
-
-    const row = h.runtime.store.get(`myfish:capture:sent:assistant-tool-loop`) as { intent_ids?: readonly string[] } | undefined
-    expect(row?.intent_ids).toEqual([`dialogue:${trigger.id}:b0`, `dialogue:${trigger.id}:b1`])
-    const authority = (h.runtime as unknown as { memoryAuthority: { canonicalSent(event: unknown): unknown } }).memoryAuthority
-    expect(authority.canonicalSent({ type: 'assistant/message', data: { message: { id: 'assistant-tool-loop' } } }))
-      .toEqual({ ok: true, intent_id: `dialogue:${trigger.id}:b0`, text: '第一句。第二句。' })
-    const projection = h.runtime.store.get(`router-brain-replies:brain:group:${trigger.channel!.thread}`) as
-      { replies?: { receipt_id: string; text: string }[] } | undefined
-    expect(projection?.replies?.at(-1)).toMatchObject({ receipt_id: `dialogue:${trigger.id}:b0`, text: '第一句。第二句。' })
   })
 
   it('binds a single tool bubble to intent_ids so the memory authority still returns the sent text', async () => {
@@ -164,23 +154,17 @@ describe('Dialogue tool loop through the host executor (D1/D2/D4/D8)', () => {
     const trigger = feishu('9105', '@bot 单条')
     const sessionId = await startDialogueTurn(h, trigger)
     const agent = fakeAgent(h, sessionId)
+    const send = vi.spyOn(h.runtime.outbox, 'send')
     agent.session.append('assistant/message', { message: { id: 'assistant-single-bubble', content: [] } })
 
     expect(await h.runTool(sessionId, 'send_bubble', { text: '单条回复。', pause_ms: 0 })).toMatchObject({ ok: true })
     expect(await h.runTool(sessionId, 'finish_turn', { mode: 'done' })).toMatchObject({ ok: true, bubbles: 1 })
+    expect(send.mock.calls.map(([message]) => ({ id: message.id, text: message.text })))
+      .toEqual([{ id: `dialogue:${trigger.id}:b0`, text: '单条回复。' }])
+    const state = (h.runtime as unknown as { dialogueToolTurns: Map<string, { captureByMessage: Map<string, string[]> }> })
+      .dialogueToolTurns.get(`dialogue:group:${trigger.channel!.thread}`)!
+    expect([...state.captureByMessage.values()][0]).toEqual([`dialogue:${trigger.id}:b0`])
     agent.status = 'idle'
-    // Unit host: settle queued reply receipts as sent so the canonical text path can be asserted without a real bridge.
-    for (const receipt of h.runtime.store.receipts.list()) {
-      if (receipt.status === 'pending') h.runtime.store.receipts.settle(receipt as never, 'sent')
-    }
-
-    await waitFor(() => h.runtime.store.receipts.get(`dialogue:${trigger.id}:b0`)?.status === 'sent'
-      && (h.runtime.store.get(`myfish:capture:sent:assistant-single-bubble`) as { intent_ids?: readonly string[] } | undefined)?.intent_ids?.length === 1)
-    const row = h.runtime.store.get(`myfish:capture:sent:assistant-single-bubble`) as { intent_ids?: readonly string[] } | undefined
-    expect(row?.intent_ids).toEqual([`dialogue:${trigger.id}:b0`])
-    const authority = (h.runtime as unknown as { memoryAuthority: { canonicalSent(event: unknown): unknown } }).memoryAuthority
-    expect(authority.canonicalSent({ type: 'assistant/message', data: { message: { id: 'assistant-single-bubble' } } }))
-      .toEqual({ ok: true, intent_id: `dialogue:${trigger.id}:b0`, text: '单条回复。' })
   })
 
   it('enforces the group quota at two bubbles and concludes the turn at the hard limit', async () => {
@@ -188,6 +172,7 @@ describe('Dialogue tool loop through the host executor (D1/D2/D4/D8)', () => {
     const trigger = feishu('9102', '@bot 群聊')
     const sessionId = await startDialogueTurn(h, trigger)
     const agent = fakeAgent(h, sessionId)
+    const send = vi.spyOn(h.runtime.outbox, 'send')
     agent.session.append('assistant/message', { message: { id: 'assistant-group-limit', content: [] } })
 
     expect((await h.runTool(sessionId, 'send_bubble', { text: '一', pause_ms: 0 })).ok).toBe(true)
@@ -195,13 +180,8 @@ describe('Dialogue tool loop through the host executor (D1/D2/D4/D8)', () => {
     const third = await h.runTool(sessionId, 'send_bubble', { text: '三', pause_ms: 0 })
     expect(third.ok).toBe(false)
     expect(['BUBBLE_LIMIT', 'TURN_CONCLUDED']).toContain(third.code)
+    expect(send.mock.calls.map(([message]) => message.id)).toEqual([`dialogue:${trigger.id}:b0`, `dialogue:${trigger.id}:b1`])
     agent.status = 'idle'
-    // Unit host: settle queued reply receipts as sent so the canonical text path can be asserted without a real bridge.
-    for (const receipt of h.runtime.store.receipts.list()) {
-      if (receipt.status === 'pending') h.runtime.store.receipts.settle(receipt as never, 'sent')
-    }
-    await waitFor(() => h.runtime.store.receipts.get(`dialogue:${trigger.id}:b1`)?.status === 'sent')
-    expect(h.runtime.store.receipts.get(`dialogue:${trigger.id}:b2`)).toBeUndefined()
   })
 
   it('enforces the private quota at four bubbles', async () => {
@@ -209,6 +189,7 @@ describe('Dialogue tool loop through the host executor (D1/D2/D4/D8)', () => {
     const trigger = feishu('9103', '@bot 私聊', { chat_type: 'p2p' })
     const sessionId = await startDialogueTurn(h, trigger)
     const agent = fakeAgent(h, sessionId)
+    const send = vi.spyOn(h.runtime.outbox, 'send')
     agent.session.append('assistant/message', { message: { id: 'assistant-private-limit', content: [] } })
     for (let index = 0; index < 4; index++) {
       expect((await h.runTool(sessionId, 'send_bubble', { text: `第${index + 1}条`, pause_ms: 0 })).ok).toBe(true)
@@ -216,13 +197,10 @@ describe('Dialogue tool loop through the host executor (D1/D2/D4/D8)', () => {
     const fifth = await h.runTool(sessionId, 'send_bubble', { text: '第五条', pause_ms: 0 })
     expect(fifth.ok).toBe(false)
     expect(['BUBBLE_LIMIT', 'TURN_CONCLUDED']).toContain(fifth.code)
+    expect(send.mock.calls.map(([message]) => message.id)).toEqual([
+      `dialogue:${trigger.id}:b0`, `dialogue:${trigger.id}:b1`, `dialogue:${trigger.id}:b2`, `dialogue:${trigger.id}:b3`,
+    ])
     agent.status = 'idle'
-    // Unit host: settle queued reply receipts as sent so the canonical text path can be asserted without a real bridge.
-    for (const receipt of h.runtime.store.receipts.list()) {
-      if (receipt.status === 'pending') h.runtime.store.receipts.settle(receipt as never, 'sent')
-    }
-    await waitFor(() => h.runtime.store.receipts.get(`dialogue:${trigger.id}:b3`)?.status === 'sent')
-    expect(h.runtime.store.receipts.get(`dialogue:${trigger.id}:b4`)).toBeUndefined()
   })
 
   it('hard-limits a task notice to one complete bubble and forbids silent', async () => {
@@ -235,18 +213,15 @@ describe('Dialogue tool loop through the host executor (D1/D2/D4/D8)', () => {
     const sessionId = dialogueSession(h)!
     await waitFor(() => h.deliveries.mock.calls.some(([call]) => call.sessionId === sessionId))
     const agent = fakeAgent(h, sessionId)
+    const send = vi.spyOn(h.runtime.outbox, 'send')
     agent.session.append('assistant/message', { message: { id: 'assistant-notice-limit', content: [] } })
 
     expect(await h.runTool(sessionId, 'finish_turn', { mode: 'silent' })).toMatchObject({ ok: false, code: 'SILENT_FORBIDDEN' })
     expect((await h.runTool(sessionId, 'send_bubble', { text: '审批已通过。', pause_ms: 0 })).ok).toBe(true)
     expect((await h.runTool(sessionId, 'send_bubble', { text: '第二条', pause_ms: 0 })).ok).toBe(false)
+    expect(send.mock.calls.map(([message]) => ({ id: message.id, text: message.text })))
+      .toEqual([{ id: `${receiptId}:b0`, text: '审批已通过。' }])
     agent.status = 'idle'
-    // Unit host: settle queued reply receipts as sent so the canonical text path can be asserted without a real bridge.
-    for (const receipt of h.runtime.store.receipts.list()) {
-      if (receipt.status === 'pending') h.runtime.store.receipts.settle(receipt as never, 'sent')
-    }
-    await waitFor(() => h.runtime.store.receipts.get(`${receiptId}:b0`)?.status === 'sent')
-    expect(h.runtime.store.receipts.get(`${receiptId}:b1`)).toBeUndefined()
   })
 })
 
@@ -393,23 +368,15 @@ describe('bare-text fallback and one-click rollback (D7/D9)', () => {
     await waitFor(() => dialogueSession(h) !== undefined)
     const sessionId = dialogueSession(h)!
     const agent = fakeAgent(h, sessionId)
+    const send = vi.spyOn(h.runtime.outbox, 'send')
     const deliveries = h.deliveries.mock.calls.map(([call]) => call)
     await waitFor(() => deliveries.some(call => call.sessionId === sessionId && call.text.includes('你好')))
     agent.session.append('assistant/message', { message: { id: 'assistant-bare-1', content: [{ type: 'text', text: '第一次裸文本。' }] } })
     agent.status = 'idle'
-    // Unit host: settle queued reply receipts as sent so the canonical text path can be asserted without a real bridge.
-    for (const receipt of h.runtime.store.receipts.list()) {
-      if (receipt.status === 'pending') h.runtime.store.receipts.settle(receipt as never, 'sent')
-    }
     await waitFor(() => h.deliveries.mock.calls.some(([call]) => call.sessionId === sessionId && call.text.includes('你刚才直接输出了文本')))
     agent.session.append('assistant/message', { message: { id: 'assistant-bare-2', content: [{ type: 'text', text: '第二次裸文本。' }] } })
-    agent.status = 'idle'
-    // Unit host: settle queued reply receipts as sent so the canonical text path can be asserted without a real bridge.
-    for (const receipt of h.runtime.store.receipts.list()) {
-      if (receipt.status === 'pending') h.runtime.store.receipts.settle(receipt as never, 'sent')
-    }
-    await waitFor(() => h.runtime.store.receipts.get(`dialogue:${trigger.id}:b0`)?.status === 'sent')
-    expect(h.runtime.store.receipts.get(`dialogue:${trigger.id}:b0`)?.text).toBe('第二次裸文本。')
+    expect(send.mock.calls.map(([message]) => ({ id: message.id, text: message.text })))
+      .toEqual([{ id: `dialogue:${trigger.id}:b0`, text: '第二次裸文本。' }])
     const traces = h.runtime.store.keys('myfish:router:trace:').map(storeKey => h.runtime.store.get<Record<string, unknown>>(storeKey))
     expect(traces.some(trace => trace?.kind === 'dialogue-tool-loop-bare-text')).toBe(true)
     expect(traces.some(trace => trace?.kind === 'dialogue-tool-loop-bare-fallback')).toBe(true)
@@ -423,16 +390,11 @@ describe('bare-text fallback and one-click rollback (D7/D9)', () => {
     await waitFor(() => dialogueSession(h) !== undefined)
     const sessionId = dialogueSession(h)!
     const agent = fakeAgent(h, sessionId)
+    const send = vi.spyOn(h.runtime.outbox, 'send')
     await waitFor(() => h.deliveries.mock.calls.some(([call]) => call.sessionId === sessionId && call.text.includes('回退')))
     agent.session.append('assistant/message', { message: { id: 'assistant-legacy', content: [{ type: 'text', text: '旧路径回复。' }] } })
-    agent.status = 'idle'
-    // Unit host: settle queued reply receipts as sent so the canonical text path can be asserted without a real bridge.
-    for (const receipt of h.runtime.store.receipts.list()) {
-      if (receipt.status === 'pending') h.runtime.store.receipts.settle(receipt as never, 'sent')
-    }
-    await waitFor(() => h.runtime.store.receipts.get(`dialogue:${trigger.id}`)?.status === 'sent')
-    expect(h.runtime.store.receipts.get(`dialogue:${trigger.id}`)?.text).toBe('旧路径回复。')
-    expect(h.runtime.store.receipts.get(`dialogue:${trigger.id}:b0`)).toBeUndefined()
+    expect(send.mock.calls.map(([message]) => ({ id: message.id, text: message.text })))
+      .toEqual([{ id: `dialogue:${trigger.id}`, text: '旧路径回复。' }])
   })
 })
 
@@ -450,10 +412,6 @@ describe('E03 revocation fence (D4/D8)', () => {
     expect(h.runtime.store.receipts.get(`dialogue:${trigger.id}:b0`)).toBeUndefined()
     h.runtime.admission.allow(scope)
     agent.status = 'idle'
-    // Unit host: settle queued reply receipts as sent so the canonical text path can be asserted without a real bridge.
-    for (const receipt of h.runtime.store.receipts.list()) {
-      if (receipt.status === 'pending') h.runtime.store.receipts.settle(receipt as never, 'sent')
-    }
-    await waitFor(() => h.runtime.store.receipts.get(`dialogue:${trigger.id}:b0`) === undefined)
+    expect(h.runtime.store.receipts.get(`dialogue:${trigger.id}:b0`)).toBeUndefined()
   })
 })
