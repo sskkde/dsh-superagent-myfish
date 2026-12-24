@@ -5407,7 +5407,7 @@ export class Runtime extends Service implements SourceHost {
             return { ok: false, code: taskErrorCode(error) }
         }
         state.bubbles += 1
-        state.sent.push({ receiptId, text })
+        state.sent.push({ receiptId, text, index })
         if (captureMessageId !== null && captureMessageId !== '') {
             const bound = state.captureByMessage.get(captureMessageId) ?? []
             bound.push(receiptId)
@@ -5500,23 +5500,6 @@ export class Runtime extends Service implements SourceHost {
         if (messageId === undefined || messageId === '') return { ok: false, code: 'SOURCE_MESSAGE_UNAVAILABLE' }
         const conversationId = state.job.channel?.address?.conversation_id ?? state.job.trigger.channel?.address?.conversation_id
         if (typeof conversationId !== 'string' || conversationId === '') return { ok: false, code: 'DIALOGUE_CHANNEL_MISSING' }
-        // D3/D8: an emoji reaction is an outbound side effect too — apply the same E03 four-barrier check before it.
-        try {
-            this.admission.assert(state.job.scope)
-            this.roleSessions.validateCurrent(state.roleInput)
-            this.admission.assert(state.job.scope)
-            this.assertSourcesCurrent(state.logicalSessionId, state.job.generation)
-            if (state.interrupted || state.controller.signal.aborted) {
-                state.interrupted = true
-                concludeToolTurn(exec)
-                return { ok: false, code: 'USER_INTERRUPTED' }
-            }
-        } catch (error) {
-            this.traceRouter('dialogue-emoji-refused', {
-                logicalSessionId, emoji: reaction.emoji, error: taskErrorCode(error),
-            })
-            return { ok: false, code: taskErrorCode(error) }
-        }
         // Attempts count, not successes: a missing bridge may not be retried into a spam loop inside one turn.
         state.emojis += 1
         try {

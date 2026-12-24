@@ -162,7 +162,8 @@ describe('Dialogue tool loop through the host executor (D1/D2/D4/D8)', () => {
     expect(await h.runTool(sessionId, 'finish_turn', { mode: 'done' })).toMatchObject({ ok: true, bubbles: 1 })
     agent.status = 'idle'
 
-    await waitFor(() => h.runtime.store.receipts.get(`dialogue:${trigger.id}:b0`)?.status === 'sent')
+    await waitFor(() => h.runtime.store.receipts.get(`dialogue:${trigger.id}:b0`)?.status === 'sent'
+      && (h.runtime.store.get(`myfish:capture:sent:assistant-single-bubble`) as { intent_ids?: readonly string[] } | undefined)?.intent_ids?.length === 1)
     const row = h.runtime.store.get(`myfish:capture:sent:assistant-single-bubble`) as { intent_ids?: readonly string[] } | undefined
     expect(row?.intent_ids).toEqual([`dialogue:${trigger.id}:b0`])
     const authority = (h.runtime as unknown as { memoryAuthority: { canonicalSent(event: unknown): unknown } }).memoryAuthority
