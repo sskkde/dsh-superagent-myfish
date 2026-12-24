@@ -165,7 +165,7 @@ export interface ConsoleQqConnectionView {
   readonly lastInboundAt: number | null
   readonly lastInboundAgoSeconds: number | null
   readonly uptimeSeconds: number
-  readonly topReason: string | null
+  readonly topReason: { readonly reason: string; readonly count: number } | null
 }
 export interface ConsoleQqNapcatView {
   readonly available: boolean
@@ -205,10 +205,17 @@ export function consoleQqPage(snapshot: unknown): ConsoleQqView {
     connection: {
       connected: boolOf(connection.connected),
       botOnline: boolOf(connection.botOnline),
-      lastInboundAt: typeof connection.lastInboundAt === 'number' ? connection.lastInboundAt : null,
+      lastInboundAt: typeof connection.lastInboundAt === 'number' && connection.lastInboundAt > 0 ? connection.lastInboundAt : null,
       lastInboundAgoSeconds: typeof connection.lastInboundAgoSeconds === 'number' ? connection.lastInboundAgoSeconds : null,
       uptimeSeconds: numOf(connection.uptimeSeconds),
-      topReason: typeof connection.topReason === 'string' ? textOf(connection.topReason) : null,
+      topReason: (() => {
+        // The real bridge runtime snapshot carries `{reason,count}|null`; older string snapshots stay readable.
+        if (typeof connection.topReason === 'string') {
+          return connection.topReason === '' ? null : { reason: textOf(connection.topReason), count: 0 }
+        }
+        const top = recordOf(connection.topReason)
+        return typeof top.reason === 'string' ? { reason: textOf(top.reason), count: numOf(top.count) } : null
+      })(),
     },
     account: { botQq: numOf(account.botQq), online: boolOf(account.online) },
     napcat: {

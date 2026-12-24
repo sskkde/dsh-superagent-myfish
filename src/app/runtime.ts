@@ -709,6 +709,15 @@ export class OnboardingRuntime implements QqOnboardingIntake {
         updatedBy: ProfileWriteAuthContext['updatedBy'], draft?: BaseProfileFields): Promise<QqOnboardingDispatch | undefined> {
         const begun = beginOnboarding({ context, at, ...(draft === undefined ? {} : { draft }) })
         if (begun.kind !== 'reply') return undefined
+        // A restored `in_progress` guide must honor an explicit "skip" as the first reply instead of re-asking the opener.
+        if (isSkipReply(text)) {
+            const skipped = advanceOnboarding({ context, session: begun.session, text, at })
+            if (skipped.kind !== 'skipped') return undefined
+            const updated = await this.#setStatus(port, 'skipped', updatedBy)
+            if (updated === undefined) return { reply: ONBOARDING_SAVE_FAILED }
+            this.#deps.store.delete(KV.onboarding.session(ownerId))
+            return { reply: skipped.reply }
+        }
         if (isWorkInstruction(text)) {
             const paused = advanceOnboarding({ context, session: begun.session, text, at })
             if (paused.kind === 'paused_for_task') {

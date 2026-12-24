@@ -3,6 +3,7 @@ import { useEffect, useState } from 'react'
 import type { ConsoleNapcatReloginView, ConsoleQqInstalledView, ConsoleQqView } from './api.ts'
 import { usePoll } from './api.ts'
 import { Button, Icon, Input, Switch, Tag } from './controls.tsx'
+import type { DshSuperagentKey } from './locales.ts'
 import { usePanel } from './provider.tsx'
 import { errorText, when } from './text.ts'
 import { Hint, LoadState, Section } from './widgets.tsx'
@@ -36,21 +37,119 @@ export function qqDraft(record: Readonly<Record<string, unknown>>): Record<strin
   return Object.fromEntries(publicEntries(record).map(([key, value]) => [key, editText(value)]))
 }
 
-/** Convert edited drafts back to typed entries, using the snapshot's original type for each key. */
-export function qqEntriesFromDraft(access: Readonly<Record<string, unknown>>, switches: Readonly<Record<string, unknown>>,
-  draft: Readonly<Record<string, string>>): { key: string; value: unknown }[] {
-  const entries = new Map<string, unknown>()
+export type QqFieldKind = 'boolean' | 'number' | 'times' | 'list' | 'patterns' | 'text'
+
+/**
+ * Read row kinds from `view.groups` so drafts can restore the exact wire types (`list` → number[],
+ * `times`/`patterns` → string[]). A `switchNumber` row contributes both its boolean switch and its numeric sub-key.
+ */
+export function qqFieldTypes(groups: readonly unknown[]): ReadonlyMap<string, QqFieldKind> {
+  const types = new Map<string, QqFieldKind>()
+  const addRow = (row: unknown) => {
+    if (typeof row !== 'object' || row === null || Array.isArray(row)) return
+    const record = row as Record<string, unknown>
+    const key = typeof record.key === 'string' ? record.key : ''
+    if (!key) return
+    const type = typeof record.type === 'string' ? record.type : ''
+    if (type === 'switchNumber') {
+      types.set(key, 'boolean')
+      const number = record.number
+      if (typeof number === 'object' && number !== null && !Array.isArray(number)) {
+        const numberKey = (number as Record<string, unknown>).key
+        if (typeof numberKey === 'string' && numberKey) types.set(numberKey, 'number')
+      }
+    } else if (type === 'boolean' || type === 'number' || type === 'times' || type === 'list' || type === 'patterns') {
+      types.set(key, type)
+    }
+  }
+  for (const group of groups) {
+    if (typeof group !== 'object' || group === null || Array.isArray(group)) continue
+    const record = group as Record<string, unknown>
+    // Accept both the real `groups[].rows[]` shape and a flat row list (some T05 fixture builders expose rows directly).
+    if (typeof record.key === 'string') { addRow(record); continue }
+    const rows = record.rows
+    if (!Array.isArray(rows)) continue
+    for (const row of rows) addRow(row)
+  }
+  return types
+}
+
+export interface QqDraftError {
+  readonly key: string
+  readonly code: DshSuperagentKey
+}
+
+export interface QqDraftPatch {
+  readonly entries: { key: string; value: unknown }[]
+  readonly errors: readonly QqDraftError[]
+}
+
+/** Split an array field on commas/newlines; regex patterns keep their commas and split on newlines only. */
+function arrayText(text: string, kind: QqFieldKind): string[] {
+  return (kind === 'patterns' ? text.split('\n') : text.split(/[,\n]/u)).map(item => item.trim()).filter(Boolean)
+}
+
+/**
+ * Build a validated diff patch from the editable drafts against the server snapshot.
+ *
+ * Only changed keys are returned: a real T03 snapshot carries 43 keys while the HTTP schema allows 40 per write.
+ * Array element types are restored from `view.groups` (`list` → positive-integer number[], `times` → string[]).
+ */
+export function qqPatchFromDraft(access: Readonly<Record<string, unknown>>, switches: Readonly<Record<string, unknown>>,
+  draft: Readonly<Record<string, string>>, groups: readonly unknown[] = []): QqDraftPatch {
+  const fieldTypes = qqFieldTypes(groups)
+  const entries: { key: string; value: unknown }[] = []
+  const errors: QqDraftError[] = []
   for (const [key, original] of [...publicEntries(access), ...publicEntries(switches)]) {
     const text = draft[key]
     if (text === undefined) continue
-    if (typeof original === 'boolean') entries.set(key, text === 'true')
-    else if (typeof original === 'number') {
-      const number = Number(text)
-      if (Number.isFinite(number)) entries.set(key, number)
-    } else if (Array.isArray(original)) entries.set(key, text.split(/[,\n]/u).map(item => item.trim()).filter(Boolean))
-    else entries.set(key, text)
+    const kind: QqFieldKind = fieldTypes.get(key) ?? (typeof original === 'boolean' ? 'boolean' : typeof original === 'number' ? 'number'
+      : Array.isArray(original) ? (original.every(item => typeof item === 'number') ? 'list' : 'times') : 'text')
+    let value: unknown
+    switch (kind) {
+      case 'boolean':
+        value = text === 'true'
+        break
+      case 'number': {
+        const number = Number(text.trim())
+        if (text.trim() === '' || !Number.isFinite(number) || !Number.isInteger(number)) {
+          errors.push({ key, code: 'qq.invalidNumber' })
+          continue
+        }
+        value = number
+        break
+      }
+      case 'list': {
+        const numbers = arrayText(text, kind).map(item => /^\d+$/u.test(item) ? Number(item) : Number.NaN)
+        if (numbers.some(item => !Number.isSafeInteger(item) || item <= 0)) {
+          errors.push({ key, code: 'qq.invalidPositiveInteger' })
+          continue
+        }
+        value = numbers
+        break
+      }
+      case 'times':
+      case 'patterns':
+        value = arrayText(text, kind)
+        break
+      default:
+        value = text
+    }
+    if (JSON.stringify(value) !== JSON.stringify(original)) entries.push({ key, value })
   }
-  return [...entries].map(([key, value]) => ({ key, value }))
+  return { entries, errors }
+}
+
+/** Changed entries only; invalid fields are omitted. Use `qqPatchFromDraft` when validation errors must be shown. */
+export function qqEntriesFromDraft(access: Readonly<Record<string, unknown>>, switches: Readonly<Record<string, unknown>>,
+  draft: Readonly<Record<string, string>>, groups: readonly unknown[] = []): { key: string; value: unknown }[] {
+  return qqPatchFromDraft(access, switches, draft, groups).entries
+}
+
+/** Keep unsaved edits when a poll delivers a new server snapshot; a dirty draft must never be overwritten. */
+export function qqSyncDraft(current: Readonly<Record<string, string>>, server: Readonly<Record<string, string>>,
+  dirty: boolean): Record<string, string> {
+  return dirty ? { ...current } : { ...server }
 }
 
 function seconds(value: number): string {
@@ -102,28 +201,61 @@ function QqQrCard() {
 
 function QqSettingsCard({ view, onChanged }: { view: ConsoleQqInstalledView; onChanged: () => Promise<unknown> }) {
   const { t, call, notify } = usePanel()
-  const [draft, setDraft] = useState(() => ({ ...qqDraft(view.access), ...qqDraft(view.switches) }))
-  const [busy, setBusy] = useState(false)
-  useEffect(() => { setDraft({ ...qqDraft(view.access), ...qqDraft(view.switches) }) }, [view.access, view.switches])
+  const serverDraft = { ...qqDraft(view.access), ...qqDraft(view.switches) }
+  const [draft, setDraft] = useState(serverDraft)
+  const [dirty, setDirty] = useState(false)
+  const signature = JSON.stringify([view.access, view.switches])
+  useEffect(() => {
+    const next = { ...qqDraft(view.access), ...qqDraft(view.switches) }
+    setDraft(current => qqSyncDraft(current, next, dirty))
+    // Polling replaces the response object every 5s; only a real config-content change may touch the draft.
+  }, [signature, dirty])
+  const fieldTypes = qqFieldTypes(view.groups)
+  const patch = qqPatchFromDraft(view.access, view.switches, draft, view.groups)
+  const edit = (key: string, value: string) => {
+    setDraft(current => ({ ...current, [key]: value }))
+    setDirty(true)
+  }
   const accessRows = publicEntries(view.access)
   const switchRows = publicEntries(view.switches)
-  const row = (key: string, value: unknown) => <div className="dt-field" key={key}>
-    <span className="dt-field-head"><span className="dt-mono">{key}</span></span>
-    {typeof value === 'boolean'
-      ? <Switch checked={draft[key] === 'true'} label={key} onChange={next => setDraft(current => ({ ...current, [key]: String(next) }))} />
-      : <Input type={typeof value === 'number' ? 'number' : 'text'} value={draft[key] ?? ''} aria-label={key}
-          onChange={event => setDraft(current => ({ ...current, [key]: event.target.value }))} />}
-  </div>
+  const row = (key: string, value: unknown) => {
+    const kind = fieldTypes.get(key)
+    const array = kind === 'list' || kind === 'times' || kind === 'patterns' || Array.isArray(value)
+    return <div className="dt-field" key={key}>
+      <span className="dt-field-head"><span className="dt-mono">{key}</span></span>
+      {typeof value === 'boolean'
+        ? <Switch checked={draft[key] === 'true'} label={key} onChange={next => edit(key, String(next))} />
+        : array
+          ? <span className="dt-input" style={{ height: 'auto', minHeight: 56, alignItems: 'stretch', padding: '4px 8px' }}>
+            <textarea aria-label={key} rows={2} value={draft[key] ?? ''} onChange={event => edit(key, event.target.value)}
+              style={{ flex: 1, minWidth: 0, border: 'none', outline: 'none', background: 'transparent', resize: 'vertical',
+                font: 'inherit', fontSize: 14, lineHeight: '22px', color: 'inherit' }} />
+          </span>
+          : <Input type={typeof value === 'number' ? 'number' : 'text'} value={draft[key] ?? ''} aria-label={key}
+            onChange={event => edit(key, event.target.value)} />}
+    </div>
+  }
   const save = async () => {
+    if (patch.errors.length) {
+      const problem = patch.errors[0]!
+      notify(t(problem.code, { key: problem.key }))
+      return
+    }
+    if (!patch.entries.length) {
+      notify(t('qq.noChanges'))
+      return
+    }
     setBusy(true)
     try {
-      const result = await call('PUT console/qq/settings', { body: { entries: qqEntriesFromDraft(view.access, view.switches, draft) } })
+      const result = await call('PUT console/qq/settings', { body: { entries: patch.entries } })
       if (!result.installed) { notify(t('qq.degradedHint')); return }
       if (!result.ok) { notify(result.reason ?? t('qq.saveFailed')); return }
       notify(t('qq.saved', { count: result.count }))
       await onChanged()
+      setDirty(false)
     } catch (failure) { notify(errorText(failure)) } finally { setBusy(false) }
   }
+  const firstError = patch.errors[0]
   return <Section title={t('qq.settings')} hint={t('qq.settingsHint')}>
     {!accessRows.length && !switchRows.length && <Hint>{t('qq.noEditable')}</Hint>}
     {accessRows.length > 0 && <div className="dt-form">
@@ -135,9 +267,12 @@ function QqSettingsCard({ view, onChanged }: { view: ConsoleQqInstalledView; onC
       {switchRows.map(([key, value]) => row(key, value))}
     </div>}
     <div className="dt-row-buttons">
-      <Button variant="primary" size="sm" disabled={busy} onClick={() => { void save() }}>{t('qq.save')}</Button>
+      <Button variant="primary" size="sm" disabled={busy || patch.errors.length > 0 || patch.entries.length === 0}
+        onClick={() => { void save() }}>{t('qq.save')}</Button>
       <span className="dt-hint">{t('qq.secretHidden')}</span>
     </div>
+    {firstError && <p className="dt-error" role="alert">{t(firstError.code, { key: firstError.key })}</p>}
+    {!firstError && patch.entries.length === 0 && <Hint>{t('qq.noChanges')}</Hint>}
   </Section>
 }
 
@@ -147,10 +282,12 @@ export function QqPage() {
   if (!data) return <LoadState error={error} loading />
   if (!data.installed) return <div className="dt-form"><Degraded title={t('qq.title')} hint={t('qq.degradedHint')} /></div>
   const view = data as ConsoleQqInstalledView
-  const inbound = view.connection.lastInboundAt === null ? t('empty') : when(new Date(view.connection.lastInboundAt).toISOString(), t('lang'))
+  const inboundAt = view.connection.lastInboundAt
+  const inbound = inboundAt === null || inboundAt <= 0 ? t('empty') : when(new Date(inboundAt).toISOString(), t('lang'))
   return <div className="dt-form">
     {error && <p className="dt-error" role="status">{error.message}</p>}
     <p className="dt-hint">{t('qq.intro')}</p>
+    <Hint>{t('qq.controlHint')}</Hint>
     {!view.ok && <p className="dt-error">{view.reason ?? t('qq.unhealthy')}</p>}
     <Section title={t('qq.connection')} count={view.connection.connected ? t('qq.online') : t('qq.offline')}>
       <div className="dt-stats">
@@ -159,7 +296,8 @@ export function QqPage() {
         <Stat label={t('qq.lastInbound')} value={inbound} />
         <Stat label={t('qq.uptime')} value={seconds(view.connection.uptimeSeconds)} />
       </div>
-      {view.connection.topReason && <Hint>{t('qq.topReason')}: {view.connection.topReason}</Hint>}
+      {view.connection.topReason && <Hint>{t('qq.topReason')}: {t('qq.topReasonCount', {
+        reason: view.connection.topReason.reason, count: view.connection.topReason.count })}</Hint>}
       <div className="dt-row-meta"><span>{t('qq.napcat')}</span><Tag tone={view.napcat.running ? 'success' : 'warning'}>{view.napcat.running
         ? t('qq.napcatRunning') : t('qq.napcatStopped')}</Tag>{view.napcat.port !== null && <span>{t('qq.napcatPort', {
           port: String(view.napcat.port) })}</span>}</div>

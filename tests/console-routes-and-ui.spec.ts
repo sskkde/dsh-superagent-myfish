@@ -12,7 +12,7 @@ import { en, zh, type DshSuperagentKey } from '../src/client/locales.ts'
 import { memoryConfigRows, memoryInstalled } from '../src/client/memory.tsx'
 import { fieldBudget, profileDraft } from '../src/client/myfish.tsx'
 import { consoleHealthTone } from '../src/client/overview.tsx'
-import { isCredentialKey, publicEntries, qqEntriesFromDraft, qqInstalled } from '../src/client/qq.tsx'
+import { isCredentialKey, publicEntries, qqDraft, qqEntriesFromDraft, qqInstalled, qqPatchFromDraft, qqSyncDraft } from '../src/client/qq.tsx'
 import { HOME, TABS, initialLocation, parseRoute } from '../src/client/route.ts'
 import type { T } from '../src/client/text.ts'
 import type { ConsoleMemoryInstalledView, ConsoleMemoryView } from '../src/client/api.ts'
@@ -41,6 +41,13 @@ it('defines exactly the six primary tabs with bilingual labels and the MyFish Co
   expect(zh.title).toBe('MyFish 控制台')
   expect(en.title).toBe('MyFish Console')
   expect(zh.panel).toBe('MyFish')
+})
+
+it('states memory override provenance from the winning source and names the standalone QQ console', () => {
+  expect(zh['memory.overridden']).toBe('覆盖了')
+  expect(en['memory.overridden']).toBe('Overrides')
+  expect(zh['qq.controlHint']).toContain('qq-control')
+  expect(en['qq.controlHint']).toContain('qq-control')
 })
 
 it('keeps every locale key bilingual with matching placeholders', () => {
@@ -110,23 +117,59 @@ it('builds an editable draft for all six onboarding profile fields', () => {
   expect(profileDraft(page).aiName).toBe('小鱼')
 })
 
-it('never exposes credential keys from QQ snapshots and preserves value types when building patches', () => {
+it('never exposes credential keys from QQ snapshots', () => {
   expect(isCredentialKey('accessToken')).toBe(true)
   expect(isCredentialKey('routerAuthToken')).toBe(true)
   expect(isCredentialKey('hostCapability')).toBe(true)
   expect(isCredentialKey('dedupEnabled')).toBe(false)
   expect(publicEntries({ accessToken: 'secret', dedupEnabled: true, hostCapability: 'cap', quietHours: '22:00-08:00' }))
     .toEqual([['dedupEnabled', true], ['quietHours', '22:00-08:00']])
-  expect(qqEntriesFromDraft(
-    { allowUsers: ['alice', 'bob'], quietHours: '22:00-08:00', accessToken: 'never-send' },
-    { dedupEnabled: true, dedupWindowSeconds: 300 },
-    { allowUsers: 'alice, bob', quietHours: '23:00-07:00', dedupEnabled: 'false', dedupWindowSeconds: '120', accessToken: 'edited' },
-  )).toEqual([
-    { key: 'allowUsers', value: ['alice', 'bob'] },
-    { key: 'quietHours', value: '23:00-07:00' },
-    { key: 'dedupEnabled', value: false },
-    { key: 'dedupWindowSeconds', value: 120 },
+})
+
+it('diffs a 43-key QQ snapshot and restores list/time array element types', () => {
+  const access = {
+    allowAllChats: true, replyOnlyWhenMentioned: false, allowUsersPrivateOnly: false, acceptPrivate: true,
+    allowUsers: [2000000001, 2000000002], allowGroups: [], adminUsers: [2000000001],
+    quietHoursEnabled: true, quietWeekendExempt: false, quietHours: ['22:00-08:00'],
+  }
+  const switches = {
+    memoryEnabled: true, sessionResumeEnabled: true, quoteReplyEnabled: false, dedupEnabled: true, dedupWindowSeconds: 300,
+    longReplySplitOnPunctuation: false, chatTurnLimitEnabled: false, chatTurnsPerMinute: 5, rateLimitEnabled: true,
+    rateLimitMaxReplies: 3, rateLimitWindowSeconds: 60, groupOpsEnabled: true, ttsEnabled: false, sttEnabled: false,
+    voiceReadingEnabled: false, imageGenEnabled: false, ocrEnabled: false, fileTransferEnabled: true, verifyEnabled: true,
+    filterEnabled: true, outboundRedactEnabled: true, outboundRedactBlock: false, floodEnabled: true, traceEnabled: false,
+    recordInbound: true, historyArchiveEnabled: true, exportEnabled: false, dailyReportEnabled: false, broadcastEnabled: false,
+    notifyEnabled: false, extensionToolsEnabled: true, taintDryRunEnabled: false, taintWindowMinutes: 10,
+  }
+  const groups = [{ rows: [
+    { key: 'allowUsers', type: 'list', value: access.allowUsers },
+    { key: 'allowGroups', type: 'list', value: access.allowGroups },
+    { key: 'adminUsers', type: 'list', value: access.adminUsers },
+    { key: 'quietHours', type: 'times', value: access.quietHours },
+    { key: 'dedupWindowSeconds', type: 'number', value: switches.dedupWindowSeconds },
+  ] }]
+  const draft = { ...qqDraft(access), ...qqDraft(switches) }
+  expect(Object.keys(draft)).toHaveLength(43)
+  expect(qqEntriesFromDraft(access, switches, draft, groups)).toEqual([])
+  draft.allowUsers = '2000000001, 2000000003'
+  draft.quietHours = '22:00-08:00\n09:00-10:00'
+  expect(qqEntriesFromDraft(access, switches, draft, groups)).toEqual([
+    { key: 'allowUsers', value: [2000000001, 2000000003] },
+    { key: 'quietHours', value: ['22:00-08:00', '09:00-10:00'] },
   ])
+})
+
+it('rejects invalid QQ list numbers and allows emptying a list', () => {
+  const groups = [{ rows: [{ key: 'allowUsers', type: 'list' }] }]
+  expect(qqPatchFromDraft({ allowUsers: [2000000001] }, {}, { allowUsers: '2000000001, 0, abc' }, groups))
+    .toEqual({ entries: [], errors: [{ key: 'allowUsers', code: 'qq.invalidPositiveInteger' }] })
+  expect(qqEntriesFromDraft({ allowUsers: [2000000001] }, {}, { allowUsers: '' }, groups))
+    .toEqual([{ key: 'allowUsers', value: [] }])
+})
+
+it('keeps a dirty QQ draft when polling brings a new server snapshot', () => {
+  expect(qqSyncDraft({ allowUsers: '9999' }, { allowUsers: '1001' }, true)).toEqual({ allowUsers: '9999' })
+  expect(qqSyncDraft({ allowUsers: '1001' }, { allowUsers: '1001' }, false)).toEqual({ allowUsers: '1001' })
 })
 
 it('renders the not-installed state for QQ and memory responses', () => {
@@ -167,6 +210,9 @@ it('renders the six-tab shell around the unified overview route', async () => {
       load: { running: 0, queued: 0, maxWorkers: 1 }, paused: false })
     if (path === 'console/overview') return Response.json({ components: [], onboarding: { status: 'completed', visible: false,
       completed: true, profileRevision: 'r1', missingFields: [] }, generatedAt: '2026-12-23T00:00:00.000Z' })
+    if (path === 'overview') return Response.json({ problems: [], person: [],
+      executor: { running: 0, queued: 0, maxWorkers: 1, idle: 0 },
+      flow: { received: 0, filtered: 0, triggers: 0, judged: 0, accepted: 0, evaluating: 0, dropped: 0 }, policyVersion: 'p1' })
     return Response.json({ error: 'unavailable' }, { status: 503 })
   }))
   const container = document.createElement('div')
@@ -180,6 +226,7 @@ it('renders the six-tab shell around the unified overview route', async () => {
       .toEqual(TABS.map(tab => zh[`tab.${tab}` as DshSuperagentKey]))
     expect(container.querySelector('h1')?.textContent).toBe(zh.title)
     expect(requests).toContain('console/overview')
+    expect(requests).toContain('overview')
   } finally {
     await act(async () => { root.unmount() })
     container.remove()

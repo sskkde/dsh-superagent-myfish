@@ -89,7 +89,7 @@ const MEMORY_SNAPSHOT = {
 
 function qqControl() {
   return {
-    panelSnapshot: vi.fn(async () => QQ_SNAPSHOT),
+    panelSnapshot: vi.fn(async (): Promise<unknown> => QQ_SNAPSHOT),
     applyPanelPatch: vi.fn(async (entries: readonly { key: string; value: unknown }[]) => ({ ok: true, changed: true, count: entries.length,
       keys: entries.map(entry => entry.key) })),
     napcatStatus: vi.fn(async () => ({ ok: true, running: true, port: 6099 })),
@@ -328,4 +328,25 @@ it('redacts credentials from every console response and refuses credential write
   expect(qq.applyPanelPatch).toHaveBeenCalledTimes(0)
   expect(await call('PUT', 'console/qq/settings', { entries: [{ key: 'dedupEnabled', value: false }] })).toMatchObject({ status: 200,
     body: { installed: true, ok: true, count: 1, keys: ['dedupEnabled'] } })
+})
+
+it('carries QQ bridge topReason counts and normalizes an absent inbound timestamp', async () => {
+  const qq = qqControl()
+  qq.panelSnapshot.mockResolvedValueOnce({
+    ...QQ_SNAPSHOT,
+    connection: { ...QQ_SNAPSHOT.connection, topReason: { reason: 'rate limited', count: 4 }, lastInboundAt: 0 },
+  })
+  const response = await serve({ qqControl: () => qq })('GET', 'console/qq')
+  expect(response.status).toBe(200)
+  expect(response.body).toMatchObject({
+    connection: { lastInboundAt: null, topReason: { reason: 'rate limited', count: 4 } },
+  })
+  const legacy = qqControl()
+  legacy.panelSnapshot.mockResolvedValueOnce({
+    ...QQ_SNAPSHOT,
+    connection: { ...QQ_SNAPSHOT.connection, topReason: 'legacy reason' },
+  })
+  expect((await serve({ qqControl: () => legacy })('GET', 'console/qq')).body).toMatchObject({
+    connection: { topReason: { reason: 'legacy reason', count: 0 } },
+  })
 })
