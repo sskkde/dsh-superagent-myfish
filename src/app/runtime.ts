@@ -4870,6 +4870,7 @@ export class Runtime extends Service implements SourceHost {
         try {
             await this.dialogueTurn(job)
         } catch (error) {
+            console.warn(`[DIALOGUE_DEBUG] turn-failure ${job.trigger.id}: ${error instanceof Error ? error.stack : String(error)}`)
             const reachedOutbox = this.store.receipts.get(job.receiptId) !== undefined
                 || this.store.receipts.get(dialogueBubbleReceiptId(job.receiptId, 0)) !== undefined
             if (job.bypass === true && !reachedOutbox) {
