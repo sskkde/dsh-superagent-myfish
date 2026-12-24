@@ -60,14 +60,11 @@ function dialogueSession(current: Host): string | undefined {
 }
 
 async function startDialogueTurn(current: Host, trigger: ReturnType<typeof feishu>): Promise<string> {
-  console.warn(`[DIALOGUE_DEBUG] test-start ${trigger.id}`)
   current.runtime.receive(trigger)
   current.runtime.afterReceive(trigger, { action: 'dialogue', reason: 'chat', ticketId: null, needsClarification: false })
   await waitFor(() => dialogueSession(current) !== undefined)
   const sessionId = dialogueSession(current)!
-  console.warn(`[DIALOGUE_DEBUG] test-session ${sessionId}`)
   await waitFor(() => current.deliveries.mock.calls.some(([call]) => call.sessionId === sessionId))
-  console.warn(`[DIALOGUE_DEBUG] test-delivered ${sessionId}`)
   return sessionId
 }
 

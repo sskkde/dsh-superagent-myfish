@@ -3521,7 +3521,6 @@ export class Runtime extends Service implements SourceHost {
      * CURRENT turn state by logical session id, so a reused physical Session can never read a previous turn's counters.
      */
     private decorateDialogue(agentCtx: unknown, input: RoleOpenInput): void {
-        console.warn(`[DIALOGUE_DEBUG] decorate ${input.logicalSessionId} tools=${typeof (agentCtx as { tools?: { register?: unknown } }).tools?.register}`)
         const ctx = agentCtx as { tools: { register(options: unknown): unknown } }
         const session = input.logicalSessionId
         const register = (name: string, description: string, schema: z.ZodType,
@@ -4767,7 +4766,6 @@ export class Runtime extends Service implements SourceHost {
         this.recordRoleHistory(logical, { id: trigger.id, at: trigger.at, kind: 'user', text: trigger.text })
         this.roleScopes.set(logical, this.roleScope(trigger))
         this.traceRouter('dialogue-enqueued', { logical, triggerId: trigger.id, debounced: true })
-        console.warn(`[DIALOGUE_DEBUG] enqueue ${trigger.id} ${logical} accepted=${queued.accepted} roleQueues=${this.roleQueues !== undefined}`)
         this.schedule(`dialogue:${logical}`, () => this.drainDialogueQueue(logical))
         return true
     }
@@ -4871,7 +4869,6 @@ export class Runtime extends Service implements SourceHost {
         try {
             await this.dialogueTurn(job)
         } catch (error) {
-            console.warn(`[DIALOGUE_DEBUG] turn-failure ${job.trigger.id}: ${error instanceof Error ? error.stack : String(error)}`)
             const reachedOutbox = this.store.receipts.get(job.receiptId) !== undefined
                 || this.store.receipts.get(dialogueBubbleReceiptId(job.receiptId, 0)) !== undefined
             if (job.bypass === true && !reachedOutbox) {
@@ -5280,7 +5277,6 @@ export class Runtime extends Service implements SourceHost {
     private async dialogueToolLoopTurn(
         job: DialogueJob, agent: Agent, roleInput: RoleOpenInput, handle: { readonly agentSessionId: string }, now: string, rotated: boolean,
     ): Promise<void> {
-        console.warn(`[DIALOGUE_DEBUG] turn ${job.trigger.id} ${job.logicalSessionId} audience=${job.audience} toolLoop=${this.dialogueConfig().toolLoopEnabled}`)
         const dialogue = this.dialogueConfig()
         const notice = isDialogueNotice(job)
         const controller = this.dialogueBargeIn.begin(job.logicalSessionId)
@@ -5461,7 +5457,6 @@ export class Runtime extends Service implements SourceHost {
     }
     /** T05/D4: `send_bubble` tool body. */
     private async dialogueSendBubble(logicalSessionId: string, args: { text: string; pause_ms?: number }, exec: ToolRunContext): Promise<Record<string, unknown>> {
-        console.warn(`[DIALOGUE_DEBUG] send-enter ${logicalSessionId} ${args.text}`)
         const state = this.dialogueToolTurns.get(logicalSessionId)
         const refused = this.dialogueToolGuard(state, exec)
         if (refused !== undefined || state === undefined) return { ok: false, code: refused ?? 'DIALOGUE_TURN_NOT_ACTIVE' }
@@ -5491,9 +5486,7 @@ export class Runtime extends Service implements SourceHost {
                 }
             }
         }
-        console.warn(`[DIALOGUE_DEBUG] send-before-emit ${logicalSessionId} index=${index}`)
         const emitted = await this.emitDialogueBubble(state, checked.value.text, index, this.currentAssistantMessageId(state.agent))
-        console.warn(`[DIALOGUE_DEBUG] send-after-emit ${logicalSessionId} ok=${emitted.ok} code=${'code' in emitted ? emitted.code : ''}`)
         if (!emitted.ok) {
             if (emitted.code === 'USER_INTERRUPTED') { state.interrupted = true; concludeToolTurn(exec) }
             return { ok: false, code: emitted.code, sent: state.bubbles }
@@ -5537,14 +5530,12 @@ export class Runtime extends Service implements SourceHost {
     }
     /** T05/D2: `finish_turn` tool body; `silent` is forbidden for every task-notice turn. */
     private dialogueFinishTurn(logicalSessionId: string, args: { mode: 'done' | 'silent' }, exec: ToolRunContext): Record<string, unknown> {
-        console.warn(`[DIALOGUE_DEBUG] finish-enter ${logicalSessionId}`)
         const state = this.dialogueToolTurns.get(logicalSessionId)
         const refused = this.dialogueToolGuard(state, exec, true)
         if (refused !== undefined || state === undefined) return { ok: false, code: refused ?? 'DIALOGUE_TURN_NOT_ACTIVE' }
         if (args.mode === 'silent' && !state.allowSilent) return { ok: false, code: 'SILENT_FORBIDDEN' }
         state.concluded = true
         concludeToolTurn(exec)
-        console.warn(`[DIALOGUE_DEBUG] finish-exit ${logicalSessionId}`)
         return { ok: true, mode: args.mode, bubbles: state.bubbles }
     }
     /**
