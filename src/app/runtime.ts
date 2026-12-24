@@ -3521,6 +3521,7 @@ export class Runtime extends Service implements SourceHost {
      * CURRENT turn state by logical session id, so a reused physical Session can never read a previous turn's counters.
      */
     private decorateDialogue(agentCtx: unknown, input: RoleOpenInput): void {
+        console.warn(`[DIALOGUE_DEBUG] decorate ${input.logicalSessionId} tools=${typeof (agentCtx as { tools?: { register?: unknown } }).tools?.register}`)
         const ctx = agentCtx as { tools: { register(options: unknown): unknown } }
         const session = input.logicalSessionId
         const register = (name: string, description: string, schema: z.ZodType,
