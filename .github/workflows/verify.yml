@@ -154,7 +154,10 @@ jobs:
             tests/onboarding-state-machine.spec.ts \
             tests/http-unified-console.spec.ts \
             tests/onboarding-runtime.spec.ts \
-            tests/console-routes-and-ui.spec.ts
+            tests/console-routes-and-ui.spec.ts \
+            tests/dialogue-turn-control.spec.ts \
+            tests/myfish-canonical-sent-multi.spec.ts \
+            tests/dialogue-tool-loop.spec.ts
 
       - name: Build
         run: pnpm build
