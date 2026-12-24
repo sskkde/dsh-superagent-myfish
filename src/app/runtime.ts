@@ -4766,6 +4766,7 @@ export class Runtime extends Service implements SourceHost {
         this.recordRoleHistory(logical, { id: trigger.id, at: trigger.at, kind: 'user', text: trigger.text })
         this.roleScopes.set(logical, this.roleScope(trigger))
         this.traceRouter('dialogue-enqueued', { logical, triggerId: trigger.id, debounced: true })
+        console.warn(`[DIALOGUE_DEBUG] enqueue ${trigger.id} ${logical} accepted=${queued.accepted} roleQueues=${this.roleQueues !== undefined}`)
         this.schedule(`dialogue:${logical}`, () => this.drainDialogueQueue(logical))
         return true
     }
@@ -5277,6 +5278,7 @@ export class Runtime extends Service implements SourceHost {
     private async dialogueToolLoopTurn(
         job: DialogueJob, agent: Agent, roleInput: RoleOpenInput, handle: { readonly agentSessionId: string }, now: string, rotated: boolean,
     ): Promise<void> {
+        console.warn(`[DIALOGUE_DEBUG] turn ${job.trigger.id} ${job.logicalSessionId} audience=${job.audience} toolLoop=${this.dialogueConfig().toolLoopEnabled}`)
         const dialogue = this.dialogueConfig()
         const notice = isDialogueNotice(job)
         const controller = this.dialogueBargeIn.begin(job.logicalSessionId)
