@@ -5418,8 +5418,6 @@ export class Runtime extends Service implements SourceHost {
         this.traceRouter('dialogue-bubble-sent', {
             logicalSessionId: state.logicalSessionId, receiptId, index, chars: Array.from(text).length,
         })
-        // D1: reaching the hard limit ends the tool loop, while `finish_turn` remains idempotently successful.
-        if (state.bubbles >= state.maxBubbles || state.nextBubbleIndex >= state.maxBubbles) { state.concluded = true; concludeToolTurn(exec) }
         return { ok: true, receiptId }
     }
     /** D4: bounded typing pause; `true` means the AbortSignal fired and the bubble must not be sent. */
@@ -5488,6 +5486,8 @@ export class Runtime extends Service implements SourceHost {
             if (emitted.code === 'USER_INTERRUPTED') { state.interrupted = true; concludeToolTurn(exec) }
             return { ok: false, code: emitted.code, sent: state.bubbles }
         }
+        // D1: reaching the hard limit ends the tool loop, while `finish_turn` remains idempotently successful.
+        if (state.bubbles >= state.maxBubbles || state.nextBubbleIndex >= state.maxBubbles) { state.concluded = true; concludeToolTurn(exec) }
         return { ok: true, index, receipt_id: emitted.receiptId, bubbles: state.bubbles, remaining: Math.max(0, state.maxBubbles - state.bubbles) }
     }
     /** T05/D3: `react_emoji` tool body; the target message id is always the host-bound `source_event_id`. */
