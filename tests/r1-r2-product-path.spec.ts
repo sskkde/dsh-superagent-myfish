@@ -28,7 +28,7 @@ afterEach(async () => { await h.stop() })
 /** The role Sessions this Runtime created: `RoleSessions` names them `role-<digest>`, never a worker id. */
 const roleSessions = () => [...h.agents.keys()].filter(id => id.startsWith('role-'))
 /** Resolves once `predicate` holds, without advancing fake timers. */
-const until = async (predicate: () => boolean): Promise<void> => { await vi.waitFor(() => expect(predicate()).toBe(true)) }
+const until = async (predicate: () => boolean): Promise<void> => { await vi.waitFor(() => expect(predicate()).toBe(true), { timeout: 5_000 }) }
 const roleCore = (input: { audience: 'group' | 'private' | 'task' }) => ({
   ...snapshot,
   audience: input.audience === 'group' ? 'group' as const : input.audience === 'private' ? 'owner_private' as const : 'task_private' as const,

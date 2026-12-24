@@ -5370,10 +5370,10 @@ export class Runtime extends Service implements SourceHost {
         }
     }
     /** Strip `signal`-only execute arguments down to the one method DSH calls for an early turn end. */
-    private dialogueToolGuard(state: DialogueToolTurnState | undefined, exec: ToolRunContext): string | undefined {
+    private dialogueToolGuard(state: DialogueToolTurnState | undefined, exec: ToolRunContext, allowConcluded = false): string | undefined {
         if (state === undefined) return 'DIALOGUE_TURN_NOT_ACTIVE'
         state.steps += 1
-        if (state.concluded) { concludeToolTurn(exec); return 'TURN_CONCLUDED' }
+        if (state.concluded && !allowConcluded) { concludeToolTurn(exec); return 'TURN_CONCLUDED' }
         if (state.interrupted || state.controller.signal.aborted) {
             state.interrupted = true
             concludeToolTurn(exec)
@@ -5418,6 +5418,8 @@ export class Runtime extends Service implements SourceHost {
         this.traceRouter('dialogue-bubble-sent', {
             logicalSessionId: state.logicalSessionId, receiptId, index, chars: Array.from(text).length,
         })
+        // D1: reaching the hard limit ends the tool loop, while `finish_turn` remains idempotently successful.
+        if (state.bubbles >= state.maxBubbles || state.nextBubbleIndex >= state.maxBubbles) { state.concluded = true; concludeToolTurn(exec) }
         return { ok: true, receiptId }
     }
     /** D4: bounded typing pause; `true` means the AbortSignal fired and the bubble must not be sent. */
@@ -5524,7 +5526,7 @@ export class Runtime extends Service implements SourceHost {
     /** T05/D2: `finish_turn` tool body; `silent` is forbidden for every task-notice turn. */
     private dialogueFinishTurn(logicalSessionId: string, args: { mode: 'done' | 'silent' }, exec: ToolRunContext): Record<string, unknown> {
         const state = this.dialogueToolTurns.get(logicalSessionId)
-        const refused = this.dialogueToolGuard(state, exec)
+        const refused = this.dialogueToolGuard(state, exec, true)
         if (refused !== undefined || state === undefined) return { ok: false, code: refused ?? 'DIALOGUE_TURN_NOT_ACTIVE' }
         if (args.mode === 'silent' && !state.allowSilent) return { ok: false, code: 'SILENT_FORBIDDEN' }
         state.concluded = true
