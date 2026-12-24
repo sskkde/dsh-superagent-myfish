@@ -157,6 +157,24 @@ export const DeliveryLimitsSchema = z.object({
   maxTaskBytes: z.number().int().min(1).max(52_428_800).default(52_428_800),
   archiveQuotaBytes: z.number().int().min(1024).max(1_073_741_824).default(1_073_741_824),
 }).strict().default(() => ({ maxFilesPerTask: 32, maxTaskBytes: 52_428_800, archiveQuotaBytes: 1_073_741_824 }))
+/**
+ * D9 dialogue rhythm configuration: one switch back to the legacy single-text path (`toolLoopEnabled`), bounded
+ * multi-bubble quotas, and the inbound debounce/typing windows. Strict on purpose: an unknown key is a typo that must
+ * be rejected instead of silently ignored, and every duration is a bounded integer so a config change can never
+ * create an unbounded wait or a zero-length message.
+ */
+export const DialogueConfigSchema = z.object({
+  toolLoopEnabled: z.boolean().default(true),
+  maxBubblesPrivate: z.number().int().min(1).max(8).default(4),
+  maxBubblesGroup: z.number().int().min(1).max(4).default(2),
+  maxBubbleChars: z.number().int().min(50).max(2000).default(500),
+  debounceCoalesceMs: z.number().int().min(0).max(10_000).default(1500),
+  debounceMaxWaitMs: z.number().int().min(0).max(30_000).default(5000),
+  typingEnabled: z.boolean().default(true),
+  typingDebounceExtendEnabled: z.boolean().default(true),
+  typingExtendMs: z.number().int().min(0).max(5000).default(1500),
+}).strict()
+export type DialogueConfig = z.infer<typeof DialogueConfigSchema>
 export const SettingsSchema = z.object({
   paused: z.boolean().default(false),
   sources: z.record(z.string().regex(/^[a-z][a-z0-9-]*$/), SourceInstanceSchema).default({}),
@@ -164,9 +182,10 @@ export const SettingsSchema = z.object({
   eval: EvalConfigSchema.default(() => EvalConfigSchema.parse({})),
   executor: ExecutorConfigSchema.default(() => ExecutorConfigSchema.parse({})),
   delivery: DeliveryLimitsSchema.default(() => DeliveryLimitsSchema.parse({})),
+  dialogue: DialogueConfigSchema.default(() => DialogueConfigSchema.parse({})),
 }).strict()
 export type Settings = z.infer<typeof SettingsSchema>
-export type SettingsBlock = 'policy' | 'eval' | 'executor' | `source:${string}`
+export type SettingsBlock = 'policy' | 'eval' | 'executor' | 'dialogue' | `source:${string}`
 export type SettingsSave = SettingsBlock | 'pause'
 export type SettingsOrigin = 'panel' | 'tool' | 'sync' | 'system'
 

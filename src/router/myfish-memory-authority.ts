@@ -27,7 +27,15 @@ export interface AuthoritySentReceipt {
   readonly message_id: string | null
   readonly channel: { readonly source: string; readonly thread: string; readonly kind: 'private' | 'group' } | null
   readonly at: string | null
+  /** Optional verbatim body captured with the sent bubble (D8 multi-bubble aggregation). */
+  readonly text?: string | null
 }
+
+/** A durable sent binding: the legacy single `intent_id`, an ordered `intent_ids` array, or the equivalent row object. */
+export type AuthoritySentBinding =
+  | string
+  | readonly string[]
+  | { readonly intent_id?: string | null; readonly intent_ids?: readonly string[] | null }
 
 /**
  * The Outbox receipt state of one intent, distinguished so a durably `dropped` intent is never confused with one that
@@ -188,8 +196,16 @@ export interface MyFishMemoryAuthoritySource {
   inboundCapture(messageId: string): AuthorityInboundCapture | null
   /** Durable channel-receive row by inbound id; the second, independent proof that the inbound was really received. */
   inboundReceipt(inboundId: string): AuthorityInboundReceipt | null
-  /** Durable binding from an assistant message id to the Outbox intent that carried its final text. */
-  sentCapture(messageId: string): string | null
+  /**
+   * Durable binding from an assistant message id to the Outbox intent that carried its final text. A legacy single
+   * `intent_id` string and an ordered multi-bubble `intent_ids` array are both accepted; the array shape preserves the
+   * bubble order used by `canonicalSent` aggregation.
+   */
+  sentCapture(messageId: string): AuthoritySentBinding | null
+  /** Optional multi-bubble binding; when implemented it is authoritative over `sentCapture` for this message id. */
+  sentCaptureIntents?(messageId: string): readonly string[] | null
+  /** Optional verbatim body of one durably sent intent, used to join multi-bubble canonical text. */
+  sentReceiptText?(intentId: string): string | null
   /** Whether this DSH session is a Dialogue role session (the only place an assistant final may be captured). */
   dialogueSession(sessionId: string): boolean
   /** Canonical durable source facts. Missing/unknown sources are refused by maintenance authorization. */
@@ -257,8 +273,11 @@ export interface MyFishMemoryAuthority {
    * its Outbox intent is durably `sent`, and an unbound assistant message in such a session is a *candidate* final
    * (`RECEIPT_NOT_SENT`) that the runtime may defer until the Router records the binding. On replay an unbound
    * message is refused (`SENT_UNBOUND`), so rejected drafts wait and then drop instead of being captured.
+   * A multi-bubble binding (array of intent ids) aggregates only the bubbles whose own receipt is `sent`; the result
+   * carries the first sent `intent_id` plus the concatenated sent text, and never includes drafts or cancelled bubbles.
    */
-  canonicalSent(event: unknown, context?: { readonly sessionId?: string | null; readonly replay?: boolean }): { readonly ok: true; readonly intent_id: string } | { readonly ok: false; readonly code: string }
+  canonicalSent(event: unknown, context?: { readonly sessionId?: string | null; readonly replay?: boolean }):
+    { readonly ok: true; readonly intent_id: string; readonly text?: string } | { readonly ok: false; readonly code: string }
   /** Boolean convenience for the upstream capture gate (same checks, no payload). */
   isTrustedInbound(event: unknown): boolean
   isConfirmedSent(event: unknown): boolean
@@ -414,14 +433,52 @@ export function createMyFishMemoryAuthority(source: MyFishMemoryAuthoritySource)
     if (bound.text.trim() === '') return { ok: false, code: 'INBOUND_EMPTY' }
     return { ok: true, ...bound }
   }
+  /**
+   * Normalize a durable sent binding to an ordered intent-id list. The legacy shape is a single string; the D8 shape
+   * is an ordered array of per-bubble intent ids. Anything malformed fails closed as "no binding".
+   */
+  const normalizeIntentList = (value: readonly unknown[]): string[] | null => {
+    const ids: string[] = []
+    for (const id of value) {
+      if (typeof id !== 'string' || id === '') return null
+      if (!ids.includes(id)) ids.push(id)
+    }
+    return ids.length === 0 ? null : ids
+  }
+  const normalizeSentBinding = (value: AuthoritySentBinding | null): string[] | null => {
+    if (typeof value === 'string') return value === '' ? null : [value]
+    if (Array.isArray(value)) return normalizeIntentList(value)
+    if (typeof value !== 'object' || value === null) return null
+    const row = value as unknown as { readonly intent_id?: string | null; readonly intent_ids?: readonly string[] | null }
+    if (Array.isArray(row.intent_ids)) return normalizeIntentList(row.intent_ids)
+    return typeof row.intent_id === 'string' && row.intent_id !== '' ? [row.intent_id] : null
+  }
+  /**
+   * Full receipt state plus whether it is decidable. Without the optional `receiptStatus` port a missing receipt is
+   * indistinguishable from `pending` vs `dropped`, so it stays a waitable (`determinate: false`) state — never claimed
+   * dropped. A malformed status from a host callback is also treated as undecidable.
+   */
+  const receiptStateOf = (intentId: string): { status: AuthorityReceiptStatus; determinate: boolean } => {
+    if (source.receiptStatus !== undefined) {
+      const status = source.receiptStatus(intentId)
+      return status === 'sent' || status === 'pending' || status === 'dropped' || status === 'missing'
+        ? { status, determinate: true }
+        : { status: 'missing', determinate: false }
+    }
+    return source.sentReceipt(intentId) !== null
+      ? { status: 'sent', determinate: true }
+      : { status: 'missing', determinate: false }
+  }
   const canonicalSent = (
     event: unknown,
     context: { readonly sessionId?: string | null; readonly replay?: boolean } = {},
-  ): { ok: true; intent_id: string } | { ok: false; code: string } => {
+  ): { ok: true; intent_id: string; text?: string } | { ok: false; code: string } => {
     const messageId = messageIdOf(event)
     if (messageId === null) return { ok: false, code: 'MESSAGE_ID_UNKNOWN' }
-    const intent = source.sentCapture(messageId)
-    if (intent !== null) {
+    const binding: AuthoritySentBinding | null = source.sentCaptureIntents?.(messageId) ?? source.sentCapture(messageId)
+    const intentIds = normalizeSentBinding(binding)
+    if (typeof binding === 'string' && intentIds !== null) {
+      const intent = intentIds[0]!
       // rev5 (D1): the receipt state is read in full. A binding whose Outbox intent was durably `dropped` can never
       // become sent — it must be refused with a non-retryable, distinct code (the replay gate dequeues on it) instead
       // of the waitable `RECEIPT_NOT_SENT`, which used to block the whole pending queue behind a stale notice capture.
@@ -433,6 +490,25 @@ export function createMyFishMemoryAuthority(source: MyFishMemoryAuthoritySource)
       const receipt = source.sentReceipt(intent)
       if (receipt === null) return { ok: false, code: 'RECEIPT_NOT_SENT' }
       return { ok: true, intent_id: receipt.intent_id }
+    }
+    if (intentIds !== null) {
+      const states = intentIds.map(intentId => ({ intentId, ...receiptStateOf(intentId) }))
+      // Any in-flight bubble keeps the whole capture waiting; a still-unknown legacy receipt is waitable too.
+      if (states.some(state => state.status === 'pending' || !state.determinate)) return { ok: false, code: 'RECEIPT_NOT_SENT' }
+      const sent = states.filter(state => state.status === 'sent')
+      // Every bound bubble reached a terminal state without one `sent`: the whole multi-bubble reply is dropped.
+      if (sent.length === 0) return { ok: false, code: 'SENT_DROPPED' }
+      const texts: string[] = []
+      let firstIntentId: string | null = null
+      for (const state of sent) {
+        const receipt = source.sentReceipt(state.intentId)
+        if (receipt === null) return { ok: false, code: 'RECEIPT_NOT_SENT' }
+        if (firstIntentId === null) firstIntentId = receipt.intent_id
+        // Only durably sent bubbles contribute text; dropped, pending and cancelled drafts are never mixed in.
+        const text = source.sentReceiptText?.(state.intentId) ?? receipt.text ?? ''
+        if (typeof text === 'string' && text.trim() !== '') texts.push(text)
+      }
+      return { ok: true, intent_id: firstIntentId!, text: texts.join('') }
     }
     // No binding yet: only a Dialogue-session final may wait for one. On replay an unbound message is a rejected
     // draft/regeneration and must drop, not wait forever.
