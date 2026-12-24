@@ -450,6 +450,11 @@ function isDialogueNotice(job: DialogueJob): boolean {
     return job.kind !== 'reply'
 }
 
+/** Feishu marks a direct chat with `address.direct:'true'` and no `kind`; QQ uses `kind:'private'`. */
+function isPrivateChannel(channel: { readonly address: { readonly kind?: string; readonly direct?: string } }): boolean {
+    return channel.address.kind === 'private' || channel.address.direct === 'true'
+}
+
 /** T05/D1: the ordinary-chat bubble quota; notices are capped at one regardless of audience. */
 export function dialogueBubbleLimit(
     settings: { readonly maxBubblesPrivate: number; readonly maxBubblesGroup: number },
@@ -3347,8 +3352,9 @@ export class Runtime extends Service implements SourceHost {
 
     /** Admission scope of a conversation: group and private never share a barrier. */
     private roleScope(trigger: Trigger): string {
-        const kind = trigger.channel?.address?.kind === 'private' ? 'private' : 'group'
-        return `qq:${kind}:${trigger.channel?.thread ?? trigger.threads[0]?.id ?? 'unknown'}`
+        const channel = trigger.channel
+        const kind = channel !== undefined && isPrivateChannel(channel) ? 'private' : 'group'
+        return `qq:${kind}:${channel?.thread ?? trigger.threads[0]?.id ?? 'unknown'}`
     }
     private budget(id: string): RoleBudget {
         let budget = this.roleBudgets.get(id)
@@ -4374,7 +4380,7 @@ export class Runtime extends Service implements SourceHost {
     }
     /** Expresses a persisted approval outcome through the Dialogue closed schema; the fixed text is mouth-failure-only. */
     private enqueueApprovalStatus(trigger: Trigger, channel: ChannelRef, approvalId: string, status: 'approved' | 'rejected' | 'invalid'): void {
-        const audience: 'group' | 'private' = channel.address.kind === 'private' ? 'private' : 'group'
+        const audience: 'group' | 'private' = isPrivateChannel(channel) ? 'private' : 'group'
         const logical = `dialogue:${audience}:${channel.thread}`
         const notice = { kind: 'approval_status', approval: approvalId.slice(0, 8), status }
         const fallback = status === 'approved' ? '审批已通过。' : status === 'rejected' ? '审批已拒绝。' : '审批未生效。'
@@ -4552,7 +4558,7 @@ export class Runtime extends Service implements SourceHost {
             this.traceRouter('brain-project-notice-duplicate', { triggerId: job.trigger.id, code, receiptId })
             return
         }
-        const audience: 'group' | 'private' = channel.address.kind === 'private' ? 'private' : 'group'
+        const audience: 'group' | 'private' = isPrivateChannel(channel) ? 'private' : 'group'
         const logical = `dialogue:${audience}:${channel.thread}`
         const queued = this.immediateQueues.enqueue('dialogue', logical, { id: receiptId, at: Date.now() })
         if (!queued.accepted) {
@@ -4744,7 +4750,7 @@ export class Runtime extends Service implements SourceHost {
     private enqueueDialogue(trigger: Trigger, clarification: boolean, handoff?: DialogueHandoff, bypass = false): boolean {
         const channel = trigger.channel
         if (channel === undefined) return false
-        const audience: 'group' | 'private' = channel.address.kind === 'private' ? 'private' : 'group'
+        const audience: 'group' | 'private' = isPrivateChannel(channel) ? 'private' : 'group'
         const logical = `dialogue:${audience}:${channel.thread}`
         this.syncDialogueQueueConfig()
         const queued = this.roleQueues.enqueue('dialogue', logical, { id: trigger.id, at: Date.now() })
@@ -4835,7 +4841,7 @@ export class Runtime extends Service implements SourceHost {
         const trigger = latest.trigger
         const channel = trigger.channel
         if (channel === undefined) return undefined
-        const audience: 'group' | 'private' = channel.address.kind === 'private' ? 'private' : 'group'
+        const audience: 'group' | 'private' = isPrivateChannel(channel) ? 'private' : 'group'
         const clarification = inputs.some(input => input.clarification)
         const instruction = clarification
             ? '请简短自然地确认对方指的是哪一个任务，不要透露任务细节。'
@@ -5973,7 +5979,7 @@ export class Runtime extends Service implements SourceHost {
     private enqueueTaskNotice(ticket: Ticket, channel: ChannelRef, filename: string, intentId: string): void {
         const origin = this.store.triggers.get(ticket.origin.triggerId)
         if (origin === undefined) return
-        const audience: 'group' | 'private' = channel.address.kind === 'private' ? 'private' : 'group'
+        const audience: 'group' | 'private' = isPrivateChannel(channel) ? 'private' : 'group'
         const logical = `dialogue:${audience}:${channel.thread}`
         // A3: the published-document notice carries the full contract projection — D15 `terminal`, the ledger state, the
         // document's publication fact, and the one Outbox's delivery fact for THIS intent (never a result number or a body).
