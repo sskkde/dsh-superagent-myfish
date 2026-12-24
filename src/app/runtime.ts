@@ -4752,8 +4752,10 @@ export class Runtime extends Service implements SourceHost {
             this.traceRouter('dialogue-queue-refused', { logical, triggerId: trigger.id, code: queued.code ?? 'unknown' })
             this.ctx.logger.warn('dsh-superagent: dialogue queue full for %s', logical); return false
         }
-        let pending = this.dialoguePending.get(logical)
-        if (pending === undefined) { pending = new Map(); this.dialoguePending.set(logical, pending) }
+        let outer = this.dialoguePending instanceof Map ? this.dialoguePending : undefined
+        if (outer === undefined) { outer = new Map(); this.dialoguePending = outer }
+        let pending = outer.get(logical)
+        if (pending === undefined) { pending = new Map(); outer.set(logical, pending) }
         pending.set(trigger.id, { trigger, clarification, ...(handoff === undefined ? {} : { handoff }), bypass })
         if (audience === 'private') this.privateThreadOwners.set(channel.thread, trigger.actor.id)
         this.recordRoleHistory(logical, { id: trigger.id, at: trigger.at, kind: 'user', text: trigger.text })
@@ -5484,7 +5486,6 @@ export class Runtime extends Service implements SourceHost {
             if (emitted.code === 'USER_INTERRUPTED') { state.interrupted = true; concludeToolTurn(exec) }
             return { ok: false, code: emitted.code, sent: state.bubbles }
         }
-        if (state.bubbles >= state.maxBubbles || state.nextBubbleIndex >= state.maxBubbles) { state.concluded = true; concludeToolTurn(exec) }
         return { ok: true, index, receipt_id: emitted.receiptId, bubbles: state.bubbles, remaining: Math.max(0, state.maxBubbles - state.bubbles) }
     }
     /** T05/D3: `react_emoji` tool body; the target message id is always the host-bound `source_event_id`. */
