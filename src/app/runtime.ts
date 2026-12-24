@@ -394,6 +394,8 @@ interface DialogueQueueInput {
 interface DialogueToolSentBubble {
     readonly receiptId: string
     readonly text: string
+    /** Bubble position in this turn; parallel tool calls claim it synchronously before any await. */
+    readonly index: number
 }
 
 /**
@@ -417,6 +419,8 @@ interface DialogueToolTurnState {
     readonly typingEnabled: boolean
     readonly typingChannel: 'private' | 'group' | 'task'
     bubbles: number
+    /** Next bubble index claimed synchronously; parallel tool calls must not all observe the same count. */
+    nextBubbleIndex: number
     emojis: number
     steps: number
     interrupted: boolean
@@ -4919,6 +4923,7 @@ export class Runtime extends Service implements SourceHost {
 
     /** R4 §6.2 / D8: durable binding from one assistant tool message to every Outbox intent it actually produced. */
     private recordSentCapture(messageId: string, intentIds: string | readonly string[], channel: ChannelRef, kind: DialogueJob['kind']): void {
+        const bubbleList = Array.isArray(intentIds)
         const normalized = [...new Set((typeof intentIds === 'string' ? [intentIds] : intentIds)
             .filter((intentId): intentId is string => typeof intentId === 'string' && intentId !== ''))]
         if (messageId === '' || normalized.length === 0) return
@@ -4928,7 +4933,9 @@ export class Runtime extends Service implements SourceHost {
         const ambiguous = kind === 'reply' && normalized.some(intentId => this.otherSentCaptureExists(intentId, messageId))
         const row: SentCaptureRow = {
             schema_version: 1, intent_id: first,
-            ...(normalized.length > 1 ? { intent_ids: Object.freeze([...normalized]) } : {}),
+            // D8: every tool-loop bubble binding keeps the ordered list even when it has one element, so the memory
+            // authority can return the authoritative body; only the legacy single-receipt path stays a bare string.
+            ...(bubbleList ? { intent_ids: Object.freeze([...normalized]) } : {}),
             at: new Date().toISOString(),
         }
         this.store.set(`${CAPTURE_SENT_PREFIX}${messageId}`, row)
@@ -5137,6 +5144,11 @@ export class Runtime extends Service implements SourceHost {
         // D5: only a long idle period rotates a Dialogue generation; the rotated first turn gets a lightweight handoff seed.
         const rotated = this.rotateColdRole(job.logicalSessionId, 'dialogue')
         job.generation = this.sessionGeneration(job.logicalSessionId)
+        // T05/D4: a Dialogue turn owns a fresh tool-step budget. `budget()` survives across role turns by logical session,
+        // so without this reset the second and later turns would inherit the previous turn's dispatch count and elapsed time.
+        this.budget(job.logicalSessionId).dispatches = 0
+        this.budget(job.logicalSessionId).argsDigest = digestOf({})
+        this.budget(job.logicalSessionId).startedAt = Date.now()
         // Prepare point of the four-barrier (E03): a denied scope or a revoked consumed source never opens a turn.
         this.admission.assert(job.scope)
         this.assertSourcesCurrent(job.logicalSessionId, job.generation)
@@ -5270,7 +5282,7 @@ export class Runtime extends Service implements SourceHost {
             notice, allowSilent: !notice,
             typingEnabled: dialogue.typingEnabled && job.audience === 'private',
             typingChannel: job.channel?.address.kind === 'group' ? 'group' : job.audience,
-            bubbles: 0, emojis: 0, steps: 0, interrupted: false, concluded: false, typingStarted: false,
+            bubbles: 0, nextBubbleIndex: 0, emojis: 0, steps: 0, interrupted: false, concluded: false, typingStarted: false,
             sent: [], captureByMessage: new Map(),
         }
         this.dialogueToolTurns.set(job.logicalSessionId, state)
@@ -5279,9 +5291,9 @@ export class Runtime extends Service implements SourceHost {
             const seed = rotated ? this.roleHandoffSeed(job.logicalSessionId, 'dialogue') : ''
             let reply = await this.askDialogue(job, agent, `${job.prompt}${dialogueToolProtocol(dialogue, notice)}${seed}\n\n现在时间：${now}`, true, inboundRef)
             if (controller.signal.aborted) state.interrupted = true
-            // D7: no tool call + a valid bare text -> one short correction round; never silently lose a real sentence.
-            if (!state.interrupted && state.steps === 0 && reply.text.trim() !== ''
-                && validateDialogueFinal({ kind: 'chat', text: reply.text }).ok) {
+            // D7: no tool call + a non-empty bare text -> one short correction round; never silently lose a real
+            // sentence. The first text need not already pass validation: any direct text is the wrong protocol.
+            if (!state.interrupted && state.steps === 0 && reply.text.trim() !== '') {
                 this.traceRouter('dialogue-tool-loop-bare-text', {
                     logicalSessionId: job.logicalSessionId, triggerId: job.trigger.id, messageId: reply.messageId,
                 })
@@ -5302,8 +5314,11 @@ export class Runtime extends Service implements SourceHost {
                 } else {
                     await this.dialogueFallbackOrSilent(state)
                 }
-            } else if (!state.interrupted && state.sent.length === 0 && state.emojis === 0) {
-                // A tool turn that ended without any visible expression: notices must still say their fixed fallback.
+            } else if (!state.interrupted && state.sent.length === 0
+                && (state.notice || (state.emojis === 0 && !state.concluded))) {
+                // D1: a task notice must always end with its one complete text bubble — even if the model only reacted
+                // with an emoji or finished `done` without text. Ordinary chat may end silently only when it did not
+                // explicitly conclude; an emoji-only `silent` chat stays silent.
                 await this.dialogueFallbackOrSilent(state)
             }
             if (state.interrupted) this.traceRouter('dialogue-tool-loop-interrupted', {
@@ -5438,7 +5453,11 @@ export class Runtime extends Service implements SourceHost {
         const state = this.dialogueToolTurns.get(logicalSessionId)
         const refused = this.dialogueToolGuard(state, exec)
         if (refused !== undefined || state === undefined) return { ok: false, code: refused ?? 'DIALOGUE_TURN_NOT_ACTIVE' }
-        if (state.bubbles >= state.maxBubbles) { concludeToolTurn(exec); return { ok: false, code: 'BUBBLE_LIMIT' } }
+        if (state.nextBubbleIndex >= state.maxBubbles) { concludeToolTurn(exec); return { ok: false, code: 'BUBBLE_LIMIT' } }
+        // Claim the position synchronously: DSH may execute parallel `send_bubble` calls in one step, and every bubble
+        // must get its own receipt id and rhythm slot before the first await.
+        const index = state.nextBubbleIndex
+        state.nextBubbleIndex += 1
         const text = truncateDialogueBubble(args.text, state.maxBubbleChars)
         if (text !== args.text) {
             this.traceRouter('dialogue-bubble-truncated', {
@@ -5447,7 +5466,6 @@ export class Runtime extends Service implements SourceHost {
         }
         const checked = validateDialogueFinal({ kind: 'chat', text })
         if (!checked.ok || checked.value.kind !== 'chat') return { ok: false, code: checked.ok ? 'DIALOGUE_UNEXPECTED_KIND' : checked.code }
-        const index = state.bubbles
         if (index > 0) {
             const delay = computeBubbleDelayMs(checked.value.text, { index, ...(args.pause_ms === undefined ? {} : { pause_ms: args.pause_ms }) })
             if (delay > 0) {
@@ -5466,7 +5484,7 @@ export class Runtime extends Service implements SourceHost {
             if (emitted.code === 'USER_INTERRUPTED') { state.interrupted = true; concludeToolTurn(exec) }
             return { ok: false, code: emitted.code, sent: state.bubbles }
         }
-        if (state.bubbles >= state.maxBubbles) { state.concluded = true; concludeToolTurn(exec) }
+        if (state.bubbles >= state.maxBubbles || state.nextBubbleIndex >= state.maxBubbles) { state.concluded = true; concludeToolTurn(exec) }
         return { ok: true, index, receipt_id: emitted.receiptId, bubbles: state.bubbles, remaining: Math.max(0, state.maxBubbles - state.bubbles) }
     }
     /** T05/D3: `react_emoji` tool body; the target message id is always the host-bound `source_event_id`. */
@@ -5482,6 +5500,23 @@ export class Runtime extends Service implements SourceHost {
         if (messageId === undefined || messageId === '') return { ok: false, code: 'SOURCE_MESSAGE_UNAVAILABLE' }
         const conversationId = state.job.channel?.address?.conversation_id ?? state.job.trigger.channel?.address?.conversation_id
         if (typeof conversationId !== 'string' || conversationId === '') return { ok: false, code: 'DIALOGUE_CHANNEL_MISSING' }
+        // D3/D8: an emoji reaction is an outbound side effect too — apply the same E03 four-barrier check before it.
+        try {
+            this.admission.assert(state.job.scope)
+            this.roleSessions.validateCurrent(state.roleInput)
+            this.admission.assert(state.job.scope)
+            this.assertSourcesCurrent(state.logicalSessionId, state.job.generation)
+            if (state.interrupted || state.controller.signal.aborted) {
+                state.interrupted = true
+                concludeToolTurn(exec)
+                return { ok: false, code: 'USER_INTERRUPTED' }
+            }
+        } catch (error) {
+            this.traceRouter('dialogue-emoji-refused', {
+                logicalSessionId, emoji: reaction.emoji, error: taskErrorCode(error),
+            })
+            return { ok: false, code: taskErrorCode(error) }
+        }
         // Attempts count, not successes: a missing bridge may not be retried into a spam loop inside one turn.
         state.emojis += 1
         try {
