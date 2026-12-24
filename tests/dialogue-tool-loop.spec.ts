@@ -137,6 +137,7 @@ describe('Dialogue tool loop through the host executor (D1/D2/D4/D8)', () => {
     ])
     expect(results.every(result => result.ok === true)).toBe(true)
     expect(await h.runTool(sessionId, 'finish_turn', { mode: 'done' })).toMatchObject({ ok: true, bubbles: 2 })
+    console.warn('[DIALOGUE_DEBUG] test-after-finish')
     agent.status = 'idle'
     // Unit host: settle queued reply receipts as sent so the canonical text path can be asserted without a real bridge.
     for (const receipt of h.runtime.store.receipts.waiting()) h.runtime.store.receipts.settle(receipt as never, 'sent')

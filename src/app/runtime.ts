@@ -5544,6 +5544,7 @@ export class Runtime extends Service implements SourceHost {
         if (args.mode === 'silent' && !state.allowSilent) return { ok: false, code: 'SILENT_FORBIDDEN' }
         state.concluded = true
         concludeToolTurn(exec)
+        console.warn(`[DIALOGUE_DEBUG] finish-exit ${logicalSessionId}`)
         return { ok: true, mode: args.mode, bubbles: state.bubbles }
     }
     /**
