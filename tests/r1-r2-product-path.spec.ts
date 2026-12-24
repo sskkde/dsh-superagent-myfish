@@ -22,7 +22,12 @@ import { feishu, startRuntime, type Host } from './fixtures/host.ts'
 
 const snapshot = { revision: 'core-r1', personaRevision: 'p1', diaryRevision: 'd1', moodRevision: 'm1', moodAsOf: null as string | null, audience: 'owner_private' as const, diary: [] as { entry_id: string; at: string; text: string }[], sections: [] as { id: string; text: string }[] }
 let h: Host
-beforeEach(async () => { h = await startRuntime() })
+beforeEach(async () => {
+  h = await startRuntime()
+  // These R1/R2 product tests predate the T05 tool loop and assert the legacy single-text Dialogue path.
+  const settings = h.runtime.store.settings()
+  h.runtime.store.saveSettings({ ...settings, dialogue: { ...settings.dialogue, toolLoopEnabled: false } })
+})
 afterEach(async () => { await h.stop() })
 
 /** The role Sessions this Runtime created: `RoleSessions` names them `role-<digest>`, never a worker id. */
