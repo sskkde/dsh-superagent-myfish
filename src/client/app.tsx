@@ -1,23 +1,20 @@
-/** Root panel shell: header with global search and glossary, top-level navigation tabs, and active route view. */
+/** Root panel shell: header with global search and glossary, six top-level tabs, and the active route view. */
 import { useCallback, useEffect, useRef, useState, type FormEvent, type ReactNode } from 'react'
 import type { SearchView } from './api.ts'
 import { Button, Dot, Icon, Input, Modal, SegmentedTabs } from './controls.tsx'
 import type { DeploymentForm } from './deployment.tsx'
-import { EvalStatus } from './eval.tsx'
-import { ExecutionStatus } from './execution.tsx'
 import { ticketMark } from './marks.ts'
 import { GLOSSARY, GLOSSARY_VALUES, en, zh, type DshSuperagentKey } from './locales.ts'
+import { MemoryPage } from './memory.tsx'
 import { MyFishPage } from './myfish.tsx'
+import { OrchestrationPage } from './orchestration.tsx'
 import { OverviewPage } from './overview.tsx'
 import { PanelProvider, usePanel, usePanelData } from './provider.tsx'
-import { HOME, TABS, initialLocation, lastSettingsGroup, remember, routeLabel, settingsRoute, type Location, type Route,
-  type Tab } from './route.ts'
+import { QqPage } from './qq.tsx'
+import { HOME, TABS, canonicalRoute, initialLocation, lastSettingsGroup, remember, routeLabel, settingsRoute, tabOf,
+  type Location, type Route, type Tab } from './route.ts'
 import { SettingsPage } from './settings.tsx'
-import { SourceStatus } from './source.tsx'
 import { actorName, errorText, reasonLabel, valueLabel, type T, readableMarkers } from './text.ts'
-import { ThreadPage } from './thread.tsx'
-import { TicketPage } from './ticket.tsx'
-import { TriggerStatus } from './trigger.tsx'
 import { When } from './widgets.tsx'
 
 export interface AppProps {
@@ -80,17 +77,18 @@ function SearchResults({ result, query, onClose }: { result: SearchView; query: 
     </div>
     {!empty && <ul className="dt-list">
       {result.tickets.map(ticket => <Result key={ticket.id} name={<Highlight text={ticket.title} query={query} />}
-        open={go({ page: 'execution', id: ticket.id })}>
+        open={go({ page: 'orchestration', id: ticket.id, query: { tab: 'execution' } })}>
         <span>{t('term.ticket')}</span><span>{ticket.stage === 'ended' ? t('ticket.ended') : ticketMark(t, ticket).label}</span>
       </Result>)}
-      {result.threads.map(thread => <Result key={thread.key} name={readableMarkers(t, thread.title)} open={go({ page: 'trigger',
-        id: thread.key })}>
+      {result.threads.map(thread => <Result key={thread.key} name={readableMarkers(t, thread.title)}
+        open={go({ page: 'orchestration', id: thread.key, query: { tab: 'trigger' } })}>
         <span>{t('term.thread')}</span>
       </Result>)}
       {/* Filtered triggers have no Thread and display their filter reason instead of a link. */}
       {result.items.map(item => <Result key={item.id} name={<Highlight text={readableMarkers(t, item.preview) || t('empty')}
         query={query} />}
-        open={item.filtered === undefined ? go({ page: 'trigger', id: item.threads[0]!, query: { trigger: item.id } }) : undefined}>
+        open={item.filtered === undefined ? go({ page: 'orchestration', id: item.threads[0]!, query: { tab: 'trigger', trigger: item.id } })
+          : undefined}>
         <span>{valueLabel(t, 'source', item.source)}</span><span>{actorName(t, item.actor)}</span><When at={item.at} />
         {item.threadTitle && <span className="dt-ellipsis">{t('inThread', { thread: readableMarkers(t, item.threadTitle) })}</span>}
         {item.filtered !== undefined && <span>{t('searchFiltered', { reason: reasonLabel(t, item.filtered) })}</span>}
@@ -141,22 +139,20 @@ function Header({ masterId }: { masterId: string | undefined }) {
 
 function Pages({ route, openTab, deploymentForm }: { route: Route; openTab: (tab: Tab) => void; deploymentForm: DeploymentForm }) {
   const { t } = usePanel()
-  const { state, error, reload } = usePanelData()
+  const { state, error } = usePanelData()
+  const current = canonicalRoute(route)
+  const active = tabOf(current)
   // Keep the active tab scrolled into view on narrow screens when routes change via links.
-  useEffect(() => { document.getElementById(`dt-tab-${route.page}`)?.scrollIntoView?.({ block: 'nearest', inline: 'nearest' }) }, [route.page])
+  useEffect(() => { document.getElementById(`dt-tab-${active}`)?.scrollIntoView?.({ block: 'nearest', inline: 'nearest' }) }, [active])
   const waiting = error ? <p className="dt-error" role="alert">{error.message}</p> : <p className="dt-hint">{t('loading')}</p>
   const page = (() => {
-    switch (route.page) {
+    switch (current.page) {
       case 'overview': return <OverviewPage />
-      case 'source': return <SourceStatus />
-      case 'trigger': return route.id !== undefined ? <ThreadPage key={route.id} id={route.id} target={route.query?.trigger} />
-        : <TriggerStatus filter={route.query?.filter ?? 'subscribed'} />
-      case 'eval': return <EvalStatus filter={route.query?.filter ?? 'work'} window={route.query?.window}
-        paused={!!state?.paused} />
-      case 'execution': return route.id !== undefined ? <TicketPage key={route.id} id={route.id} />
-        : state ? <ExecutionStatus filter={route.query?.filter ?? 'open'} state={state} reload={reload} /> : waiting
-      case 'myfish': return state ? <MyFishPage /> : waiting
-      case 'settings': return state ? <SettingsPage key={state.masterId} group={route.query.group} query={route.query} state={state}
+      case 'profile': return state ? <MyFishPage /> : waiting
+      case 'qq': return <QqPage />
+      case 'memory': return <MemoryPage />
+      case 'orchestration': return <OrchestrationPage route={current} />
+      case 'settings': return state ? <SettingsPage key={state.masterId} group={current.query.group} query={current.query} state={state}
         deploymentForm={deploymentForm} /> : waiting
     }
   })()
@@ -164,9 +160,9 @@ function Pages({ route, openTab, deploymentForm }: { route: Route; openTab: (tab
     <div className="dt-column">
       <Header masterId={state?.masterId} />
       {error && state && <p className="dt-error" role="status">{error.message}</p>}
-      <SegmentedTabs className="dt-tabs" label={t('pagesLabel')} value={route.page} onChange={openTab}
+      <SegmentedTabs className="dt-tabs" label={t('pagesLabel')} value={active} onChange={openTab}
         items={TABS.map(value => ({ value, label: t(`tab.${value}`), id: `dt-tab-${value}`, panelId: 'dt-page' }))} />
-      <main id="dt-page" role="tabpanel" aria-labelledby={`dt-tab-${route.page}`} className="dt-main">{page}</main>
+      <main id="dt-page" role="tabpanel" aria-labelledby={`dt-tab-${active}`} className="dt-main">{page}</main>
     </div>
   </div>
 }
@@ -179,11 +175,23 @@ export function App({ t, openSession, deploymentForm }: AppProps) {
   const move = useCallback((next: (current: Location) => Pick<Location, 'route' | 'stack'>) =>
     setLocation(current => ({ ...next(current), group: lastSettingsGroup(current) })), [])
   /** Navigates to `route`; `replace` swaps the current entry (filters, paging) instead of pushing a back step. */
-  const navigate = useCallback((route: Route, replace = false) => move(current => ({ route,
+  const navigate = useCallback((route: Route, replace = false) => move(current => ({ route: canonicalRoute(route),
     stack: replace ? current.stack : [...current.stack, current.route].slice(-20) })), [move])
-  const back = useCallback(() => move(current => ({ route: current.stack.at(-1) ?? HOME, stack: current.stack.slice(0, -1) })), [move])
-  const openTab = useCallback((tab: Tab) => move(current => ({ stack: [], route: tab === 'settings'
-    ? settingsRoute(lastSettingsGroup(current)) : { page: tab, id: undefined } })), [move])
+  const back = useCallback(() => move(current => ({ route: current.stack.at(-1) ?? canonicalRoute(HOME), stack: current.stack.slice(0, -1) })), [move])
+  const openTab = useCallback((tab: Tab) => move(current => {
+    const route = ((): Route => {
+      switch (tab) {
+        case 'overview': return { page: 'overview' }
+        case 'profile': return { page: 'profile' }
+        case 'qq': return { page: 'qq' }
+        case 'memory': return { page: 'memory' }
+        case 'orchestration': return { page: 'orchestration', query: { tab: 'source' } }
+        case 'settings': return settingsRoute(lastSettingsGroup(current))
+      }
+      return { page: 'overview' }
+    })()
+    return { stack: [], route }
+  }), [move])
   return <PanelProvider t={t} openSession={openSession} navigate={navigate} back={back} backLabel={routeLabel(t, location.stack.at(-1) ?? HOME)}>
     <Pages route={location.route} openTab={openTab} deploymentForm={deploymentForm} />
   </PanelProvider>

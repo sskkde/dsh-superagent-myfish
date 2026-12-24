@@ -1,12 +1,40 @@
-/** Overview page: pending Tickets requiring human action, active system problems, 24-hour flow counts, and Executor load. */
+/** Overview page: the four component health cards, the unfinished-onboarding banner, and the operational metrics. */
 import type { ReactNode } from 'react'
-import { usePoll, type Problem } from './api.ts'
-import { Button, Icon } from './controls.tsx'
+import type { TagTone } from './controls.tsx'
+import { Button, Icon, Tag } from './controls.tsx'
+import { usePoll, type ConsoleComponentHealth, type Problem } from './api.ts'
 import { useAction, usePanel, usePanelData } from './provider.tsx'
-import { setupPage, settingsRoute, type Route } from './route.ts'
+import { setupPage, type Route } from './route.ts'
 import { TicketLine } from './rows.tsx'
-import { healthText, localized, reasonLabel, valueLabel, readableMarkers } from './text.ts'
+import { healthText, localized, reasonLabel, valueLabel, readableMarkers, when } from './text.ts'
 import { CheckSetupButton, ConfirmButton, Hint, LoadState, Section, SetupMessage } from './widgets.tsx'
+import type { DshSuperagentKey } from './locales.ts'
+
+export type ConsoleComponentState = ConsoleComponentHealth['state']
+
+/** Map a console component state to the palette tag tone shared by the health cards. */
+export function consoleHealthTone(state: ConsoleComponentState): TagTone {
+  switch (state) {
+    case 'ok': return 'success'
+    case 'degraded': return 'warning'
+    case 'down': return 'danger'
+    case 'not_installed': return 'neutral'
+    case 'unknown': return 'quiet'
+  }
+  return 'neutral'
+}
+
+function HealthCard({ health }: { health: ConsoleComponentHealth }) {
+  const { t } = usePanel()
+  return <article className="dt-card" data-state={health.state}>
+    <div className="dt-card-head">
+      <div className="dt-row-main"><div className="dt-row-title"><span className="dt-card-title">{localized(t, health.title)}</span></div></div>
+      <Tag tone={consoleHealthTone(health.state)}>{t(`console.state.${health.state}`)}</Tag>
+    </div>
+    <p className="dt-hint">{health.detail}</p>
+    {!health.installed && <Hint>{t('console.notInstalled')}</Hint>}
+  </article>
+}
 
 function ProblemLine({ problem, onChanged }: { problem: Problem; onChanged: () => Promise<void> }) {
   const { t, call, navigate } = usePanel()
@@ -28,11 +56,11 @@ function ProblemLine({ problem, onChanged }: { problem: Problem; onChanged: () =
     case 'setup': return row(t(problem.place === 'feishu' ? 'problemSetupFeishu' : 'problemSetup'), <p className="dt-error"><SetupMessage
       problem={problem} /></p>,
       setupPage(problem.place), t(`problemSetupFix.${problem.place}`), <CheckSetupButton />)
-    case 'no-source': return row(t('problemNoSource'), undefined, settingsRoute('source'), undefined, go(t('actionOpenSources'),
-      settingsRoute('source')))
-    case 'no-allowed': return row(t('problemNoAllowed'), undefined, settingsRoute('eval'), undefined, go(t('actionAddAllowed'),
-      settingsRoute('eval')))
-    case 'executor-paused': return row(t('problemPaused'), undefined, { page: 'execution' }, undefined,
+    case 'no-source': return row(t('problemNoSource'), undefined, { page: 'orchestration', query: { tab: 'source' } }, undefined,
+      go(t('actionOpenSources'), { page: 'orchestration', query: { tab: 'source' } }))
+    case 'no-allowed': return row(t('problemNoAllowed'), undefined, { page: 'orchestration', query: { tab: 'eval' } }, undefined,
+      go(t('actionAddAllowed'), { page: 'orchestration', query: { tab: 'eval' } }))
+    case 'executor-paused': return row(t('problemPaused'), undefined, { page: 'orchestration', query: { tab: 'execution' } }, undefined,
       <ConfirmButton variant="outline" icon="play" label={t('resumeProcessing')} title={t('resumeProcessing')}
         message={t('resumeProcessingConfirm')}
         onConfirm={async () => { await call('POST executor/pause', { body: { paused: false } }); await onChanged() }} />)
@@ -40,13 +68,13 @@ function ProblemLine({ problem, onChanged }: { problem: Problem; onChanged: () =
     case 'source-error': {
       const health = problem.source.health
       return row(t('sourceError', { source: localized(t, problem.source.title) }), health.code ? worded(healthText(t, health))
-        : raw(health.detail), { page: 'source' }, t('sourceErrorHint'))
+        : raw(health.detail), { page: 'orchestration', query: { tab: 'source' } }, t('sourceErrorHint'))
     }
-    case 'eval-overdue': return row(t('problemEvalOverdue', { thread: readableMarkers(t, problem.thread.title) }), undefined, { page: 'trigger',
-      id: problem.thread.key })
+    case 'eval-overdue': return row(t('problemEvalOverdue', { thread: readableMarkers(t, problem.thread.title) }), undefined,
+      { page: 'orchestration', id: problem.thread.key, query: { tab: 'trigger' } })
     case 'eval-unavailable': return row(t('problemEvalUnavailable', { thread: readableMarkers(t, problem.thread.title) }), raw(reasonLabel(t,
       problem.reason)),
-      { page: 'trigger', id: problem.thread.key, query: { trigger: problem.triggerId } }, undefined, <>
+      { page: 'orchestration', id: problem.thread.key, query: { tab: 'trigger', trigger: problem.triggerId } }, undefined, <>
         <Button variant="outline" size="sm" icon={<Icon name="refresh" size={14} />} disabled={post.busy}
           onClick={() => { void post.run(() => call('POST triggers/:id/requeue', { id: problem.triggerId })) }}>{t('requeue')}</Button>
         <Button variant="outline" size="sm" icon={<Icon name="dismiss" size={14} />} disabled={post.busy}
@@ -61,8 +89,15 @@ function ProblemLine({ problem, onChanged }: { problem: Problem; onChanged: () =
 export function OverviewPage() {
   const { t, call, navigate } = usePanel()
   const { setup } = usePanelData()
-  const { data, error, reload } = usePoll(() => call('GET overview'), [])
-  if (!data) return <LoadState error={error} loading />
+  const consolePoll = usePoll(() => call('GET console/overview'), [call])
+  const operationalPoll = usePoll(() => call('GET overview'), [call])
+  const consoleView = consolePoll.data
+  const data = operationalPoll.data
+  if (!consoleView && !data) {
+    const failure = consolePoll.error ?? operationalPoll.error
+    return <LoadState error={failure} loading={failure === undefined} />
+  }
+  const missing = consoleView ? consoleView.onboarding.missingFields.map(key => t(`profile.field.${key}` as DshSuperagentKey)) : []
   const stat = (label: string, value: ReactNode, route?: Route) => <span className="dt-stat">
     <span className="dt-stat-label">{label}</span>
     {route ? <button type="button" className="dt-textlink dt-stat-value" onClick={() => navigate(route)}>{value}</button> : <span
@@ -70,34 +105,61 @@ export function OverviewPage() {
   </span>
   const more = (route: Route) => <button type="button" className="dt-textlink dt-more-link"
     onClick={() => navigate(route)}>{t('details')}</button>
-  return <>
-    {error && <LoadState error={error} loading={false} />}
-    <Section title={t('pendingTickets')} count={data.person.length}>
-      {data.person.length ? <ul className="dt-list dt-cards">{data.person.map(ticket => <TicketLine key={ticket.id} ticket={ticket} question
-        onChanged={reload} />)}</ul>
-        : <Hint>{t('needsYouNone')}</Hint>}
-    </Section>
-    {data.problems.length > 0 && <Section title={t('problems')} count={data.problems.length}>
-      <ul className="dt-list dt-cards">{data.problems.map((problem, index) => <ProblemLine key={index} problem={problem}
-        onChanged={reload} />)}</ul>
-    </Section>}
-    <Section title={t('lastDay')} action={more({ page: 'trigger', query: { filter: 'recent' } })}>
-      {/* Received and evaluated counts operate on Triggers rather than Threads or Decisions, so they do not link to filtered views. */}
-      <div className="dt-stats">
-        {stat(t('flowReceivedLabel'), data.flow.received)}
-        {stat(t('flowFilteredLabel'), data.flow.filtered, data.flow.filtered ? { page: 'source' } : undefined)}
-        {stat(t('flowJudgedLabel'), data.flow.judged)}
-        {stat(t('flowAcceptedLabel'), data.flow.accepted, { page: 'eval', query: { window: '24h' } })}
-        {data.flow.dropped > 0 && stat(t('flowDroppedLabel'), data.flow.dropped, { page: 'source' })}
+  return <div className="dt-form">
+    {consolePoll.error && <p className="dt-error" role="status">{consolePoll.error.message}</p>}
+    {operationalPoll.error && <p className="dt-error" role="status">{operationalPoll.error.message}</p>}
+    {consoleView && consoleView.onboarding.visible && !consoleView.onboarding.completed && <section className="dt-card"
+      aria-label={t('overview.onboardingTitle')}>
+      <div className="dt-card-head"><div className="dt-row-main"><div className="dt-row-title">
+        <span className="dt-card-title">{t('overview.onboardingTitle')}</span>
+      </div></div><Icon name="user" /></div>
+      <p className="dt-hint">{t('overview.onboardingHint')}</p>
+      <p className="dt-hint">{missing.length ? t('overview.missingFields', { fields: missing.join(t('listSeparator')) })
+        : t('overview.readyToComplete')}</p>
+      <div className="dt-row-buttons">
+        <Button variant="primary" size="sm" icon={<Icon name="chevron-right" size={14} />}
+          onClick={() => navigate({ page: 'profile' })}>{t('overview.openProfile')}</Button>
       </div>
-    </Section>
-    <Section title={t('term.executor')} action={more({ page: 'execution' })}>
-      {/* Pauses surface in `problems` above, so Executor counts render the same in both states; while setup waits, nothing runs. */}
-      {setup?.problem ? <Hint>{t('executorWaitingSetup')}</Hint> : <div className="dt-stats">
-        {stat(t('executingLabel'), `${data.executor.running} / ${data.executor.maxWorkers}`)}
-        {stat(t('queuedLabel'), data.executor.queued)}
-        {stat(t('idleLabel'), data.executor.idle)}
-      </div>}
-    </Section>
-  </>
+    </section>}
+    {consoleView && <section className="dt-section">
+      <h2 className="dt-section-title"><span className="dt-section-name">{t('overview.components')}</span>
+        <span className="dt-count">{consoleView.components.length}</span>
+        <Button variant="ghost" size="sm" icon={<Icon name="refresh" size={14} />} aria-label={t('retry')} title={t('retry')}
+          onClick={() => { void consolePoll.reload() }} /></h2>
+      <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(220px, 1fr))', gap: '12px' }}>
+        {consoleView.components.map(health => <HealthCard key={health.id} health={health} />)}
+      </div>
+      {!consoleView.components.length && <Hint>{t('empty')}</Hint>}
+    </section>}
+    {data && <>
+      <Section title={t('pendingTickets')} count={data.person.length}>
+        {data.person.length ? <ul className="dt-list dt-cards">{data.person.map(ticket => <TicketLine key={ticket.id} ticket={ticket} question
+          onChanged={operationalPoll.reload} />)}</ul>
+          : <Hint>{t('needsYouNone')}</Hint>}
+      </Section>
+      {data.problems.length > 0 && <Section title={t('problems')} count={data.problems.length}>
+        <ul className="dt-list dt-cards">{data.problems.map((problem, index) => <ProblemLine key={index} problem={problem}
+          onChanged={operationalPoll.reload} />)}</ul>
+      </Section>}
+      <Section title={t('lastDay')} action={more({ page: 'orchestration', query: { tab: 'trigger', filter: 'recent' } })}>
+        {/* Received and evaluated counts operate on Triggers rather than Threads or Decisions, so they do not link to filtered views. */}
+        <div className="dt-stats">
+          {stat(t('flowReceivedLabel'), data.flow.received)}
+          {stat(t('flowFilteredLabel'), data.flow.filtered, data.flow.filtered ? { page: 'orchestration', query: { tab: 'source' } } : undefined)}
+          {stat(t('flowJudgedLabel'), data.flow.judged)}
+          {stat(t('flowAcceptedLabel'), data.flow.accepted, { page: 'orchestration', query: { tab: 'eval', window: '24h' } })}
+          {data.flow.dropped > 0 && stat(t('flowDroppedLabel'), data.flow.dropped, { page: 'orchestration', query: { tab: 'source' } })}
+        </div>
+      </Section>
+      <Section title={t('term.executor')} action={more({ page: 'orchestration', query: { tab: 'execution' } })}>
+        {/* Pauses surface in `problems` above, so Executor counts render the same in both states; while setup waits, nothing runs. */}
+        {setup?.problem ? <Hint>{t('executorWaitingSetup')}</Hint> : <div className="dt-stats">
+          {stat(t('executingLabel'), `${data.executor.running} / ${data.executor.maxWorkers}`)}
+          {stat(t('queuedLabel'), data.executor.queued)}
+          {stat(t('idleLabel'), data.executor.idle)}
+        </div>}
+      </Section>
+    </>}
+    {consoleView && <Hint>{t('overview.generatedAt', { time: when(consoleView.generatedAt, t('lang')) })}</Hint>}
+  </div>
 }
