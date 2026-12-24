@@ -151,6 +151,25 @@ describe('Dialogue tool loop through the host executor (D1/D2/D4/D8)', () => {
     expect(projection?.replies?.at(-1)).toMatchObject({ receipt_id: `dialogue:${trigger.id}:b0`, text: '第一句。第二句。' })
   })
 
+  it('binds a single tool bubble to intent_ids so the memory authority still returns the sent text', async () => {
+    const h = await startDialogueHost({ debounceCoalesceMs: 0, debounceMaxWaitMs: 0 })
+    const trigger = feishu('9105', '@bot 单条')
+    const sessionId = await startDialogueTurn(h, trigger)
+    const agent = fakeAgent(h, sessionId)
+    agent.session.append('assistant/message', { message: { id: 'assistant-single-bubble', content: [] } })
+
+    expect(await h.runTool(sessionId, 'send_bubble', { text: '单条回复。', pause_ms: 0 })).toMatchObject({ ok: true })
+    expect(await h.runTool(sessionId, 'finish_turn', { mode: 'done' })).toMatchObject({ ok: true, bubbles: 1 })
+    agent.status = 'idle'
+
+    await waitFor(() => h.runtime.store.receipts.get(`dialogue:${trigger.id}:b0`)?.status === 'sent')
+    const row = h.runtime.store.get(`myfish:capture:sent:assistant-single-bubble`) as { intent_ids?: readonly string[] } | undefined
+    expect(row?.intent_ids).toEqual([`dialogue:${trigger.id}:b0`])
+    const authority = (h.runtime as unknown as { memoryAuthority: { canonicalSent(event: unknown): unknown } }).memoryAuthority
+    expect(authority.canonicalSent({ type: 'assistant/message', data: { message: { id: 'assistant-single-bubble' } } }))
+      .toEqual({ ok: true, intent_id: `dialogue:${trigger.id}:b0`, text: '单条回复。' })
+  })
+
   it('enforces the group quota at two bubbles and concludes the turn at the hard limit', async () => {
     const h = await startDialogueHost({ debounceCoalesceMs: 0, debounceMaxWaitMs: 0 })
     const trigger = feishu('9102', '@bot 群聊')
