@@ -5461,6 +5461,7 @@ export class Runtime extends Service implements SourceHost {
     }
     /** T05/D4: `send_bubble` tool body. */
     private async dialogueSendBubble(logicalSessionId: string, args: { text: string; pause_ms?: number }, exec: ToolRunContext): Promise<Record<string, unknown>> {
+        console.warn(`[DIALOGUE_DEBUG] send-enter ${logicalSessionId} ${args.text}`)
         const state = this.dialogueToolTurns.get(logicalSessionId)
         const refused = this.dialogueToolGuard(state, exec)
         if (refused !== undefined || state === undefined) return { ok: false, code: refused ?? 'DIALOGUE_TURN_NOT_ACTIVE' }
@@ -5490,7 +5491,9 @@ export class Runtime extends Service implements SourceHost {
                 }
             }
         }
+        console.warn(`[DIALOGUE_DEBUG] send-before-emit ${logicalSessionId} index=${index}`)
         const emitted = await this.emitDialogueBubble(state, checked.value.text, index, this.currentAssistantMessageId(state.agent))
+        console.warn(`[DIALOGUE_DEBUG] send-after-emit ${logicalSessionId} ok=${emitted.ok} code=${'code' in emitted ? emitted.code : ''}`)
         if (!emitted.ok) {
             if (emitted.code === 'USER_INTERRUPTED') { state.interrupted = true; concludeToolTurn(exec) }
             return { ok: false, code: emitted.code, sent: state.bubbles }
@@ -5534,6 +5537,7 @@ export class Runtime extends Service implements SourceHost {
     }
     /** T05/D2: `finish_turn` tool body; `silent` is forbidden for every task-notice turn. */
     private dialogueFinishTurn(logicalSessionId: string, args: { mode: 'done' | 'silent' }, exec: ToolRunContext): Record<string, unknown> {
+        console.warn(`[DIALOGUE_DEBUG] finish-enter ${logicalSessionId}`)
         const state = this.dialogueToolTurns.get(logicalSessionId)
         const refused = this.dialogueToolGuard(state, exec, true)
         if (refused !== undefined || state === undefined) return { ok: false, code: refused ?? 'DIALOGUE_TURN_NOT_ACTIVE' }
