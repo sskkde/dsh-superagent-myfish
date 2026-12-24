@@ -4752,8 +4752,8 @@ export class Runtime extends Service implements SourceHost {
             this.traceRouter('dialogue-queue-refused', { logical, triggerId: trigger.id, code: queued.code ?? 'unknown' })
             this.ctx.logger.warn('dsh-superagent: dialogue queue full for %s', logical); return false
         }
-        let pending = this.dialoguePending instanceof Map ? this.dialoguePending : undefined
-        if (pending === undefined) { pending = new Map(); this.dialoguePending = pending }
+        let pending = this.dialoguePending.get(logical)
+        if (pending === undefined) { pending = new Map(); this.dialoguePending.set(logical, pending) }
         pending.set(trigger.id, { trigger, clarification, ...(handoff === undefined ? {} : { handoff }), bypass })
         if (audience === 'private') this.privateThreadOwners.set(channel.thread, trigger.actor.id)
         this.recordRoleHistory(logical, { id: trigger.id, at: trigger.at, kind: 'user', text: trigger.text })

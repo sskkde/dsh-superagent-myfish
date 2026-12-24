@@ -283,7 +283,7 @@ describe('inbound debounce, typing extension and zero-delay control paths (D6)',
     }
     const works: (() => Promise<void>)[] = []
     runtime.schedule = (_key, work) => { works.push(work) }
-    const turn = vi.fn(async () => {})
+    const turn = vi.fn(async (_job: unknown) => {})
     runtime.dialogueTurn = turn
     const first = feishu('9201', '@bot 第一条')
     const second = feishu('9202', '@bot 第二条')
