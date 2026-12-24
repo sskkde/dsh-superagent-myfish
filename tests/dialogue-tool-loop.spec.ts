@@ -356,6 +356,7 @@ describe('bare-text fallback and one-click rollback (D7/D9)', () => {
     const send = vi.spyOn(h.runtime.outbox, 'send')
     await waitFor(() => h.deliveries.mock.calls.some(([call]) => call.sessionId === sessionId && call.text.includes('回退')))
     agent.session.append('assistant/message', { message: { id: 'assistant-legacy', content: [{ type: 'text', text: '旧路径回复。' }] } })
+    agent.status = 'idle'
     await waitFor(() => send.mock.calls.length === 1)
     expect(send.mock.calls.map(([message]) => ({ id: message.id, text: message.text })))
       .toEqual([{ id: `dialogue:${trigger.id}`, text: '旧路径回复。' }])
