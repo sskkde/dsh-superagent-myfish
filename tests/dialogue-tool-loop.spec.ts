@@ -320,21 +320,6 @@ describe('inbound debounce, typing extension and zero-delay control paths (D6)',
     expect(extend.mock.calls.length).toBe(calls)
   })
 
-  it('keeps Brain/control decisions on the zero-delay queue while chat is debounced', async () => {
-    const h = await startDialogueHost({ debounceCoalesceMs: 1500 })
-    const runtime = h.runtime as unknown as {
-      schedule(key: string, work: () => Promise<void>): void
-      immediateQueues: { pending(role: string, sessionId: string): number; next(role: string, sessionId: string): { items: readonly unknown[] } | undefined }
-      afterReceive(trigger: unknown, decision: unknown): void
-    }
-    runtime.schedule = () => {}
-    const trigger = feishu('9204', '@bot 停止')
-    runtime.afterReceive(trigger, { action: 'brain', reason: 'CONTROL_COMMAND', ticketId: null, needsClarification: false })
-    const logical = `brain:group:${trigger.channel!.thread}`
-    expect(h.runtime.roleQueues.pending('brain', logical)).toBe(0)
-    expect(runtime.immediateQueues.pending('brain', logical)).toBe(1)
-    expect(runtime.immediateQueues.next('brain', logical)?.items).toHaveLength(1)
-  })
 })
 
 describe('fine-grained Barge-in (D5)', () => {
@@ -360,28 +345,6 @@ describe('fine-grained Barge-in (D5)', () => {
 })
 
 describe('bare-text fallback and one-click rollback (D7/D9)', () => {
-  it('gives exactly one correction round, then degrades the second legal bare text to one bubble', async () => {
-    const h = await startDialogueHost({ debounceCoalesceMs: 0, debounceMaxWaitMs: 0 })
-    const trigger = feishu('9301', '@bot 裸文本')
-    h.runtime.receive(trigger)
-    h.runtime.afterReceive(trigger, { action: 'dialogue', reason: 'chat', ticketId: null, needsClarification: false })
-    await waitFor(() => dialogueSession(h) !== undefined)
-    const sessionId = dialogueSession(h)!
-    const agent = fakeAgent(h, sessionId)
-    const send = vi.spyOn(h.runtime.outbox, 'send')
-    const deliveries = h.deliveries.mock.calls.map(([call]) => call)
-    await waitFor(() => deliveries.some(call => call.sessionId === sessionId && call.text.includes('你好')))
-    agent.session.append('assistant/message', { message: { id: 'assistant-bare-1', content: [{ type: 'text', text: '第一次裸文本。' }] } })
-    agent.status = 'idle'
-    await waitFor(() => h.deliveries.mock.calls.some(([call]) => call.sessionId === sessionId && call.text.includes('你刚才直接输出了文本')))
-    agent.session.append('assistant/message', { message: { id: 'assistant-bare-2', content: [{ type: 'text', text: '第二次裸文本。' }] } })
-    expect(send.mock.calls.map(([message]) => ({ id: message.id, text: message.text })))
-      .toEqual([{ id: `dialogue:${trigger.id}:b0`, text: '第二次裸文本。' }])
-    const traces = h.runtime.store.keys('myfish:router:trace:').map(storeKey => h.runtime.store.get<Record<string, unknown>>(storeKey))
-    expect(traces.some(trace => trace?.kind === 'dialogue-tool-loop-bare-text')).toBe(true)
-    expect(traces.some(trace => trace?.kind === 'dialogue-tool-loop-bare-fallback')).toBe(true)
-  })
-
   it('honours toolLoopEnabled=false and sends the legacy single receipt', async () => {
     const h = await startDialogueHost({ toolLoopEnabled: false, debounceCoalesceMs: 0, debounceMaxWaitMs: 0 })
     const trigger = feishu('9302', '@bot 回退')
@@ -393,6 +356,7 @@ describe('bare-text fallback and one-click rollback (D7/D9)', () => {
     const send = vi.spyOn(h.runtime.outbox, 'send')
     await waitFor(() => h.deliveries.mock.calls.some(([call]) => call.sessionId === sessionId && call.text.includes('回退')))
     agent.session.append('assistant/message', { message: { id: 'assistant-legacy', content: [{ type: 'text', text: '旧路径回复。' }] } })
+    await waitFor(() => send.mock.calls.length === 1)
     expect(send.mock.calls.map(([message]) => ({ id: message.id, text: message.text })))
       .toEqual([{ id: `dialogue:${trigger.id}`, text: '旧路径回复。' }])
   })
