@@ -119,6 +119,12 @@ export interface QqChannelHostDeps {
   /** Whether processing is paused under the current settings (Router's policy input). */
   paused?: () => boolean
   /**
+   * T05/D5: one authenticated human inbound reached the Router. Fired after transport auth + ACL and before any
+   * management/onboarding/route branch, so a new message can immediately interrupt the matching live Dialogue turn.
+   * Pure in-memory: no ledger row is written for this signal.
+   */
+  onHumanInbound?: (signal: { channel: 'private' | 'group'; conversationId: string; mentionedBot: boolean; replyToBot: boolean; human: boolean }) => void
+  /**
    * Post-commit dispatch of the Router decision: the product Runtime schedules the Brain or Dialogue role turn. It runs
    * only after the durable receive committed, so no role ever sees a message the ledger does not hold.
    */
@@ -313,6 +319,19 @@ export function createQqChannelHost(deps: QqChannelHostDeps): QqChannelHost {
     if (!bound.ok) return { status: 'rejected', code: bound.error.code }
     const acl = authorize(auth, bound.value.audience, policy)
     if (!acl.ok) return { status: 'rejected', code: acl.code }
+
+    // T05/D5: an authenticated human inbound is the trusted Barge-in signal. It runs before management/onboarding
+    // consumption so even a new control message can stop the previous expression; failures never block the intake.
+    const human = !inbound.signals.injected && !inbound.signals.replayed
+    try {
+      deps.onHumanInbound?.({
+        channel: inbound.channel,
+        conversationId: inbound.conversation_id,
+        mentionedBot: inbound.signals.mentioned_bot === true,
+        replyToBot: inbound.signals.reply_to !== undefined && inbound.signals.reply_to !== null,
+        human,
+      })
+    } catch { /* a Barge-in signal failure must never reject or delay the real inbound */ }
 
     // R4 §8.4: precise management control is consumed here — after transport auth + ACL, BEFORE normal routing/model
     // assembly. Owner-private human events only (checked inside the intake); anything else falls through untouched.
