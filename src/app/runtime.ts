@@ -4774,7 +4774,7 @@ export class Runtime extends Service implements SourceHost {
     private syncDialogueQueueConfig(): void {
         const dialogue = this.dialogueConfig()
         const queue = this.roleQueues as { configure?: (options: { coalesceMs?: number; maxWaitMs?: number }) => unknown } | undefined
-        queue?.configure({ coalesceMs: dialogue.debounceCoalesceMs, maxWaitMs: dialogue.debounceMaxWaitMs })
+        queue?.configure?.({ coalesceMs: dialogue.debounceCoalesceMs, maxWaitMs: dialogue.debounceMaxWaitMs })
     }
     /** One serial drain of the debounced Dialogue chat queue for `logical`. */
     private async drainDialogueQueue(logical: string): Promise<void> {
