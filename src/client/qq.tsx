@@ -204,6 +204,7 @@ function QqSettingsCard({ view, onChanged }: { view: ConsoleQqInstalledView; onC
   const serverDraft = { ...qqDraft(view.access), ...qqDraft(view.switches) }
   const [draft, setDraft] = useState(serverDraft)
   const [dirty, setDirty] = useState(false)
+  const [busy, setBusy] = useState(false)
   const signature = JSON.stringify([view.access, view.switches])
   useEffect(() => {
     const next = { ...qqDraft(view.access), ...qqDraft(view.switches) }
