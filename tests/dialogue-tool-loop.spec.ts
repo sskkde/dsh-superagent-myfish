@@ -319,7 +319,7 @@ describe('Dialogue tool-loop serialization, barge-in and end-to-end capture (D1/
   })
 
   it('creates a Dialogue session immediately for an approval-status notice even with a long debounce window', async () => {
-    const h = await startDialogueHost({ debounceCoalesceMs: 60_000, debounceMaxWaitMs: 60_000 })
+    const h = await startDialogueHost({ debounceCoalesceMs: 10_000, debounceMaxWaitMs: 30_000 })
     const immediateQueues = (h.runtime as unknown as { immediateQueues: { enqueue: (...args: any[]) => unknown } }).immediateQueues
     const roleQueues = (h.runtime as unknown as { roleQueues: { enqueue: (...args: any[]) => unknown } }).roleQueues
     const immediate = vi.spyOn(immediateQueues, 'enqueue')
@@ -339,6 +339,9 @@ describe('Dialogue tool-loop serialization, barge-in and end-to-end capture (D1/
     const trigger = feishu('9505', '@bot 多气泡')
     const sessionId = await startDialogueTurn(h, trigger)
     const agent = fakeAgent(h, sessionId)
+    // Keep the Outbox ledger entirely under this test: the fake host has no real Feishu sender, and a real delivery
+    // attempt could settle these intents as `dropped` before the assertions below mark them sent.
+    const send = vi.spyOn(h.runtime.outbox, 'send').mockImplementation(() => {})
     agent.session.append('assistant/message', { message: { id: 'assistant-multi', content: [] } })
 
     const results = await Promise.all([
@@ -351,10 +354,9 @@ describe('Dialogue tool-loop serialization, barge-in and end-to-end capture (D1/
     const logical = `dialogue:group:${trigger.channel!.thread}`
     await waitFor(() => !(h.runtime as unknown as { dialogueToolTurns: Map<string, unknown> }).dialogueToolTurns.has(logical))
 
-    const b0 = h.runtime.store.receipts.get(`dialogue:${trigger.id}:b0`)!
-    const b1 = h.runtime.store.receipts.get(`dialogue:${trigger.id}:b1`)!
-    h.runtime.store.receipts.settle(b0, 'sent')
-    h.runtime.store.receipts.settle(b1, 'sent')
+    const outbound = send.mock.calls.map(([message]) => message)
+    expect(outbound.map(message => message.id)).toEqual([`dialogue:${trigger.id}:b0`, `dialogue:${trigger.id}:b1`])
+    for (const message of outbound) h.runtime.store.receipts.settle(message, 'sent')
     const authority = (h.runtime as unknown as {
       memoryAuthority: { canonicalSent(event: unknown, context?: { sessionId?: string }): unknown }
     }).memoryAuthority
@@ -491,10 +493,13 @@ describe('bare-text fallback and one-click rollback (D7/D9)', () => {
     const trigger = feishu('9302', '@bot 回退')
     h.runtime.receive(trigger)
     h.runtime.afterReceive(trigger, { action: 'dialogue', reason: 'chat', ticketId: null, needsClarification: false })
-    // D9: the disabled mode must not register send_bubble; locate the Session from the real dialogue delivery instead.
-    await waitFor(() => h.deliveries.mock.calls.some(([call]) => call.text.includes('回退')))
-    const initial = h.deliveries.mock.calls.find(([call]) => call.text.includes('回退'))!
-    const sessionId = initial[0].sessionId
+    // D9: the disabled mode must not register send_bubble; locate the Session from the live role mapping instead of
+    // a Brain candidate delivery that happens to quote the same message text.
+    const logical = `dialogue:group:${trigger.channel!.thread}`
+    await waitFor(() => h.runtime.roleSessions.agentSessionIdOf(logical) !== undefined)
+    const sessionId = h.runtime.roleSessions.agentSessionIdOf(logical)!
+    await waitFor(() => h.deliveries.mock.calls.some(([call]) => call.sessionId === sessionId))
+    const initial = h.deliveries.mock.calls.find(([call]) => call.sessionId === sessionId)!
     expect(h.tools.get(sessionId)?.has('send_bubble')).toBe(false)
     expect(h.tools.get(sessionId)?.has('react_emoji')).toBe(false)
     expect(h.tools.get(sessionId)?.has('finish_turn')).toBe(false)
