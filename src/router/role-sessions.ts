@@ -101,7 +101,7 @@ export interface RoleSessionHost {
      */
     expectedArgsDigest(logicalSessionId: string): string
     /** Active approved trigger argument digests for a batch; omitted hosts keep single-operation validation. */
-    expectedArgsDigests?(logicalSessionId: string): ReadonlySet<string>
+    expectedArgsDigests?(logicalSessionId: string): ReadonlySet<string> | undefined
     /**
      * R3 §3.1: projects the actual call arguments onto the operation the Router approved (e.g. the bound trigger id for a
      * decision tool, or the bound task for the executor tools). Forwarded into the per-call guard; without it the guard
@@ -443,7 +443,9 @@ export class RoleSessions {
         }
         const readExpectedArgsDigests = host.expectedArgsDigests === undefined
             ? undefined
-            : () => host.expectedArgsDigests!(input.logicalSessionId)
+            // A host may return undefined for a role with no Router-approved operation argument (Dialogue tools); the
+            // per-call guard then falls back to the single projection digest instead of a batch set.
+            : () => host.expectedArgsDigests!(input.logicalSessionId) as ReadonlySet<string>
         return installProfile(agentCtx, profile, expected, {
             expectedEpoch: () => host.policyEpoch(input.logicalSessionId),
             admissionDenied: () => host.admissionDenied(input.logicalSessionId, input.generation),

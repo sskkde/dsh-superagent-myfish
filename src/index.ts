@@ -108,6 +108,15 @@ export async function apply(ctx: Context, config: DeploymentConfig): Promise<voi
             => Promise<{ status?: 'sent' | 'unknown' | 'failed'; ok?: boolean; code?: string; provably_not_submitted?: boolean; message_id?: string; reason?: string }>
           sendRouterFile?: (payload: { channel: 'private' | 'group'; conversation_id: string; path: string; name: string; client_msg_id: string }, options?: { capability?: string })
             => Promise<{ status?: 'sent' | 'unknown' | 'failed'; ok?: boolean; code?: string; provably_not_submitted?: boolean; file_id?: string | null; message_id?: string; action?: string; reason?: string }>
+          /** T05/D6: private-chat input status seam (typing/stop); absent on older bridges. */
+          sendRouterInputStatus?: (payload: { channel: 'private' | 'group'; conversation_id: string; event_type: 'typing' | 'stop' }, options?: { capability?: string })
+            => Promise<{ ok?: boolean; code?: string }>
+          /** T05/D3: semantic emoji reaction seam; the host binds the message id. */
+          sendRouterEmojiLike?: (payload: { channel: 'private' | 'group'; conversation_id: string; message_id: string; emoji_id: string }, options?: { capability?: string })
+            => Promise<{ ok?: boolean; code?: string; message_id?: string }>
+          /** T05/D6: private peer typing signal callback registration; returns a disposer. */
+          setRouterTypingHandler?: (handler: ((signal: { channel: 'private'; conversation_id: string; event_type: 'typing' | 'stop'; at_ms: number }) => void) | null, options?: { capability?: string })
+            => (() => void) | { ok: boolean; code?: string } | void
         }
         | undefined
       const register = bridge?.setRouterHandler
@@ -148,6 +157,27 @@ export async function apply(ctx: Context, config: DeploymentConfig): Promise<voi
         if (result.status === undefined) return { status: 'unknown', reason: result.code ?? 'bridge refused the host file send' }
         return result as QqBridgeFileResult
       }
+      // T05/D3/D6: host-only light-interaction seams. A bridge without them degrades to no typing / no emoji reaction;
+      // the text and file delivery paths stay untouched.
+      const sendDialogueInputStatus = async (payload: { channel: 'private' | 'group'; conversation_id: string; event_type: 'typing' | 'stop' })
+        : Promise<{ ok?: boolean; code?: string }> => {
+        if (typeof bridge?.sendRouterInputStatus !== 'function') return { ok: false, code: 'BRIDGE_SEAM_UNAVAILABLE' }
+        try {
+          return await bridge.sendRouterInputStatus(payload, { capability: currentCapability() })
+        } catch {
+          return { ok: false, code: 'BRIDGE_SEAM_UNAVAILABLE' }
+        }
+      }
+      const sendDialogueEmojiLike = async (payload: { channel: 'private' | 'group'; conversation_id: string; message_id: string; emoji_id: string })
+        : Promise<{ ok?: boolean; code?: string; message_id?: string }> => {
+        if (typeof bridge?.sendRouterEmojiLike !== 'function') return { ok: false, code: 'BRIDGE_SEAM_UNAVAILABLE' }
+        try {
+          return await bridge.sendRouterEmojiLike(payload, { capability: currentCapability() })
+        } catch {
+          return { ok: false, code: 'BRIDGE_SEAM_UNAVAILABLE' }
+        }
+      }
+      runtime.setDialogueBridgePorts({ sendInputStatus: sendDialogueInputStatus, sendEmojiLike: sendDialogueEmojiLike })
       // R3 §3.4: the verified file capability is durable KV evidence (registered by the deployment or an approved
       // verification batch), read fresh on every gate — never a peer's self-declared supports=true.
       const fileCapabilities = () => runtime.store.get(KV.channel.capability('qq'))
@@ -188,13 +218,31 @@ export async function apply(ctx: Context, config: DeploymentConfig): Promise<voi
           dispatchApprovedProjectTask: record => runtime.dispatchApprovedProjectTask(record),
         }),
       })
+      // T05/D5: one bounded process-local index shared by the outbound SourceKind and the inbound handler. A `reply_to`
+      // is reply-to-bot ONLY when it names a message this bot's bridge confirmed sending; quoting another user no longer
+      // aborts a group Dialogue turn.
+      const botMessageIds = new Set<string>()
+      const botMessageIndex = {
+        has: (messageId: string): boolean => botMessageIds.has(messageId),
+        remember: (messageId: string): void => {
+          if (messageId === '') return
+          botMessageIds.delete(messageId)
+          botMessageIds.add(messageId)
+          while (botMessageIds.size > 512) {
+            const oldest = botMessageIds.values().next().value
+            if (oldest === undefined) break
+            botMessageIds.delete(oldest)
+          }
+        },
+      }
       const channel = createQqChannelHost({ store: runtime.store, receive: trigger => runtime.receive(trigger), policy: currentPolicy,
         transportToken: currentToken, sendViaBridge, sendViaBridgeFile, fileCapabilities, paused: () => runtime.processingPaused,
         afterReceive: (trigger, decision) => runtime.afterReceive(trigger, decision), myFishManagement, tierManagement, projectManagement,
-        toolBundleManagement, onboarding: runtime.onboarding, jevObservation: input => runtime.observeJev(input) })
+        toolBundleManagement, onboarding: runtime.onboarding, jevObservation: input => runtime.observeJev(input),
+        onHumanInbound: signal => runtime.noteDialogueInbound(signal), botMessageIndex })
       child.effect(() => () => channel.close())
       // router-only 出站走原 Outbox → SourceRegistry → 桥发送 seam（唯一发送事实源）
-      runtime.sources.register(qqSourceKind({ sendViaBridge, sendViaBridgeFile, fileCapabilities, policy: currentPolicy }) as never)
+      runtime.sources.register(qqSourceKind({ sendViaBridge, sendViaBridgeFile, fileCapabilities, policy: currentPolicy, botMessageIndex }) as never)
       const registration = register({
         // 桥的 transport 认证合同：`authenticate(token, botId)` → `{ ok, session_id }`（与 QQ 桥单测同一契约）
         authenticate: (token: string, botId: number) => channel.authenticateTransport(token, botId),
@@ -205,6 +253,17 @@ export async function apply(ctx: Context, config: DeploymentConfig): Promise<voi
         ctx.logger.warn('dsh-superagent: qq bridge refused the router handler registration: %s', String(registration.code ?? 'unknown'))
       }
       child.effect(() => () => { if (typeof registration === 'function') registration() })
+      // T05/D6: the bridge's peer-typing notice is a pure in-memory signal; no ledger row, no reply. Older bridges
+      // without the seam keep the debounce window static.
+      if (typeof bridge?.setRouterTypingHandler === 'function') {
+        const typingRegistration = bridge.setRouterTypingHandler(
+          signal => runtime.notePeerTyping(signal), { capability: currentCapability() })
+        if (typeof typingRegistration === 'function') child.effect(() => () => typingRegistration())
+        else if (typingRegistration !== undefined && typingRegistration !== null
+          && typeof typingRegistration === 'object' && 'ok' in typingRegistration && typingRegistration.ok === false) {
+          ctx.logger.warn('dsh-superagent: qq bridge refused the typing handler registration: %s', String(typingRegistration.code ?? 'unknown'))
+        }
+      }
     } catch (error) {
       ctx.logger.warn('dsh-superagent: qq channel registration failed: %s', String(error))
     }

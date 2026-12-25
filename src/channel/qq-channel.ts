@@ -76,6 +76,12 @@ export interface QqBridgeFileResult {
   reason?: string
 }
 
+/** Shared bounded in-memory index of this bot's outbound message ids; a reply only counts as reply-to-bot when it hits an id the bridge confirmed. */
+export interface QqBotMessageIndex {
+  has(messageId: string): boolean
+  remember(messageId: string): void
+}
+
 /**
  * T06: one owner-private onboarding/profile turn offered at the trusted intake. `handle()` returns the reply the
  * channel must deliver (the state itself is already durable) or `undefined` when the message must fall through to the
@@ -118,6 +124,17 @@ export interface QqChannelHostDeps {
   fileCapabilities?: () => import('../app/artifacts.ts').ChannelCapabilitiesV1 | undefined
   /** Whether processing is paused under the current settings (Router's policy input). */
   paused?: () => boolean
+  /**
+   * T05/D5: one authenticated human inbound reached the Router. Fired after transport auth + ACL and before any
+   * management/onboarding/route branch, so a new message can immediately interrupt the matching live Dialogue turn.
+   * Pure in-memory: no ledger row is written for this signal.
+   */
+  onHumanInbound?: (signal: { channel: 'private' | 'group'; conversationId: string; mentionedBot: boolean; replyToBot: boolean; human: boolean }) => void
+  /**
+   * T05/D5: optional shared index of bot outbound message ids. When present, only a `reply_to` that hits a message this
+   * bot actually sent is treated as reply-to-bot; a user quoting another user's message no longer aborts a group reply.
+   */
+  botMessageIndex?: QqBotMessageIndex
   /**
    * Post-commit dispatch of the Router decision: the product Runtime schedules the Brain or Dialogue role turn. It runs
    * only after the durable receive committed, so no role ever sees a message the ledger does not hold.
@@ -313,6 +330,19 @@ export function createQqChannelHost(deps: QqChannelHostDeps): QqChannelHost {
     if (!bound.ok) return { status: 'rejected', code: bound.error.code }
     const acl = authorize(auth, bound.value.audience, policy)
     if (!acl.ok) return { status: 'rejected', code: acl.code }
+
+    // T05/D5: an authenticated human inbound is the trusted Barge-in signal. It runs before management/onboarding
+    // consumption so even a new control message can stop the previous expression; failures never block the intake.
+    const human = !inbound.signals.injected && !inbound.signals.replayed
+    try {
+      deps.onHumanInbound?.({
+        channel: inbound.channel,
+        conversationId: inbound.conversation_id,
+        mentionedBot: inbound.signals.mentioned_bot === true,
+        replyToBot: inbound.signals.reply_to !== null && deps.botMessageIndex?.has(inbound.signals.reply_to) === true,
+        human,
+      })
+    } catch { /* a Barge-in signal failure must never reject or delay the real inbound */ }
 
     // R4 §8.4: precise management control is consumed here — after transport auth + ACL, BEFORE normal routing/model
     // assembly. Owner-private human events only (checked inside the intake); anything else falls through untouched.
@@ -513,7 +543,7 @@ export function policyAllowsTarget(policy: ChannelPolicy | undefined, address: R
 }
 
 export function qqSourceKind(deps: { sendViaBridge: QqChannelHostDeps['sendViaBridge']; sendViaBridgeFile?: QqChannelHostDeps['sendViaBridgeFile'];
-  fileCapabilities?: QqChannelHostDeps['fileCapabilities']; policy?: () => ChannelPolicy | undefined }) {
+  fileCapabilities?: QqChannelHostDeps['fileCapabilities']; policy?: () => ChannelPolicy | undefined; botMessageIndex?: QqBotMessageIndex }) {
   return {
     kind: QQ_SOURCE,
     title: { zh: 'QQ（OneBot 桥）', en: 'QQ (OneBot bridge)' },
@@ -548,6 +578,8 @@ export function qqSourceKind(deps: { sendViaBridge: QqChannelHostDeps['sendViaBr
         const result = await deps.sendViaBridge({ channel: channelKind, conversation_id: conversationId, text: message.text, client_msg_id: message.id })
         // 成功时把桥的确认层级与渠道消息 id 结构化返回：`sent` 只表示「桥确认了本次 OneBot 请求」，不是 QQ 落库/已读。
         if (result.status === 'sent') {
+          // T05/D5: remember the bridge-confirmed bot message id so only a genuine reply to this bot counts as replyToBot.
+          if (result.message_id !== undefined && result.message_id !== '') deps.botMessageIndex?.remember(result.message_id)
           return {
             status: 'sent' as const,
             confirmation: { level: 'transport-echo' as const, ...(result.message_id === undefined ? {} : { channel_message_id: result.message_id }) },

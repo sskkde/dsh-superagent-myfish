@@ -23,6 +23,8 @@ interface SessionQueue {
   pending: PendingItem[]
   firstEnqueuedAt: number | undefined
   lastEnqueuedAt: number | undefined
+  /** Extra typing-signal extension accumulated for the current debounce window; reset with the batch. */
+  coalesceExtendMs: number
   active: ActiveBatch | undefined
 }
 
@@ -42,8 +44,8 @@ const NOTICE_PRIORITY: Record<NoticeKind, number> = {
 
 /** Per-role/session serial queues plus a separate notice queue. */
 export class RoleQueues {
-  readonly #coalesceMs: number
-  readonly #maxWaitMs: number
+  #coalesceMs: number
+  #maxWaitMs: number
   readonly #maxPending: number
   readonly #now: () => number
   readonly #queues = new Map<Role, Map<string, SessionQueue>>()
@@ -60,11 +62,30 @@ export class RoleQueues {
     this.#now = options.now ?? (() => Date.now())
   }
 
+  /** Current debounce configuration (the same values `next`/`nextReadyAt` use). */
+  get config(): { coalesceMs: number; maxWaitMs: number; maxPending: number } {
+    return { coalesceMs: this.#coalesceMs, maxWaitMs: this.#maxWaitMs, maxPending: this.#maxPending }
+  }
+
+  /**
+   * D6/D9: hot-update the debounce windows at runtime without touching pending items. Omitted or non-finite values keep
+   * the current window; negative values clamp to zero. Existing timers need no restart because readiness is computed
+   * from the queue timestamps on every opportunity.
+   */
+  configure(options: { coalesceMs?: number; maxWaitMs?: number } = {}): { coalesceMs: number; maxWaitMs: number; maxPending: number } {
+    if (options.coalesceMs !== undefined) this.#coalesceMs = this.#duration(options.coalesceMs, this.#coalesceMs)
+    if (options.maxWaitMs !== undefined) this.#maxWaitMs = this.#duration(options.maxWaitMs, this.#maxWaitMs)
+    return this.config
+  }
+
   enqueue(role: Role, sessionId: string, item: QueueItem): { accepted: boolean; code?: string } {
     const queue = this.#sessionQueue(role, sessionId, true)!
     if (queue.pending.length >= this.#maxPending) return { accepted: false, code: 'QUEUE_FULL' }
     const enqueuedAt = this.#now()
-    if (queue.pending.length === 0) queue.firstEnqueuedAt = enqueuedAt
+    if (queue.pending.length === 0) {
+      queue.firstEnqueuedAt = enqueuedAt
+      queue.coalesceExtendMs = 0
+    }
     queue.lastEnqueuedAt = enqueuedAt
     queue.pending.push({ item: this.#copyItem(item), enqueuedAt })
     return { accepted: true }
@@ -73,20 +94,41 @@ export class RoleQueues {
   next(role: Role, sessionId: string): { batchId: string; items: readonly QueueItem[] } | undefined {
     const queue = this.#sessionQueue(role, sessionId, false)
     if (queue === undefined || queue.active !== undefined || queue.pending.length === 0) return undefined
-    const firstAt = queue.firstEnqueuedAt
-    const lastAt = queue.lastEnqueuedAt
-    if (firstAt === undefined || lastAt === undefined) return undefined
     // Debounce arrivals, but cap the wait from the first item so a steady stream cannot starve the queue.
-    const readyAt = Math.min(lastAt + this.#coalesceMs, firstAt + this.#maxWaitMs)
-    if (this.#now() < readyAt) return undefined
+    const readyAt = this.#readyAt(queue)
+    if (readyAt === undefined || this.#now() < readyAt) return undefined
 
     const items = Object.freeze(queue.pending.map(pending => pending.item))
     const batchId = `batch-${++this.#batchSequence}`
     queue.pending = []
     queue.firstEnqueuedAt = undefined
     queue.lastEnqueuedAt = undefined
+    queue.coalesceExtendMs = 0
     queue.active = { batchId, items }
     return Object.freeze({ batchId, items })
+  }
+
+  /**
+   * D6: the computed readiness instant of the pending batch, or `undefined` when nothing is pending. The value follows
+   * the same `min(lastEnqueuedAt + coalesceMs, firstEnqueuedAt + maxWaitMs)` rule as `next`, including any typing extension.
+   */
+  nextReadyAt(role: Role, sessionId: string): number | undefined {
+    const queue = this.#sessionQueue(role, sessionId, false)
+    return queue === undefined ? undefined : this.#readyAt(queue)
+  }
+
+  /**
+   * D6: slide the debounce window after a private-chat typing signal. The extension is accumulated on the pending batch
+   * but `next`/`nextReadyAt` always cap the result at `firstEnqueuedAt + maxWaitMs`, so a continuously typing peer can
+   * never starve the queue. Returns the effective readiness instant, or `undefined` when nothing is pending or `extraMs`
+   * is not a finite non-negative duration.
+   */
+  extendCoalesce(role: Role, sessionId: string, extraMs: number): number | undefined {
+    if (!Number.isFinite(extraMs) || extraMs < 0) return undefined
+    const queue = this.#sessionQueue(role, sessionId, false)
+    if (queue === undefined || queue.pending.length === 0) return undefined
+    queue.coalesceExtendMs += extraMs
+    return this.#readyAt(queue)
   }
 
   complete(role: Role, sessionId: string, batchId: string): void {
@@ -137,8 +179,16 @@ export class RoleQueues {
     queue.pending = []
     queue.firstEnqueuedAt = undefined
     queue.lastEnqueuedAt = undefined
+    queue.coalesceExtendMs = 0
     queue.active = undefined
     return cancelled
+  }
+
+  /** Effective readiness instant for a pending batch, or `undefined` when the queue holds no pending items. */
+  #readyAt(queue: SessionQueue): number | undefined {
+    const { firstEnqueuedAt: firstAt, lastEnqueuedAt: lastAt } = queue
+    if (queue.pending.length === 0 || firstAt === undefined || lastAt === undefined) return undefined
+    return Math.min(lastAt + this.#coalesceMs + queue.coalesceExtendMs, firstAt + this.#maxWaitMs)
   }
 
   #duration(value: number | undefined, fallback: number): number {
@@ -158,7 +208,7 @@ export class RoleQueues {
     }
     let queue = sessions.get(sessionId)
     if (queue === undefined && create) {
-      queue = { pending: [], firstEnqueuedAt: undefined, lastEnqueuedAt: undefined, active: undefined }
+      queue = { pending: [], firstEnqueuedAt: undefined, lastEnqueuedAt: undefined, coalesceExtendMs: 0, active: undefined }
       sessions.set(sessionId, queue)
     }
     return queue
