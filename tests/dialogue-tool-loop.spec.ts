@@ -90,7 +90,8 @@ function toolState(current: Host, overrides: Record<string, unknown> = {}): Reco
     handle: { agentSessionId: 'tool-session' }, agent: {}, controller,
     maxBubbles: 2, maxBubbleChars: 500, maxSteps: 6, notice: false, allowSilent: true,
     typingEnabled: false, typingChannel: 'group',
-    bubbles: 0, emojis: 0, steps: 0, interrupted: false, concluded: false, typingStarted: false,
+    bubbles: 0, nextBubbleIndex: 0, bubbleTail: Promise.resolve(), emojis: 0, emojiSuccesses: 0, steps: 0, turnEventStart: 0,
+    interrupted: false, concluded: false, typingStarted: false,
     sent: [], captureByMessage: new Map(),
     ...overrides,
   }
@@ -222,6 +223,149 @@ describe('Dialogue tool loop through the host executor (D1/D2/D4/D8)', () => {
   })
 })
 
+describe('Dialogue tool-loop serialization, barge-in and end-to-end capture (D1/D4/D6/D7/D8)', () => {
+  it('sends parallel private bubbles strictly in claim order with per-bubble pauses and a final stop', async () => {
+    const h = await startDialogueHost({ debounceCoalesceMs: 0, debounceMaxWaitMs: 0 })
+    const typing: string[] = []
+    h.runtime.setDialogueBridgePorts({
+      sendInputStatus: vi.fn(async payload => { typing.push(payload.event_type); return { ok: true } }),
+      sendEmojiLike: vi.fn(async () => ({ ok: true })),
+    })
+    const trigger = feishu('9501', '@bot 私聊', { chat_type: 'p2p' })
+    // Feishu's private address has no conversation_id; the private typing seam keys on it.
+    trigger.channel!.address.conversation_id = trigger.channel!.thread
+    const sessionId = await startDialogueTurn(h, trigger)
+    const agent = fakeAgent(h, sessionId)
+    const sentAt: number[] = []
+    const send = vi.spyOn(h.runtime.outbox, 'send').mockImplementation(() => { sentAt.push(Date.now()) })
+    agent.session.append('assistant/message', { message: { id: 'assistant-serial', content: [] } })
+
+    const results = await Promise.all([
+      h.runTool(sessionId, 'send_bubble', { text: '第一句。', pause_ms: 120 }),
+      h.runTool(sessionId, 'send_bubble', { text: '第二句。', pause_ms: 120 }),
+      h.runTool(sessionId, 'send_bubble', { text: '第三句。', pause_ms: 120 }),
+    ])
+    expect(results.every(result => result.ok === true)).toBe(true)
+    expect(send.mock.calls.map(([message]) => message.id)).toEqual([
+      `dialogue:${trigger.id}:b0`, `dialogue:${trigger.id}:b1`, `dialogue:${trigger.id}:b2`,
+    ])
+    expect(sentAt).toHaveLength(3)
+    expect(sentAt[1]! - sentAt[0]!).toBeGreaterThanOrEqual(110)
+    expect(sentAt[2]! - sentAt[1]!).toBeGreaterThanOrEqual(110)
+    expect(typing).toEqual(['typing', 'stop', 'typing', 'stop'])
+    agent.status = 'idle'
+    await waitFor(() => !(h.runtime as unknown as { dialogueToolTurns: Map<string, unknown> })
+      .dialogueToolTurns.has(`dialogue:private:${trigger.channel!.thread}`))
+    // The turn's finally always emits the trailing stop for the private typing lifecycle.
+    expect(typing).toEqual(['typing', 'stop', 'typing', 'stop', 'stop'])
+  })
+
+  it('interrupts a queued second bubble during its pause and never writes the unsent bubble', async () => {
+    const h = await startDialogueHost({ debounceCoalesceMs: 0, debounceMaxWaitMs: 0 })
+    const typing: string[] = []
+    h.runtime.setDialogueBridgePorts({
+      sendInputStatus: vi.fn(async payload => { typing.push(payload.event_type); return { ok: true } }),
+      sendEmojiLike: vi.fn(async () => ({ ok: true })),
+    })
+    const trigger = feishu('9502', '@bot 打断', { chat_type: 'p2p' })
+    trigger.channel!.address.conversation_id = trigger.channel!.thread
+    const sessionId = await startDialogueTurn(h, trigger)
+    const agent = fakeAgent(h, sessionId)
+    const send = vi.spyOn(h.runtime.outbox, 'send')
+    agent.session.append('assistant/message', { message: { id: 'assistant-barge', content: [] } })
+
+    expect(await h.runTool(sessionId, 'send_bubble', { text: '已发第一句。', pause_ms: 0 })).toMatchObject({ ok: true })
+    const second = h.runTool(sessionId, 'send_bubble', { text: '不应发出的第二句。', pause_ms: 500 })
+    await waitFor(() => typing.includes('typing'))
+    h.runtime.noteDialogueInbound({ channel: 'private', conversationId: trigger.channel!.thread,
+      mentionedBot: false, replyToBot: false, human: true })
+    expect(await second).toMatchObject({ ok: false, code: 'USER_INTERRUPTED' })
+    agent.status = 'idle'
+    const logical = `dialogue:private:${trigger.channel!.thread}`
+    await waitFor(() => !(h.runtime as unknown as { dialogueToolTurns: Map<string, unknown> }).dialogueToolTurns.has(logical))
+
+    expect(send.mock.calls.map(([message]) => message.id)).toEqual([`dialogue:${trigger.id}:b0`])
+    expect(h.runtime.store.receipts.get(`dialogue:${trigger.id}:b1`)).toBeUndefined()
+    // The sent binding must contain the sent bubble only; the interrupted draft is never bound.
+    expect(h.runtime.store.get<{ intent_ids?: string[] }>('myfish:capture:sent:assistant-barge')?.intent_ids)
+      .toEqual([`dialogue:${trigger.id}:b0`])
+    const projection = h.runtime.store.get<{ replies: { text: string; receipt_id: string }[] }>(
+      `router-brain-replies:brain:private:${trigger.channel!.thread}`)
+    expect(projection?.replies ?? []).toHaveLength(1)
+    expect(projection!.replies[0]).toMatchObject({ text: '已发第一句。', receipt_id: `dialogue:${trigger.id}:b0` })
+    expect(typing.at(-1)).toBe('stop')
+  })
+
+  it('corrects one bare model text then degrades the second legal bare text to one traced bubble', async () => {
+    const h = await startDialogueHost({ debounceCoalesceMs: 0, debounceMaxWaitMs: 0 })
+    const trigger = feishu('9503', '@bot 裸文本')
+    const sessionId = await startDialogueTurn(h, trigger)
+    const agent = fakeAgent(h, sessionId)
+    const send = vi.spyOn(h.runtime.outbox, 'send')
+    agent.session.append('assistant/message', { message: { id: 'assistant-bare-1', content: [{ type: 'text', text: '第一次裸文本。' }] } })
+    agent.status = 'idle'
+    const deliveries = () => h.deliveries.mock.calls.filter(([call]) => call.sessionId === sessionId)
+    await waitFor(() => deliveries().length >= 2)
+    expect(deliveries()[1]![0].text).toContain('send_bubble')
+
+    agent.session.append('assistant/message', { message: { id: 'assistant-bare-2', content: [{ type: 'text', text: '第二次裸文本。' }] } })
+    agent.status = 'idle'
+    await waitFor(() => send.mock.calls.length === 1)
+    expect(send.mock.calls[0]![0]).toMatchObject({ id: `dialogue:${trigger.id}:b0`, text: '第二次裸文本。' })
+    const kinds = h.runtime.store.keys('myfish:router:trace:')
+      .map(traceKey => h.runtime.store.get<{ kind?: string }>(traceKey)?.kind)
+    expect(kinds).toContain('dialogue-tool-loop-bare-text')
+    expect(kinds).toContain('dialogue-tool-loop-bare-fallback')
+  })
+
+  it('creates a Dialogue session immediately for an approval-status notice even with a long debounce window', async () => {
+    const h = await startDialogueHost({ debounceCoalesceMs: 60_000, debounceMaxWaitMs: 60_000 })
+    const immediateQueues = (h.runtime as unknown as { immediateQueues: { enqueue: (...args: any[]) => unknown } }).immediateQueues
+    const roleQueues = (h.runtime as unknown as { roleQueues: { enqueue: (...args: any[]) => unknown } }).roleQueues
+    const immediate = vi.spyOn(immediateQueues, 'enqueue')
+    const debounced = vi.spyOn(roleQueues, 'enqueue')
+    const trigger = feishu('9504', '@bot 审批')
+    ;(h.runtime as unknown as { enqueueApprovalStatus(trigger: unknown, channel: unknown, id: string, status: string): void })
+      .enqueueApprovalStatus(trigger, trigger.channel, 'approval-d6', 'approved')
+    await waitFor(() => dialogueSession(h) !== undefined)
+    expect(immediate.mock.calls.some(([role]) => role === 'dialogue')).toBe(true)
+    expect(debounced.mock.calls.filter(([role]) => role === 'dialogue')).toHaveLength(0)
+    const agent = fakeAgent(h, dialogueSession(h)!)
+    agent.status = 'idle'
+  })
+
+  it('aggregates two bubbles into canonicalSent and the Brain projection after both receipts are sent', async () => {
+    const h = await startDialogueHost({ debounceCoalesceMs: 0, debounceMaxWaitMs: 0 })
+    const trigger = feishu('9505', '@bot 多气泡')
+    const sessionId = await startDialogueTurn(h, trigger)
+    const agent = fakeAgent(h, sessionId)
+    agent.session.append('assistant/message', { message: { id: 'assistant-multi', content: [] } })
+
+    const results = await Promise.all([
+      h.runTool(sessionId, 'send_bubble', { text: '第一句。', pause_ms: 0 }),
+      h.runTool(sessionId, 'send_bubble', { text: '第二句。', pause_ms: 0 }),
+    ])
+    expect(results.every(result => result.ok === true)).toBe(true)
+    expect(await h.runTool(sessionId, 'finish_turn', { mode: 'done' })).toMatchObject({ ok: true, bubbles: 2 })
+    agent.status = 'idle'
+    const logical = `dialogue:group:${trigger.channel!.thread}`
+    await waitFor(() => !(h.runtime as unknown as { dialogueToolTurns: Map<string, unknown> }).dialogueToolTurns.has(logical))
+
+    const b0 = h.runtime.store.receipts.get(`dialogue:${trigger.id}:b0`)!
+    const b1 = h.runtime.store.receipts.get(`dialogue:${trigger.id}:b1`)!
+    h.runtime.store.receipts.settle(b0, 'sent')
+    h.runtime.store.receipts.settle(b1, 'sent')
+    const authority = (h.runtime as unknown as {
+      memoryAuthority: { canonicalSent(event: unknown, context?: { sessionId?: string }): unknown }
+    }).memoryAuthority
+    expect(authority.canonicalSent({ type: 'assistant/message', data: { message: { id: 'assistant-multi' } } }, { sessionId }))
+      .toEqual({ ok: true, intent_id: `dialogue:${trigger.id}:b0`, text: '第一句。第二句。' })
+    const projection = h.runtime.store.get<{ replies: { text: string; receipt_id: string }[] }>(
+      `router-brain-replies:brain:group:${trigger.channel!.thread}`)
+    expect(projection?.replies.at(-1)).toMatchObject({ text: '第一句。第二句。', receipt_id: `dialogue:${trigger.id}:b0` })
+  })
+})
+
 describe('react_emoji and bridge ports (D3)', () => {
   it('uses only the host-bound source message id, allows one reaction, and combines with finish_turn(silent)', async () => {
     const h = await startDialogueHost()
@@ -342,16 +486,22 @@ describe('fine-grained Barge-in (D5)', () => {
 })
 
 describe('bare-text fallback and one-click rollback (D7/D9)', () => {
-  it('honours toolLoopEnabled=false and sends the legacy single receipt', async () => {
+  it('honours toolLoopEnabled=false, exposes no expression tools, and sends the legacy single receipt', async () => {
     const h = await startDialogueHost({ toolLoopEnabled: false, debounceCoalesceMs: 0, debounceMaxWaitMs: 0 })
     const trigger = feishu('9302', '@bot 回退')
     h.runtime.receive(trigger)
     h.runtime.afterReceive(trigger, { action: 'dialogue', reason: 'chat', ticketId: null, needsClarification: false })
-    await waitFor(() => dialogueSession(h) !== undefined)
-    const sessionId = dialogueSession(h)!
+    // D9: the disabled mode must not register send_bubble; locate the Session from the real dialogue delivery instead.
+    await waitFor(() => h.deliveries.mock.calls.some(([call]) => call.text.includes('回退')))
+    const initial = h.deliveries.mock.calls.find(([call]) => call.text.includes('回退'))!
+    const sessionId = initial[0].sessionId
+    expect(h.tools.get(sessionId)?.has('send_bubble')).toBe(false)
+    expect(h.tools.get(sessionId)?.has('react_emoji')).toBe(false)
+    expect(h.tools.get(sessionId)?.has('finish_turn')).toBe(false)
     const agent = fakeAgent(h, sessionId)
     const send = vi.spyOn(h.runtime.outbox, 'send')
-    await waitFor(() => h.deliveries.mock.calls.some(([call]) => call.sessionId === sessionId && call.text.includes('回退')))
+    // The first-round prompt carries the explicit plain-text fallback instruction.
+    expect(initial[0].text).toContain('当前为纯文本回退模式')
     agent.session.append('assistant/message', { message: { id: 'assistant-legacy', content: [{ type: 'text', text: '旧路径回复。' }] } })
     agent.status = 'idle'
     await waitFor(() => send.mock.calls.length === 1)

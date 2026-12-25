@@ -33,6 +33,7 @@ function makeSource(options: {
   statuses?: Record<string, AuthorityReceiptStatus>
   texts?: Record<string, string>
   withReceiptStatus?: boolean
+  turnActive?: boolean
 }): MyFishMemoryAuthoritySource {
   const sent = options.sent ?? []
   const statuses = statusMap(sent, options.statuses)
@@ -47,6 +48,7 @@ function makeSource(options: {
     inboundReceipt: () => null,
     sentCapture: () => options.binding,
     dialogueSession: () => false,
+    ...(options.turnActive === undefined ? {} : { dialogueTurnActive: () => options.turnActive === true }),
   }
 }
 
@@ -127,6 +129,20 @@ describe('multi-bubble canonicalSent aggregation (D8)', () => {
   it('accepts an explicit { intent_ids } row object as a compatible binding shape', () => {
     const source = makeSource({ binding: { intent_ids: ['o:i1', 'o:i2'] }, sent: ['o:i1', 'o:i2'], texts: { 'o:i1': '一', 'o:i2': '二' } })
     expect(authorityFor(source).canonicalSent(EVENT)).toEqual({ ok: true, intent_id: 'o:i1', text: '一二' })
+  })
+})
+
+describe('unbound capture during a live multi-bubble turn (D8 replay race)', () => {
+  it('keeps an unbound replay waitable while the dialogue turn is still active', () => {
+    const authority = authorityFor(makeSource({ binding: null, turnActive: true }))
+    expect(authority.canonicalSent(EVENT, { sessionId: 'session-live', replay: true }))
+      .toEqual({ ok: false, code: 'RECEIPT_NOT_SENT' })
+  })
+
+  it('drops an unbound replay once no dialogue turn is active', () => {
+    const authority = authorityFor(makeSource({ binding: null, turnActive: false }))
+    expect(authority.canonicalSent(EVENT, { sessionId: 'session-idle', replay: true }))
+      .toEqual({ ok: false, code: 'SENT_UNBOUND' })
   })
 })
 

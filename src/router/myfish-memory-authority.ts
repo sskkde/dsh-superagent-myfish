@@ -208,6 +208,12 @@ export interface MyFishMemoryAuthoritySource {
   sentReceiptText?(intentId: string): string | null
   /** Whether this DSH session is a Dialogue role session (the only place an assistant final may be captured). */
   dialogueSession(sessionId: string): boolean
+  /**
+   * Optional: whether a tool-loop Dialogue turn is still running in this DSH session. While a multi-bubble turn is active
+   * the plugin's periodic replay may observe the assistant message before `finalizeDialogueToolTurn` writes its binding;
+   * that race must stay waitable (`RECEIPT_NOT_SENT`) instead of being dropped as an unbound replay.
+   */
+  dialogueTurnActive?(sessionId: string): boolean
   /** Canonical durable source facts. Missing/unknown sources are refused by maintenance authorization. */
   maintenanceSource?(sourceId: string): AuthorityMaintenanceSource | null
   /** Current policy decision for the target scope or one source scope. Missing/throwing callbacks deny. */
@@ -271,8 +277,9 @@ export interface MyFishMemoryAuthority {
   /**
    * Canonical assistant capture. The message must belong to a Dialogue session; a bound final is admitted only after
    * its Outbox intent is durably `sent`, and an unbound assistant message in such a session is a *candidate* final
-   * (`RECEIPT_NOT_SENT`) that the runtime may defer until the Router records the binding. On replay an unbound
-   * message is refused (`SENT_UNBOUND`), so rejected drafts wait and then drop instead of being captured.
+   * (`RECEIPT_NOT_SENT`) that the runtime may defer until the Router records the binding. An unbound message is also
+   * waitable while its Dialogue tool-loop turn is still active, even on replay; once that turn is gone, replay is a
+   * rejected draft (`SENT_UNBOUND`) and drops instead of blocking the pending queue forever.
    * A multi-bubble binding (array of intent ids) aggregates only the bubbles whose own receipt is `sent`; the result
    * carries the first sent `intent_id` plus the concatenated sent text, and never includes drafts or cancelled bubbles.
    */
@@ -510,11 +517,13 @@ export function createMyFishMemoryAuthority(source: MyFishMemoryAuthoritySource)
       }
       return { ok: true, intent_id: firstIntentId!, text: texts.join('') }
     }
-    // No binding yet: only a Dialogue-session final may wait for one. On replay an unbound message is a rejected
-    // draft/regeneration and must drop, not wait forever.
+    // No binding yet: an actively running Dialogue tool-loop turn is always waitable, replay or not — the 2s plugin
+    // replay may observe the final before the turn's `finally` writes the binding. Once the turn is gone, replay is a
+    // rejected draft and must drop; a non-replay Dialogue final stays waitable for its binding.
     const sessionId = typeof context.sessionId === 'string' ? context.sessionId : ''
-    if (sessionId !== '' && context.replay !== true && source.dialogueSession(sessionId)) {
-      return { ok: false, code: 'RECEIPT_NOT_SENT' }
+    if (sessionId !== '') {
+      if (source.dialogueTurnActive?.(sessionId) === true) return { ok: false, code: 'RECEIPT_NOT_SENT' }
+      if (context.replay !== true && source.dialogueSession(sessionId)) return { ok: false, code: 'RECEIPT_NOT_SENT' }
     }
     return { ok: false, code: 'SENT_UNBOUND' }
   }

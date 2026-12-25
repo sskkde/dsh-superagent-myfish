@@ -218,14 +218,31 @@ export async function apply(ctx: Context, config: DeploymentConfig): Promise<voi
           dispatchApprovedProjectTask: record => runtime.dispatchApprovedProjectTask(record),
         }),
       })
+      // T05/D5: one bounded process-local index shared by the outbound SourceKind and the inbound handler. A `reply_to`
+      // is reply-to-bot ONLY when it names a message this bot's bridge confirmed sending; quoting another user no longer
+      // aborts a group Dialogue turn.
+      const botMessageIds = new Set<string>()
+      const botMessageIndex = {
+        has: (messageId: string): boolean => botMessageIds.has(messageId),
+        remember: (messageId: string): void => {
+          if (messageId === '') return
+          botMessageIds.delete(messageId)
+          botMessageIds.add(messageId)
+          while (botMessageIds.size > 512) {
+            const oldest = botMessageIds.values().next().value
+            if (oldest === undefined) break
+            botMessageIds.delete(oldest)
+          }
+        },
+      }
       const channel = createQqChannelHost({ store: runtime.store, receive: trigger => runtime.receive(trigger), policy: currentPolicy,
         transportToken: currentToken, sendViaBridge, sendViaBridgeFile, fileCapabilities, paused: () => runtime.processingPaused,
         afterReceive: (trigger, decision) => runtime.afterReceive(trigger, decision), myFishManagement, tierManagement, projectManagement,
         toolBundleManagement, onboarding: runtime.onboarding, jevObservation: input => runtime.observeJev(input),
-        onHumanInbound: signal => runtime.noteDialogueInbound(signal) })
+        onHumanInbound: signal => runtime.noteDialogueInbound(signal), botMessageIndex })
       child.effect(() => () => channel.close())
       // router-only 出站走原 Outbox → SourceRegistry → 桥发送 seam（唯一发送事实源）
-      runtime.sources.register(qqSourceKind({ sendViaBridge, sendViaBridgeFile, fileCapabilities, policy: currentPolicy }) as never)
+      runtime.sources.register(qqSourceKind({ sendViaBridge, sendViaBridgeFile, fileCapabilities, policy: currentPolicy, botMessageIndex }) as never)
       const registration = register({
         // 桥的 transport 认证合同：`authenticate(token, botId)` → `{ ok, session_id }`（与 QQ 桥单测同一契约）
         authenticate: (token: string, botId: number) => channel.authenticateTransport(token, botId),
