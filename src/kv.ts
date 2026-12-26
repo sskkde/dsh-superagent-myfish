@@ -9,6 +9,8 @@ import type { Retry } from './sources/github.ts'
 import type { RolePromptMaterialManifest } from './router/role-sessions.ts'
 import type { OnboardingSessionRecord, PendingProfileEditRecord } from './router/onboarding.ts'
 import type { ExecutionTier } from './core/model.ts'
+import type { RuntimeOwnerBindingRecord } from './app/channel-binding.ts'
+import type { PairingWindowRecord } from './app/pairing.ts'
 
 export type { OnboardingSessionRecord, PendingProfileEditRecord } from './router/onboarding.ts'
 
@@ -55,6 +57,40 @@ export interface BrainReplyProjectionRow {
   readonly replies: readonly BrainReplyProjectionEntry[]
 }
 
+export type WorkspaceKind = 'default_general' | 'managed' | 'external'
+export type WorkspaceStatus = 'active' | 'paused' | 'done' | 'archived' | 'trashed'
+/**
+ * T04 structural forward declaration of the T05 workspace progress ledger row stored under
+ * `KV.workspaces.record(slug)`. T05 owns the runtime module; keeping the shape here lets this key family
+ * be fully typed in the same change that introduces it.
+ */
+export interface WorkspaceLedgerRecord {
+  readonly slug: string
+  readonly kind: WorkspaceKind
+  readonly owner: string
+  readonly audience: 'owner_private' | 'group'
+  readonly groupId: string | null
+  readonly title: string
+  readonly goal: string
+  readonly stage: string
+  readonly summary: string
+  readonly nextStep: string
+  readonly status: WorkspaceStatus
+  readonly recentTicketIds: readonly string[]
+  readonly trashPath?: string
+  readonly updatedAt: string
+}
+
+/** T04 structural forward declaration of the T05 two-step trash proposal stored per owner. */
+export interface PendingWorkspaceTrashRecord {
+  readonly proposalId: string
+  readonly slug: string
+  readonly title: string
+  readonly summary: string
+  readonly createdAt: string
+  readonly expiresAt: string
+}
+
 /** Key of a KV record whose value has type `V`; a plain string represents an untyped key. */
 export type Key<V> = string & { readonly __value?: V }
 /** Family of KV records sharing a prefix: callable to build a key from its name parts, and exposing `prefix` for listing. */
@@ -83,10 +119,19 @@ export const KV = {
   sessions: { prompts: family<number[], [session: string]>('session-prompts:'),
     /** R2 generation fence: the verified role-session record `Sessions.ensure` writes when it created the session through the setup path. */
     verified: family<{ generation: number; at: string }, [session: string]>('session-verified:') },
-  /** Onboarding: the owner-private first-run draft and the pending two-step profile edit (its expiry is in the record). */
+  /** Onboarding: the owner-private first-run draft, the pending two-step profile edit, and the controlled runtime binding records. */
   onboarding: {
     session: family<OnboardingSessionRecord, [ownerId: string]>('myfish:onboarding:session:'),
     pendingEdit: family<PendingProfileEditRecord, [ownerId: string]>('myfish:onboarding:pending-edit:'),
+    /** T04 D4: the single runtime owner binding truth source; only the Web Owner API / pairing state machine may write it. */
+    channelBindings: record<RuntimeOwnerBindingRecord>('myfish:onboarding:channel-bindings'),
+    /** T04 D3: the single active five-minute 8-character pairing window. */
+    pairingWindow: record<PairingWindowRecord>('myfish:onboarding:pairing-window'),
+  },
+  /** T05 workspace ledger key families; defined here so the controlled KV authority owns every row name. */
+  workspaces: {
+    record: family<WorkspaceLedgerRecord, [slug: string]>('myfish:workspaces:record:'),
+    pendingTrash: family<PendingWorkspaceTrashRecord, [ownerId: string]>('myfish:workspaces:pending-trash:'),
   },
   /** Router: one-time file approvals, durably held in the same KV authority as the ticket ledger (R2 §8.3). */
   approvals: { request: family<import('./router/approval.ts').StoredApproval, [id: string]>('approval-request:') },
