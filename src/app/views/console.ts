@@ -1,10 +1,11 @@
 /**
- * T05: bounded DTOs for the unified MyFish console. Every builder copies only an explicit allowlist out of an
+ * T05/T06: bounded DTOs for the unified MyFish console. Every builder copies only an explicit allowlist out of an
  * optional component snapshot. The redaction pass is defense in depth: even if an upstream snapshot regresses and
  * starts carrying credentials, no `apiKey` / `accessToken` / `routerAuthToken` / `hostCapability` / NapCat token
  * field or value can reach the browser.
  */
 import type { OnboardingProfileRecord, OnboardingStatus } from 'dsh-my-fish'
+import type { FiveLayerAuditItem } from '../channel-binding.ts'
 import { PROFILE_REQUIRED_FIELDS } from './myfish.ts'
 
 export type ConsoleComponentId = 'core' | 'super-agent' | 'qq-bridge' | 'memory-ov'
@@ -30,6 +31,10 @@ export interface ConsoleOnboardingBanner {
 export interface ConsoleOverviewView {
   readonly components: readonly ConsoleComponentHealth[]
   readonly onboarding: ConsoleOnboardingBanner
+  /** D4: effective owner binding after static-YAML precedence; never carries local bridge secrets. */
+  readonly binding: ConsoleOwnerBindingView
+  /** D6: five cold-start layers; an older host that cannot audit reports an empty list. */
+  readonly fiveLayerAudit: readonly FiveLayerAuditItem[]
   readonly generatedAt: string
 }
 
@@ -38,6 +43,10 @@ export interface ConsoleOverviewInput {
   readonly superAgent: { readonly paused: boolean; readonly activeTickets: number; readonly detail?: string }
   readonly qq: { readonly installed: boolean; readonly connected?: boolean; readonly detail?: string }
   readonly memory: { readonly installed: boolean; readonly connected?: boolean; readonly drainHealth?: string; readonly detail?: string }
+  /** Raw effective binding snapshot (T04 `EffectiveOwnerBinding`); allowlisted by the builder. */
+  readonly binding?: unknown
+  /** Raw five-layer audit rows; normalized and sanitized by the builder. */
+  readonly fiveLayerAudit?: unknown
   readonly now?: () => string
 }
 
@@ -80,8 +89,386 @@ export function consoleOverview(input: ConsoleOverviewInput): ConsoleOverviewVie
       profileRevision: profile?.revision ?? '',
       missingFields,
     },
+    binding: consoleBindingView(input.binding),
+    fiveLayerAudit: fiveLayerAuditView(input.fiveLayerAudit),
     generatedAt: (input.now ?? (() => new Date().toISOString()))(),
   }
+}
+
+/* ── cold-start onboarding binding ─────────────────────────────────────────────────────────────────────────── */
+
+export type ConsoleBindingSource = 'static_yaml' | 'runtime_binding' | 'unbound'
+
+export interface ConsoleChannelBindingView {
+  readonly channel: 'qq'
+  readonly accountId: string
+  readonly boundAt: string
+  readonly via: 'pairing_code' | 'manual_web'
+}
+
+/** D4: the browser-safe precedence view; `ownerIds` and every local bridge secret stay host-side. */
+export interface ConsoleOwnerBindingView {
+  readonly source: ConsoleBindingSource
+  readonly locked: boolean
+  readonly managementOwnerId: string
+  readonly channels: readonly ConsoleChannelBindingView[]
+}
+
+function bindingChannelView(value: unknown): ConsoleChannelBindingView | undefined {
+  const row = recordOf(value)
+  const accountId = textOf(row.accountId)
+  if (accountId === '') return undefined
+  return {
+    channel: 'qq',
+    accountId,
+    boundAt: textOf(row.boundAt),
+    via: row.via === 'pairing_code' ? 'pairing_code' : 'manual_web',
+  }
+}
+
+/** Allowlist an effective binding snapshot; never echoes `ownerIds`, YAML text or local bridge secrets. */
+export function consoleBindingView(value: unknown): ConsoleOwnerBindingView {
+  const root = recordOf(value)
+  const source: ConsoleBindingSource = root.source === 'static_yaml' ? 'static_yaml'
+    : root.source === 'runtime_binding' ? 'runtime_binding' : 'unbound'
+  const channels = Array.isArray(root.channels)
+    ? root.channels.map(bindingChannelView).filter((entry): entry is ConsoleChannelBindingView => entry !== undefined)
+    : []
+  return redactSecrets<ConsoleOwnerBindingView>({
+    source,
+    locked: source === 'static_yaml' || (source === 'runtime_binding' && boolOf(root.locked)),
+    managementOwnerId: textOf(root.managementOwnerId),
+    channels,
+  })
+}
+
+const FIVE_LAYER_NAMES = ['channel_whitelist', 'host_acl', 'source_allowed', 'workspace_ready', 'ov_subject_binding'] as const
+const FIVE_LAYER_STATUSES = ['ok', 'missing', 'conflict', 'not_applicable'] as const
+
+/** Normalize the T04 audit rows onto the exact contract and sanitize their free-text detail. */
+export function fiveLayerAuditView(value: unknown): readonly FiveLayerAuditItem[] {
+  if (!Array.isArray(value)) return []
+  const rows: FiveLayerAuditItem[] = []
+  for (const entry of value) {
+    const row = recordOf(entry)
+    const layer = FIVE_LAYER_NAMES.find(candidate => candidate === row.layer)
+    const status = FIVE_LAYER_STATUSES.find(candidate => candidate === row.status)
+    if (layer === undefined || status === undefined) continue
+    rows.push({ layer, status, autoFixable: boolOf(row.autoFixable), detail: textOf(row.detail) })
+  }
+  return rows
+}
+
+const PAIRING_MAX_ATTEMPTS = 5
+
+export interface ConsolePairingActiveView {
+  readonly active: true
+  readonly code: string
+  readonly channel: 'qq'
+  readonly createdAt: string
+  readonly expiresAt: string
+  readonly attemptsRemaining: number
+  readonly remainingMs: number
+}
+export type ConsolePairingView = { readonly active: false } | ConsolePairingActiveView
+
+/** Normalize the T04 `ActivePairingStatus` / `StartPairingResult` into one closed pairing view. */
+export function consolePairingView(value: unknown): ConsolePairingView {
+  const root = recordOf(value)
+  const nested = recordOf(root.pairing)
+  const window = recordOf(root.window)
+  const candidate = Object.keys(nested).length > 0 ? nested : root.active === true ? root : Object.keys(window).length > 0 ? window : root
+  const code = textOf(candidate.code) || textOf(root.code)
+  if (code === '') return { active: false }
+  const attempts = numOf(window.attempts, -1)
+  const attemptsRemaining = typeof candidate.attemptsRemaining === 'number'
+    ? Math.max(0, numOf(candidate.attemptsRemaining))
+    : attempts >= 0 ? Math.max(0, PAIRING_MAX_ATTEMPTS - attempts) : 0
+  const expiresAt = textOf(candidate.expiresAt)
+  const expiresAtMs = expiresAt === '' ? Number.NaN : Date.parse(expiresAt)
+  const remainingMs = typeof candidate.remainingMs === 'number'
+    ? Math.max(0, numOf(candidate.remainingMs))
+    : Number.isFinite(expiresAtMs) ? Math.max(0, expiresAtMs - Date.now()) : 0
+  const view: ConsolePairingActiveView = {
+    active: true,
+    code,
+    channel: 'qq',
+    createdAt: textOf(candidate.createdAt),
+    expiresAt,
+    attemptsRemaining,
+    remainingMs,
+  }
+  return redactSecrets<ConsolePairingActiveView>(view)
+}
+
+export type ConsolePairingStartView =
+  | {
+    readonly ok: true
+    readonly pairing: ConsolePairingActiveView
+    /** Top-level aliases keep the response usable without destructuring the nested pairing view. */
+    readonly code: string
+    readonly expiresAt: string
+    readonly attemptsRemaining: number
+    readonly remainingMs: number
+  }
+  | { readonly ok: false; readonly code: string }
+
+/** Start-pairing response: a refused window is a closed machine code, never a provider error string. */
+export function consolePairingStartView(value: unknown): ConsolePairingStartView {
+  const root = recordOf(value)
+  if (root.ok === false) return { ok: false, code: textOf(root.code, 'PAIRING_START_FAILED') }
+  const pairing = consolePairingView(value)
+  if (pairing.active) {
+    return {
+      ok: true,
+      pairing,
+      code: pairing.code,
+      expiresAt: pairing.expiresAt,
+      attemptsRemaining: pairing.attemptsRemaining,
+      remainingMs: pairing.remainingMs,
+    }
+  }
+  return { ok: false, code: textOf(root.code, 'PAIRING_START_FAILED') }
+}
+
+export type ConsoleManualBindView =
+  | { readonly ok: true; readonly binding: ConsoleOwnerBindingView }
+  | { readonly ok: false; readonly code: string }
+
+/** Manual owner bind response; the record is re-projected so a raw KV row cannot leak extra fields. */
+export function consoleManualBindView(value: unknown): ConsoleManualBindView {
+  const root = recordOf(value)
+  if (root.ok === false) return { ok: false, code: textOf(root.code, 'MANUAL_BIND_FAILED') }
+  const record = root.binding !== undefined ? root.binding : root.record !== undefined ? root.record : value
+  const recordRoot = recordOf(record)
+  const binding = consoleBindingView({
+    ...recordRoot,
+    source: recordRoot.source === 'static_yaml' ? 'static_yaml' : 'runtime_binding',
+    locked: false,
+  })
+  if (binding.managementOwnerId === '' && binding.channels.length === 0) {
+    return { ok: false, code: textOf(root.code, 'MANUAL_BIND_FAILED') }
+  }
+  return { ok: true, binding }
+}
+
+export type ConsoleUnbindView =
+  | { readonly ok: true; readonly binding: ConsoleOwnerBindingView }
+  | { readonly ok: false; readonly code: string }
+
+/** Unbind response; a successful unbind always reports the unbound view. */
+export function consoleUnbindView(value: unknown): ConsoleUnbindView {
+  const root = recordOf(value)
+  if (root.ok === false) return { ok: false, code: textOf(root.code, 'UNBIND_FAILED') }
+  const candidate = root.binding ?? root.bindingView
+  if (value === true || root.ok === true || candidate !== undefined || root.source !== undefined) {
+    return { ok: true, binding: consoleBindingView(candidate ?? (root.source === undefined ? { source: 'unbound' } : root)) }
+  }
+  return { ok: false, code: textOf(root.code, 'UNBIND_FAILED') }
+}
+
+export interface ConsoleOnboardingAlignView {
+  readonly ok: boolean
+  readonly audit: readonly FiveLayerAuditItem[]
+  readonly applied: readonly string[]
+  readonly skipped: readonly string[]
+  readonly code?: string
+}
+
+function layerNames(value: unknown): string[] {
+  return Array.isArray(value)
+    ? value.filter((entry): entry is string => typeof entry === 'string').map(entry => textOf(entry))
+    : []
+}
+
+/** One-click alignment response for an old instance; static-YAML layers stay in `skipped`. */
+export function consoleOnboardingAlignView(value: unknown): ConsoleOnboardingAlignView {
+  const root = recordOf(value)
+  const audit = fiveLayerAuditView(root.audit)
+  const applied = layerNames(root.applied)
+  const skipped = layerNames(root.skipped)
+  if (root.ok === false) return { ok: false, audit, applied, skipped, code: textOf(root.code, 'ALIGN_FAILED') }
+  return { ok: true, audit, applied, skipped }
+}
+
+export interface ConsoleOnboardingWorkspaceView {
+  readonly projectsRoot: string
+  /** The default `general` workspace path (`<projectsRoot>/general`). */
+  readonly general: string
+  /** Alias kept for callers that name the workspace instead of the path. */
+  readonly generalWorkspace: string
+  readonly defaultTier: string
+  readonly webResearchEnabled: boolean
+  readonly searchBackendAvailable: boolean
+  readonly channelConfigured: boolean
+}
+
+export interface ConsoleOnboardingBootstrapView {
+  readonly binding: ConsoleOwnerBindingView
+  readonly fiveLayerAudit: readonly FiveLayerAuditItem[]
+  readonly pairing: ConsolePairingView
+  readonly workspace: ConsoleOnboardingWorkspaceView
+  readonly generatedAt: string
+}
+
+/**
+ * D2 step-1/2 bootstrap. The snapshot may be the T04/T05 domain shapes; every field is re-projected onto a
+ * closed allowlist, so a runtime that also carries bridge secrets cannot leak them here. `projectsRoot` and the
+ * default `general` workspace are the explicit step-2 display values required by the wizard; no other host
+ * directory is echoed.
+ */
+export function consoleOnboardingBootstrapView(snapshot: unknown): ConsoleOnboardingBootstrapView {
+  const root = recordOf(snapshot)
+  const nestedWorkspace = recordOf(root.workspace)
+  const workspace = Object.keys(nestedWorkspace).length > 0 ? nestedWorkspace : root
+  const general = textOf(workspace.generalWorkspace ?? workspace.generalPath ?? workspace.general)
+  return redactSecrets<ConsoleOnboardingBootstrapView>({
+    binding: consoleBindingView(root.binding),
+    fiveLayerAudit: fiveLayerAuditView(root.fiveLayerAudit ?? root.audit),
+    pairing: consolePairingView(root.pairing ?? root.pairingWindow),
+    workspace: {
+      projectsRoot: textOf(workspace.projectsRoot),
+      general,
+      generalWorkspace: general,
+      defaultTier: textOf(workspace.defaultTier),
+      webResearchEnabled: boolOf(workspace.webResearchEnabled),
+      searchBackendAvailable: boolOf(workspace.searchBackendAvailable),
+      channelConfigured: boolOf(workspace.channelConfigured),
+    },
+    generatedAt: textOf(root.generatedAt) || new Date().toISOString(),
+  })
+}
+
+/* ── workspace ledger ─────────────────────────────────────────────────────────────────────────────────────── */
+
+export type ConsoleWorkspaceKind = 'default_general' | 'managed' | 'external'
+export type ConsoleWorkspaceStatus = 'active' | 'paused' | 'done' | 'archived' | 'trashed'
+
+export interface ConsoleWorkspaceItemView {
+  readonly slug: string
+  readonly kind: ConsoleWorkspaceKind
+  readonly title: string
+  readonly goal: string
+  readonly stage: string
+  readonly summary: string
+  readonly nextStep: string
+  readonly status: ConsoleWorkspaceStatus
+  readonly recentTicketIds: readonly string[]
+  readonly updatedAt: string
+  /** Relative entry name below `<projectsRoot>/.trash`, never an absolute path. */
+  readonly trashPath?: string
+}
+
+export interface ConsoleWorkspaceTrashItemView {
+  readonly entryId: string
+  readonly slug: string
+  readonly title: string
+  readonly updatedAt: string
+}
+
+export interface ConsoleWorkspacesView {
+  readonly active: readonly ConsoleWorkspaceItemView[]
+  readonly archived: readonly ConsoleWorkspaceItemView[]
+  readonly trash: readonly ConsoleWorkspaceTrashItemView[]
+  readonly generatedAt: string
+}
+
+const WORKSPACE_KINDS = ['default_general', 'managed', 'external'] as const
+const WORKSPACE_STATUSES = ['active', 'paused', 'done', 'archived', 'trashed'] as const
+const TRASH_ENTRY_ID_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/u
+
+function workspaceItem(value: unknown): ConsoleWorkspaceItemView | undefined {
+  const row = recordOf(value)
+  const slug = textOf(row.slug)
+  if (slug === '') return undefined
+  const kind = WORKSPACE_KINDS.find(candidate => candidate === row.kind) ?? (slug === 'general' ? 'default_general' : 'managed')
+  const status = WORKSPACE_STATUSES.find(candidate => candidate === row.status) ?? 'active'
+  const trashPath = textOf(row.trashPath)
+  return {
+    slug,
+    kind,
+    title: textOf(row.title) || slug,
+    goal: textOf(row.goal),
+    stage: textOf(row.stage),
+    summary: textOf(row.summary),
+    nextStep: textOf(row.nextStep) || textOf(row.next_step),
+    status,
+    recentTicketIds: Array.isArray(row.recentTicketIds)
+      ? row.recentTicketIds.filter((entry): entry is string => typeof entry === 'string').map(entry => textOf(entry)).slice(-5)
+      : [],
+    updatedAt: textOf(row.updatedAt),
+    ...(status === 'trashed' && TRASH_ENTRY_ID_RE.test(trashPath) ? { trashPath } : {}),
+  }
+}
+
+function workspaceTrashItem(value: unknown): ConsoleWorkspaceTrashItemView | undefined {
+  if (typeof value === 'string') {
+    return TRASH_ENTRY_ID_RE.test(value) ? { entryId: value, slug: '', title: value, updatedAt: '' } : undefined
+  }
+  const row = recordOf(value)
+  const entryId = textOf(row.entryId) || textOf(row.trashPath)
+  if (!TRASH_ENTRY_ID_RE.test(entryId)) return undefined
+  return { entryId, slug: textOf(row.slug), title: textOf(row.title) || textOf(row.slug) || entryId, updatedAt: textOf(row.updatedAt) }
+}
+
+function compareWorkspaceItems(left: ConsoleWorkspaceItemView, right: ConsoleWorkspaceItemView): number {
+  return right.updatedAt.localeCompare(left.updatedAt) || left.slug.localeCompare(right.slug)
+}
+
+/** D10 console ledger view: active / archived / `.trash` groups with no absolute directory or secret fields. */
+export function consoleWorkspacesView(snapshot: unknown): ConsoleWorkspacesView {
+  const root = recordOf(snapshot)
+  const listed = Array.isArray(snapshot) ? snapshot
+    : Array.isArray(root.workspaces) ? root.workspaces
+      : Array.isArray(root.records) ? root.records
+        : Array.isArray(root.active) ? root.active
+          : []
+  const archivedExtra = Array.isArray(root.archived) ? root.archived : []
+  const items = [...listed, ...archivedExtra].map(workspaceItem)
+    .filter((item): item is ConsoleWorkspaceItemView => item !== undefined)
+  const trash = new Map<string, ConsoleWorkspaceTrashItemView>()
+  for (const item of items) {
+    if (item.status !== 'trashed' || item.trashPath === undefined) continue
+    trash.set(item.trashPath, { entryId: item.trashPath, slug: item.slug, title: item.title, updatedAt: item.updatedAt })
+  }
+  for (const entry of Array.isArray(root.trash) ? root.trash : []) {
+    const item = workspaceTrashItem(entry)
+    if (item !== undefined) trash.set(item.entryId, item)
+  }
+  return redactSecrets<ConsoleWorkspacesView>({
+    active: items.filter(item => item.status !== 'archived' && item.status !== 'trashed').sort(compareWorkspaceItems),
+    archived: items.filter(item => item.status === 'archived').sort(compareWorkspaceItems),
+    trash: [...trash.values()].sort((left, right) =>
+      right.updatedAt.localeCompare(left.updatedAt) || left.entryId.localeCompare(right.entryId)),
+    generatedAt: textOf(root.generatedAt) || new Date().toISOString(),
+  })
+}
+
+export type ConsoleWorkspaceMutationView =
+  | { readonly ok: true; readonly workspace: ConsoleWorkspaceItemView | null }
+  | { readonly ok: false; readonly code: string }
+
+/** Archive/restore response; a host boolean is accepted but never invented into a fake record. */
+export function consoleWorkspaceMutationView(value: unknown): ConsoleWorkspaceMutationView {
+  if (value === true) return { ok: true, workspace: null }
+  const root = recordOf(value)
+  if (root.ok === false) return { ok: false, code: textOf(root.code, 'WORKSPACE_MUTATION_FAILED') }
+  const workspace = workspaceItem(root.workspace ?? root.record ?? value)
+  if (workspace !== undefined) return { ok: true, workspace }
+  return { ok: false, code: textOf(root.code, 'WORKSPACE_MUTATION_FAILED') }
+}
+
+export type ConsoleTrashPurgeView =
+  | { readonly ok: true; readonly entryId: string }
+  | { readonly ok: false; readonly code: string }
+
+/** Second-confirmation `.trash` purge response; only a relative trash entry id is ever echoed. */
+export function consoleTrashPurgeView(value: unknown, entryId: string): ConsoleTrashPurgeView {
+  if (value === true) return { ok: true, entryId }
+  const root = recordOf(value)
+  if (root.ok === false) return { ok: false, code: textOf(root.code, 'TRASH_PURGE_FAILED') }
+  if (root.ok === true) return { ok: true, entryId: textOf(root.entryId) || entryId }
+  return { ok: false, code: textOf(root.code, 'TRASH_PURGE_FAILED') }
 }
 
 /* ── redaction ─────────────────────────────────────────────────────────────────────────────────────────────── */
