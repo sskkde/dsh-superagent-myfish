@@ -2,13 +2,14 @@
  * T04 / Issue #28: the pure policy layer for the first-run QQ onboarding state machine and the daily
  * two-step profile-edit confirmation engine.
  *
- * This module is deliberately side-effect free: it never reads or writes KV, never touches the network and
- * never calls the clock. Every entry point receives the trusted caller context and the caller-supplied `at`
+ * This module is deliberately side-effect free: it never writes KV, never touches the network and never
+ * calls the clock. Every entry point receives the trusted caller context and the caller-supplied `at`
  * timestamp, then returns the next record / decision for the Runtime (T06) to persist and deliver. The only
  * writable values are the six whitelisted `BaseProfileFields` keys — no function here can name, let alone
  * mutate, a safety anchor or any other core setting.
  */
 import type { BaseProfileFields, BaseProfileFieldKey } from 'dsh-my-fish'
+import { KV, type Key } from '../kv.ts'
 
 /**
  * The canonical whitelist and budgets from T01 (`dsh-my-fish/src/profile/model.ts`). They are mirrored here —
@@ -774,4 +775,49 @@ export function resolvePendingProfileEdit(input: ResolvePendingProfileEditInput)
   }
   if (isNegativeReply(input.text)) return { kind: 'cancelled', reply: buildProfileEditCancelledReply() }
   return { kind: 'unrelated' }
+}
+
+/* --------------------------------------------------------------------------------------------------------
+ * Runtime binding handoff (T04 / Issue #39): the first QQ reply after a successful owner bind
+ * ------------------------------------------------------------------------------------------------------ */
+
+/**
+ * The first owner-private QQ reply after an 8-character code (or manual fallback) binds the owner: it
+ * confirms the exclusive administrator role plus the opened dialogue/dispatch/web permissions, then
+ * flows straight into the `#21` base-profile questions without an extra menu.
+ */
+export function postBindOpeningMessage(profile: BaseProfileFields = {}): string {
+  const name = profile.aiName?.trim() ?? ''
+  const address = profile.ownerAddress?.trim() ?? ''
+  const greeting = address === '' ? '你好呀～' : `你好，${address}～`
+  const remembered = name === '' ? '' : `我记住你想叫我「${name}」啦。\n`
+  return `${greeting}已成功把你绑定为我的唯一管理员，并为你开通了对话、派工与联网权限。\n${remembered}接下来想先认识一下：你希望我怎么称呼你？又想给我起个什么名字呢？（例如：“叫我小明，你叫小鱼”）`
+}
+
+/** Read-only view of the onboarding session storage used by the binding handoff. */
+export interface OnboardingSessionReader {
+  get<V>(key: Key<V>): V | undefined
+}
+
+function isOnboardingSessionReader(value: unknown): value is OnboardingSessionReader {
+  return typeof value === 'object' && value !== null && typeof (value as { get?: unknown }).get === 'function'
+}
+
+/**
+ * Advance the `#21` onboarding flow to a fresh `collecting` turn 0 as soon as the owner binding succeeds.
+ * Any existing draft is preserved (only its stage/turn are reset), so the next owner reply is consumed by
+ * the unchanged `advanceOnboarding` state machine. `storeOrRecord` may be a reader (the Runtime passes its
+ * Store) or an already-read record; the function itself never writes.
+ */
+export function advanceToCollectingOnBind(
+  storeOrRecord: OnboardingSessionRecord | OnboardingSessionReader | null | undefined,
+  ownerId: string,
+  at: string,
+): OnboardingSessionRecord {
+  const current = isOnboardingSessionReader(storeOrRecord)
+    ? storeOrRecord.get<OnboardingSessionRecord>(KV.onboarding.session(ownerId))
+    : storeOrRecord ?? undefined
+  const draft = copyProfileFields(current?.draft)
+  const session: OnboardingSessionRecord = { turn: 0, stage: 'collecting', draft, updatedAt: at }
+  return Object.freeze(session)
 }
