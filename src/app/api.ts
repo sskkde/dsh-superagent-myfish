@@ -14,9 +14,17 @@ import type {
   ConsoleMemoryView,
   ConsoleNapcatQrView,
   ConsoleNapcatReloginView,
+  ConsoleOnboardingAlignView,
+  ConsoleOnboardingBootstrapView,
+  ConsoleManualBindView,
   ConsoleOverviewView,
+  ConsolePairingStartView,
   ConsoleQqSettingsView,
   ConsoleQqView,
+  ConsoleTrashPurgeView,
+  ConsoleUnbindView,
+  ConsoleWorkspaceMutationView,
+  ConsoleWorkspacesView,
 } from './views/console.ts'
 import type {
   DiaryPage,
@@ -80,6 +88,17 @@ export interface Api {
   'POST myfish/samples/:id/revoke': { body: { command_id: string; expected_revision: string }; response: ManagementReceipt | { ok: false; code: string } }
   // T05 unified aggregation API. Every route below is owner-bound in the host (same-origin + admitOwner + binding).
   'GET console/overview': { response: ConsoleOverviewView }
+  // T06 cold-start onboarding and workspace-ledger routes. The unbound whitelist is defined in http.ts.
+  'GET console/onboarding/bootstrap': { response: ConsoleOnboardingBootstrapView }
+  'POST console/onboarding/pairing/start': { response: ConsolePairingStartView }
+  'POST console/onboarding/pairing/cancel': { response: { cancelled: boolean } }
+  'POST console/onboarding/bind-manual': { body: { accountId: string; channel?: 'qq' }; response: ConsoleManualBindView }
+  'POST console/onboarding/align': { response: ConsoleOnboardingAlignView }
+  'POST console/onboarding/unbind': { response: ConsoleUnbindView }
+  'GET console/workspaces': { response: ConsoleWorkspacesView }
+  'POST console/workspaces/:slug/archive': { response: ConsoleWorkspaceMutationView }
+  'POST console/workspaces/:slug/restore': { response: ConsoleWorkspaceMutationView }
+  'DELETE console/workspaces/trash/:entryId': { body: { confirm: true | string }; response: ConsoleTrashPurgeView }
   'GET myfish/profile': { response: ProfilePage }
   'PUT myfish/profile': { body: { fields?: BaseProfileFields; status?: OnboardingStatus; expectedRevision?: string }; response: ProfileSaveView }
   'POST myfish/profile/retry-ov-sync': { response: ProfileSaveView }

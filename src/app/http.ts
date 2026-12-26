@@ -9,7 +9,7 @@ import { sourceSkills } from './context.ts'
 import type { ModelCatalog } from '@deepseek-ai/dsh-api-session-controller/types'
 import { PromptConflict, SKILL_NAME, SKILL_PREFIX, TEAM_SECTIONS, builtInBase, builtInParts, defaultPrompts, savePrompts, type Prompts }
   from './prompts.ts'
-import { policyVersion } from '../policy.ts'
+import { ProjectNameSchema, policyVersion } from '../policy.ts'
 import { isPermanentlyDeniedWorkerTool } from '../router/tool-bundle-policy.ts'
 import { SettingsConflict, type Settings } from './settings.ts'
 import { SetupError, type SetupProblem } from '../setup.ts'
@@ -47,9 +47,17 @@ import {
   consoleMemoryPage,
   consoleNapcatQr,
   consoleNapcatRelogin,
+  consoleOnboardingAlignView,
+  consoleOnboardingBootstrapView,
+  consoleManualBindView,
   consoleOverview,
+  consolePairingStartView,
   consoleQqPage,
   consoleQqSettings,
+  consoleTrashPurgeView,
+  consoleUnbindView,
+  consoleWorkspaceMutationView,
+  consoleWorkspacesView,
   isSecretKey,
   type MemoryControlPort,
   type QqControlPort,
@@ -98,6 +106,21 @@ export interface HttpHost {
   syncOwnerProfile?(fields: BaseProfileFields): Promise<ProfileSyncResult | undefined>
   /** T06: reset the onboarding state machine; absent falls back to a controlled `in_progress` status write. */
   restartOnboarding?(): Promise<RestartOnboardingView | undefined>
+  /**
+   * T06 cold-start onboarding / workspace-ledger ports (T07 binds them to the Runtime). Each optional operation
+   * returns the T04/T05 domain snapshot or a closed `{ ok, code }` result; the route builders in views/console.ts
+   * allowlist and redact it. A missing operation fails the route closed with 503.
+   */
+  onboardingBootstrap?(): Promise<unknown>
+  startPairing?(channel: 'qq'): Promise<unknown>
+  cancelPairing?(): Promise<unknown>
+  bindOwnerManual?(input: { readonly channel: 'qq'; readonly accountId: string }): Promise<unknown>
+  alignOnboardingLayers?(): Promise<unknown>
+  unbindOwner?(): Promise<unknown>
+  listWorkspaces?(): Promise<unknown>
+  archiveWorkspace?(slug: string): Promise<unknown>
+  restoreWorkspace?(slug: string): Promise<unknown>
+  purgeTrashedWorkspace?(entryId: string): Promise<unknown>
 }
 /**
  * Represents a client-facing 400 or 404 error raised during management route parsing or lookup.
@@ -335,6 +358,21 @@ const ProfileSaveRequest = z.object({
 }).strict()
 const ConsolePanelEntry = z.object({ key: z.string().min(1).max(128), value: z.unknown() }).strict()
 const ConsolePanelPatch = z.object({ entries: z.array(ConsolePanelEntry).min(1).max(40) }).strict()
+const ManualBindRequest = z.object({
+  accountId: z.string().min(1).max(32),
+  channel: z.literal('qq').optional(),
+}).strict()
+/** The second confirmation for a `.trash` purge: `true` or the exact entry id shown by the console. */
+const TrashPurgeRequest = z.object({ confirm: z.union([z.literal(true), z.string().min(1).max(128)]) }).strict()
+const TRASH_ENTRY_ID = /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/u
+
+function workspaceSlug(value: string): string {
+  try { return ProjectNameSchema.parse(value) } catch { throw new RouteError(400, 'Invalid workspace slug') }
+}
+function trashEntryId(value: string): string {
+  if (!TRASH_ENTRY_ID.test(value)) throw new RouteError(400, 'Invalid trash entry id')
+  return value
+}
 
 interface Input<K extends keyof Api> {
   params: RouteParams<K>; query: Record<string, string>; body: (maxBytes?: number) => Promise<unknown>
@@ -459,7 +497,7 @@ function routes(runtime: HttpHost, ctx: Context, commandReplay: { run<T>(key: st
 
     /* ── T05 unified aggregation routes ─────────────────────────────────────────────────────────────────────── */
     'GET console/overview': async () => {
-      const core = runtime.myFish()
+      const core = runtime.myFish?.()
       let profile: OnboardingProfileRecord | undefined
       let coreDetail: string | undefined
       if (core !== undefined) {
@@ -486,12 +524,106 @@ function routes(runtime: HttpHost, ctx: Context, commandReplay: { run<T>(key: st
       }
       const settings = runtime.store?.settings?.()
       const openTickets = runtime.store?.tickets?.open?.().length ?? 0
+      // D6: the overview also carries the effective binding and five-layer audit when the runtime exposes the
+      // onboarding port. A missing/failing port must never take the rest of the overview down (older hosts).
+      let onboarding: { binding?: unknown; fiveLayerAudit?: unknown } = {}
+      const bootstrapOperation = runtime.onboardingBootstrap
+      if (bootstrapOperation !== undefined) {
+        try {
+          const bootstrap = consoleOnboardingBootstrapView(await bootstrapOperation.call(runtime))
+          onboarding = { binding: bootstrap.binding, fiveLayerAudit: bootstrap.fiveLayerAudit }
+        } catch { /* the overview remains available without onboarding detail */ }
+      }
       return consoleOverview({
         core: { installed: core !== undefined, ...(profile === undefined ? {} : { profile }), ...(coreDetail === undefined ? {} : { detail: coreDetail }) },
         superAgent: { paused: settings?.paused === true, activeTickets: openTickets },
         qq: qqHealth,
         memory: memoryHealth,
+        ...onboarding,
       })
+    },
+    /* ── T06 cold-start onboarding and workspace-ledger routes ─────────────────────────────────────────────── */
+    'GET console/onboarding/bootstrap': async () => {
+      const operation = runtime.onboardingBootstrap
+      if (operation === undefined) throw new RouteError(503, 'The onboarding host API is unavailable')
+      const snapshot = await operation.call(runtime)
+      if (snapshot === undefined) throw new RouteError(503, 'The onboarding host API is unavailable')
+      return consoleOnboardingBootstrapView(snapshot)
+    },
+    'POST console/onboarding/pairing/start': async () => {
+      const operation = runtime.startPairing
+      if (operation === undefined) throw new RouteError(503, 'The onboarding host API is unavailable')
+      return consolePairingStartView(await operation.call(runtime, 'qq'))
+    },
+    'POST console/onboarding/pairing/cancel': async () => {
+      const operation = runtime.cancelPairing
+      if (operation === undefined) throw new RouteError(503, 'The onboarding host API is unavailable')
+      const result = await operation.call(runtime)
+      // The T04 state machine returns a boolean; accepting `{ cancelled }` keeps the port tolerant of a wrapper.
+      const cancelled = result === true
+        || (typeof result === 'object' && result !== null && (result as { cancelled?: unknown }).cancelled === true)
+      return { cancelled }
+    },
+    'POST console/onboarding/bind-manual': async ({ body }) => {
+      const request = ManualBindRequest.parse(await body())
+      const operation = runtime.bindOwnerManual
+      if (operation === undefined) throw new RouteError(503, 'The onboarding host API is unavailable')
+      return consoleManualBindView(await operation.call(runtime, { channel: 'qq', accountId: request.accountId }))
+    },
+    'POST console/onboarding/align': async () => {
+      const operation = runtime.alignOnboardingLayers
+      if (operation === undefined) throw new RouteError(503, 'The onboarding host API is unavailable')
+      return consoleOnboardingAlignView(await operation.call(runtime))
+    },
+    'POST console/onboarding/unbind': async () => {
+      const unbindOperation = runtime.unbindOwner
+      if (unbindOperation === undefined) throw new RouteError(503, 'The onboarding host API is unavailable')
+      const bootstrapOperation = runtime.onboardingBootstrap
+      if (bootstrapOperation !== undefined) {
+        const snapshot = await bootstrapOperation.call(runtime)
+        if (snapshot !== undefined) {
+          const bootstrap = consoleOnboardingBootstrapView(snapshot)
+          // D4: a deployment YAML owner is an operations static lock; the Web console can never override it.
+          if (bootstrap.binding.locked || bootstrap.binding.source === 'static_yaml') {
+            throw new RouteError(403, 'The management owner is statically locked by deployment configuration')
+          }
+        }
+      }
+      const result = await unbindOperation.call(runtime)
+      // Defense in depth: a host that reports the lock itself (instead of exposing the bootstrap snapshot) is
+      // still mapped onto the same 403, never a successful-looking body.
+      if (typeof result === 'object' && result !== null && (result as { code?: unknown }).code === 'STATIC_LOCKED') {
+        throw new RouteError(403, 'The management owner is statically locked by deployment configuration')
+      }
+      return consoleUnbindView(result)
+    },
+    'GET console/workspaces': async () => {
+      const operation = runtime.listWorkspaces
+      if (operation === undefined) throw new RouteError(503, 'The workspace ledger host API is unavailable')
+      return consoleWorkspacesView(await operation.call(runtime))
+    },
+    'POST console/workspaces/:slug/archive': async ({ params }) => {
+      const slug = workspaceSlug(params.slug)
+      if (slug === 'general') throw new RouteError(403, 'The general workspace cannot be archived')
+      const operation = runtime.archiveWorkspace
+      if (operation === undefined) throw new RouteError(503, 'The workspace ledger host API is unavailable')
+      return consoleWorkspaceMutationView(await operation.call(runtime, slug))
+    },
+    'POST console/workspaces/:slug/restore': async ({ params }) => {
+      const slug = workspaceSlug(params.slug)
+      const operation = runtime.restoreWorkspace
+      if (operation === undefined) throw new RouteError(503, 'The workspace ledger host API is unavailable')
+      return consoleWorkspaceMutationView(await operation.call(runtime, slug))
+    },
+    'DELETE console/workspaces/trash/:entryId': async ({ params, body }) => {
+      const entryId = trashEntryId(params.entryId)
+      const request = TrashPurgeRequest.parse(await body())
+      if (request.confirm !== true && request.confirm !== entryId) {
+        throw new RouteError(400, 'Confirmation does not match the trash entry')
+      }
+      const operation = runtime.purgeTrashedWorkspace
+      if (operation === undefined) throw new RouteError(503, 'The workspace ledger host API is unavailable')
+      return consoleTrashPurgeView(await operation.call(runtime, entryId), entryId)
     },
     'GET myfish/profile': async () => profilePage(await profilePort(runtime).admin.profile()),
     'PUT myfish/profile': async ({ body }): Promise<ProfileSaveView> => {
@@ -574,6 +706,24 @@ function match(table: Routes, method: string, segments: string[]) {
   }
   return undefined
 }
+/**
+ * D2: the only `/orchestrator/api/{myfish,console}` routes reachable before an owner is bound. The list is a
+ * strict closed set — every other route in those families fails closed with 403 — and even these routes still
+ * pass `sameOrigin` + `admitOwner` above. Adding a route here is a deliberate security review point.
+ */
+const UNBOUND_ONBOARDING_ROUTES: ReadonlySet<string> = new Set([
+  'GET console/overview',
+  'GET console/onboarding/bootstrap',
+  'POST console/onboarding/pairing/start',
+  'POST console/onboarding/pairing/cancel',
+  'POST console/onboarding/bind-manual',
+  'GET console/qq',
+  'GET console/qq/napcat/qr',
+  'POST console/qq/napcat/relogin',
+])
+function isUnboundOnboardingRoute(method: string, path: string): boolean {
+  return UNBOUND_ONBOARDING_ROUTES.has(`${method.toUpperCase()} ${path}`)
+}
 export function registerHttp(ctx: Context, runtime: HttpHost): () => void {
   if (ctx.webServer.host !== '127.0.0.1') throw new Error('Orchestrator management requires a loopback Web server')
   // Bounded replay cache: the same command id re-sent with the same parameters returns the first result; a different
@@ -611,11 +761,19 @@ export function registerHttp(ctx: Context, runtime: HttpHost): () => void {
         json(res, admission.status, { error: admission.status === 503 ? 'Management authentication is unavailable' : 'Authenticated owner Peer required' })
         return
       }
-      // The MyFish and console families additionally require the single deployment binding; unbound has no manager.
+      // The MyFish and console families additionally require the single deployment binding; unbound has no
+      // manager EXCEPT for the strictly closed cold-start onboarding whitelist (D2), which still requires the
+      // same-origin marker and authenticated owner Peer enforced above. A legacy host without the T06 onboarding
+      // port keeps the previous fail-closed behavior for every route in these families.
       if ((url.pathname.startsWith('/orchestrator/api/myfish/') || url.pathname.startsWith('/orchestrator/api/console/'))
         && runtime.managementOwnerId().trim() === '') {
-        json(res, 403, { error: 'Management owner binding is not configured' })
-        return
+        const relative = url.pathname.slice('/orchestrator/api/'.length)
+        const onboardingHostAvailable = runtime.onboardingBootstrap !== undefined || runtime.startPairing !== undefined
+          || runtime.bindOwnerManual !== undefined
+        if (!onboardingHostAvailable || !isUnboundOnboardingRoute(req.method ?? 'GET', relative)) {
+          json(res, 403, { error: 'Management owner binding is not configured' })
+          return
+        }
       }
       try {
         await runtime.ready
