@@ -457,6 +457,14 @@ function routes(runtime: HttpHost, ctx: Context, commandReplay: { run<T>(key: st
       tools: (ctx.tools.schemas() ?? []).map(tool => tool.name)
         .filter(name => !isPermanentlyDeniedWorkerTool(name)).sort().map(name => ({ name })),
     }),
+    'PUT settings/models': async ({ body }) => {
+      const request = SaveRequest.parse(await body())
+      return runtime.settings.save('models', request.value, request.revision, 'panel')
+    },
+    'PUT settings/jev': async ({ body }) => {
+      const request = SaveRequest.parse(await body())
+      return runtime.settings.save('jev', request.value, request.revision, 'panel')
+    },
     'PUT settings/:block': async ({ params, body }) => {
       const block = SettingsBlockSchema.parse(params.block)
       const known = !block.startsWith('source:') || runtime.sources.instances().some(instance => `source:${instance.id}` === block)

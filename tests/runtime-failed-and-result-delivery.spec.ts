@@ -38,8 +38,8 @@ function failedTicket(host: Host, id: string, summary: string, opts: { groupOrig
       ? { source: 'qq', thread: '20001', address: { conversation_id: '20001', kind: 'group' as const } }
       : { source: 'qq', thread: OWNER, address: { conversation_id: OWNER, kind: 'private' as const } },
     meta: {},
-  } as never
-  host.runtime.store.triggers.save(trigger)
+  }
+  host.runtime.store.triggers.save(trigger as never)
   const ticketId = `ticket-failed-${id}`
   const at = '2026-12-27T00:00:00.000Z'
   const assignmentId = `assignment-${id}`
@@ -52,8 +52,8 @@ function failedTicket(host: Host, id: string, summary: string, opts: { groupOrig
     taskChannel: QQ_PRIVATE_CHANNEL,
     execution: { backend: 'local' as const, project: 'general', directory: '/tmp/general', tier: 'read-only' as const,
       baseTier: 'read-only' as const, tierSource: 'global' as const, tierRevision: 't', projectRevision: 'p', name: 'general', assignment: '' },
-  } as never
-  host.runtime.store.tickets.save(ticket)
+  }
+  host.runtime.store.tickets.save(ticket as never)
   host.runtime.engine.report({ ticketId, assignmentId, ownerEpoch: 1 }, { state: 'failed', summary })
   return ticketId
 }
@@ -68,8 +68,8 @@ function readyShortTicket(host: Host, id: string, text: string, opts: { groupOri
       ? { source: 'qq', thread: '20001', address: { conversation_id: '20001', kind: 'group' as const } }
       : { source: 'qq', thread: OWNER, address: { conversation_id: OWNER, kind: 'private' as const } },
     meta: {},
-  } as never
-  host.runtime.store.triggers.save(trigger)
+  }
+  host.runtime.store.triggers.save(trigger as never)
   const ticketId = `ticket-short-${id}`
   const at = '2026-12-27T00:00:00.000Z'
   const assignmentId = `assignment-${id}`
@@ -82,8 +82,8 @@ function readyShortTicket(host: Host, id: string, text: string, opts: { groupOri
     taskChannel: QQ_PRIVATE_CHANNEL,
     execution: { backend: 'local' as const, project: 'general', directory: '/tmp/general', tier: 'read-only' as const,
       baseTier: 'read-only' as const, tierSource: 'global' as const, tierRevision: 't', projectRevision: 'p', name: 'general', assignment: '' },
-  } as never
-  host.runtime.store.tickets.save(ticket)
+  }
+  host.runtime.store.tickets.save(ticket as never)
   // Seed the ready report directly (no engine wake), then invoke the publication seam as the artifact publisher would.
   const at2 = '2026-12-27T00:00:05.000Z'
   const withReport = {
@@ -130,55 +130,57 @@ describe('Worker failed notification closure (D5/D6)', () => {
   })
 
   it('wakes Brain once for a failed report, sends the de-identified category in a private DM and never a status_only seal or a second wake', async () => {
-    h = await startRuntime(undefined, { local: true })
-    setRoleCore(h)
+    const host = await startRuntime(undefined, { local: true })
+    h = host
+    setRoleCore(host)
     const sent: { channel: string; conversation_id: string; text: string }[] = []
-    await qqPrivateKind(h, sent)
+    await qqPrivateKind(host, sent)
     // The local Worker failure ends the ticket automatically (`automatic: true`).
-    failedTicket(h, 'private-auth', '401 Unauthorized: invalid api_key sk-SECRET-value at /home/runner/secret')
+    failedTicket(host, 'private-auth', '401 Unauthorized: invalid api_key sk-SECRET-value at /home/runner/secret')
     // Brain callback turn.
-    await until(() => [...h.tools.keys()].some(id => h.tools.get(id)?.has('brain_progress_notify')))
-    const brain = [...h.tools.keys()].find(id => h.tools.get(id)?.has('brain_progress_notify'))!
-    const callbackPrompt = String(h.deliveries.mock.calls.map(([c]) => c).filter(c => c.sessionId === brain).at(-1)?.text ?? '')
+    await until(() => [...host.tools.keys()].some(id => host.tools.get(id)?.has('brain_progress_notify')))
+    const brain = [...host.tools.keys()].find(id => host.tools.get(id)?.has('brain_progress_notify'))!
+    const callbackPrompt = String(host.deliveries.mock.calls.map(([c]) => c).filter(c => c.sessionId === brain).at(-1)?.text ?? '')
     expect(callbackPrompt).toContain('failure_category')
     expect(callbackPrompt).toContain('模型鉴权未配置')
     // The raw failure text and secret never reach the model.
     expect(callbackPrompt).not.toContain('sk-SECRET-value')
     expect(callbackPrompt).not.toContain('/home/runner/secret')
-    const eventId = (() => { const t = h!.runtime.store.tickets.get('ticket-failed-private-auth')!; return `report:ticket-failed-private-auth:${t.assignments[0]!.id}:${t.assignments[0]!.report!.revision}` })()
-    await h.runTool(brain, 'brain_progress_notify', { event_id: eventId, action: 'notify' })
-    h.agents.get(brain)!.status = 'idle'
+    const eventId = (() => { const t = host.runtime.store.tickets.get('ticket-failed-private-auth')!; return `report:ticket-failed-private-auth:${t.assignments[0]!.id}:${t.assignments[0]!.report!.revision}` })()
+    await host.runTool(brain, 'brain_progress_notify', { event_id: eventId, action: 'notify' })
+    host.agents.get(brain)!.status = 'idle'
     // Dialogue turn expresses the failure notice.
-    await until(() => [...h.tools.keys()].some(id => h.tools.get(id)?.has('send_bubble')))
-    const dialogue = [...h.tools.keys()].find(id => h.tools.get(id)?.has('send_bubble'))!
-    const dialoguePrompt = String(h.deliveries.mock.calls.map(([c]) => c).filter(c => c.sessionId === dialogue).at(-1)?.text ?? '')
+    await until(() => [...host.tools.keys()].some(id => host.tools.get(id)?.has('send_bubble')))
+    const dialogue = [...host.tools.keys()].find(id => host.tools.get(id)?.has('send_bubble'))!
+    const dialoguePrompt = String(host.deliveries.mock.calls.map(([c]) => c).filter(c => c.sessionId === dialogue).at(-1)?.text ?? '')
     expect(dialoguePrompt).toContain('模型鉴权未配置')
     expect(dialoguePrompt).not.toContain('sk-SECRET-value')
-    await h.runTool(dialogue, 'send_bubble', { text: '任务没有完成：模型鉴权未配置。', pause_ms: 0 })
-    await h.runTool(dialogue, 'finish_turn', { mode: 'done' })
-    h.agents.get(dialogue)!.status = 'idle'
-    await until(() => h!.runtime.store.receipts.list().some(r => r.id.startsWith(`brain-progress:${eventId}`)))
+    await host.runTool(dialogue, 'send_bubble', { text: '任务没有完成：模型鉴权未配置。', pause_ms: 0 })
+    await host.runTool(dialogue, 'finish_turn', { mode: 'done' })
+    host.agents.get(dialogue)!.status = 'idle'
+    await until(() => host.runtime.store.receipts.list().some(r => r.id.startsWith(`brain-progress:${eventId}`)))
     // No status_only placeholder was enqueued for the auto-failed ticket.
-    expect(traces(h, 'brain-callback-enqueued').filter(t => t.ticketId === 'ticket-failed-private-auth')).toHaveLength(1)
-    expect(h.runtime.store.keys('myfish:brain:wake:').map(k => h!.runtime.store.get<Record<string, unknown>>(k)).filter(e => e?.kind === 'ended')).toHaveLength(0)
+    expect(traces(host, 'brain-callback-enqueued').filter(t => t.ticketId === 'ticket-failed-private-auth')).toHaveLength(1)
+    expect(host.runtime.store.keys('myfish:brain:wake:').map(k => host.runtime.store.get<Record<string, unknown>>(k)).filter(e => e?.kind === 'ended')).toHaveLength(0)
   })
 
   it('a group-origin failure is routed to the owner private task channel (never the group) with the category', async () => {
-    h = await startRuntime(undefined, { local: true })
-    setRoleCore(h)
+    const host = await startRuntime(undefined, { local: true })
+    h = host
+    setRoleCore(host)
     const sent: { channel: string; conversation_id: string; text: string }[] = []
-    await qqPrivateKind(h, sent)
+    await qqPrivateKind(host, sent)
     // A group-origin ticket still delivers to the owner's verified private task channel (taskChannel), never the group.
-    failedTicket(h, 'group-fail', '502 bad gateway', { groupOrigin: true })
-    await until(() => [...h.tools.keys()].some(id => h.tools.get(id)?.has('brain_progress_notify')))
-    const brain = [...h.tools.keys()].find(id => h.tools.get(id)?.has('brain_progress_notify'))!
-    const prompt = String(h.deliveries.mock.calls.map(([c]) => c).filter(c => c.sessionId === brain).at(-1)?.text ?? '')
+    failedTicket(host, 'group-fail', '502 bad gateway', { groupOrigin: true })
+    await until(() => [...host.tools.keys()].some(id => host.tools.get(id)?.has('brain_progress_notify')))
+    const brain = [...host.tools.keys()].find(id => host.tools.get(id)?.has('brain_progress_notify'))!
+    const prompt = String(host.deliveries.mock.calls.map(([c]) => c).filter(c => c.sessionId === brain).at(-1)?.text ?? '')
     // The task channel is the verified owner-private DM: it carries the de-identified category and never the group.
     expect(prompt).toContain('failure_category')
     expect(prompt).toContain('上游限流或服务不可用')
-    h.agents.get(brain)!.status = 'idle'
+    host.agents.get(brain)!.status = 'idle'
     // No dialogue turn targets the group conversation.
-    expect([...h.tools.keys()].filter(id => h.tools.get(id)?.has('send_bubble')).length).toBeLessThanOrEqual(1)
+    expect([...host.tools.keys()].filter(id => host.tools.get(id)?.has('send_bubble')).length).toBeLessThanOrEqual(1)
   })
 })
 
@@ -190,45 +192,47 @@ describe('short-result natural delivery and status_only zero approval (D7/D8)', 
   })
 
   it('relays a short ready result through result_delivery (Brain → Dialogue) and never mints a file approval', async () => {
-    h = await startRuntime(undefined, { local: true })
-    setRoleCore(h)
+    const host = await startRuntime(undefined, { local: true })
+    h = host
+    setRoleCore(host)
     const sent: { channel: string; conversation_id: string; text: string }[] = []
-    await qqPrivateKind(h, sent)
-    const ticketId = readyShortTicket(h, 'short-body', '结论：测试通过。')
+    await qqPrivateKind(host, sent)
+    const ticketId = readyShortTicket(host, 'short-body', '结论：测试通过。')
     // The result_delivery path recorded its text-delivery trace immediately on the publication seam.
-    await until(() => traces(h!, 'task-text-delivery').length >= 1)
+    await until(() => traces(host, 'task-text-delivery').length >= 1)
     // No file intent / approval was queued.
-    expect(h.runtime.store.receipts.list(ticketId).filter(r => r.artifact !== undefined)).toHaveLength(0)
-    expect(traces(h, 'file-approval-gated').length).toBe(0)
+    expect(host.runtime.store.receipts.list(ticketId).filter(r => r.artifact !== undefined)).toHaveLength(0)
+    expect(traces(host, 'file-approval-gated').length).toBe(0)
     // Brain result-delivery callback then Dialogue relay.
-    await until(() => h!.deliveries.mock.calls.some(([c]) => c.sessionId.startsWith('role-') && c.text.includes('result_text')))
-    const brainCall = h.deliveries.mock.calls.map(([c]) => c).find(c => c.sessionId.startsWith('role-') && c.text.includes('result_text'))!
+    await until(() => host.deliveries.mock.calls.some(([c]) => c.sessionId.startsWith('role-') && c.text.includes('result_text')))
+    const brainCall = host.deliveries.mock.calls.map(([c]) => c).find(c => c.sessionId.startsWith('role-') && c.text.includes('result_text'))!
     const brain = brainCall.sessionId
     const prompt = brainCall.text
     expect(prompt).toContain('result_text')
     expect(prompt).toContain('结论：测试通过。')
-    const eventId = `result:${ticketId}:${h.runtime.store.tickets.get(ticketId)!.assignments[0]!.report!.revision}`
-    await h.runTool(brain, 'brain_progress_notify', { event_id: eventId, action: 'notify' })
-    h.agents.get(brain)!.status = 'idle'
-    await until(() => [...h.tools.keys()].some(id => h.tools.get(id)?.has('send_bubble')))
-    const dialogue = [...h.tools.keys()].find(id => h.tools.get(id)?.has('send_bubble'))!
-    const dprompt = String(h.deliveries.mock.calls.map(([c]) => c).filter(c => c.sessionId === dialogue).at(-1)?.text ?? '')
+    const eventId = `result:${ticketId}:${host.runtime.store.tickets.get(ticketId)!.assignments[0]!.report!.revision}`
+    await host.runTool(brain, 'brain_progress_notify', { event_id: eventId, action: 'notify' })
+    host.agents.get(brain)!.status = 'idle'
+    await until(() => [...host.tools.keys()].some(id => host.tools.get(id)?.has('send_bubble')))
+    const dialogue = [...host.tools.keys()].find(id => host.tools.get(id)?.has('send_bubble'))!
+    const dprompt = String(host.deliveries.mock.calls.map(([c]) => c).filter(c => c.sessionId === dialogue).at(-1)?.text ?? '')
     expect(dprompt).toContain('result_text')
     expect(dprompt).toContain('结论：测试通过。')
     // A result_delivery turn may split into 1–3 private bubbles (not capped at 1 like a notice).
-    expect(await h.runTool(dialogue, 'send_bubble', { text: '结论：测试通过。', pause_ms: 0 })).toMatchObject({ ok: true })
-    expect(await h.runTool(dialogue, 'send_bubble', { text: '数据见上。', pause_ms: 0 })).toMatchObject({ ok: true })
-    expect(await h.runTool(dialogue, 'finish_turn', { mode: 'done' })).toMatchObject({ ok: true, bubbles: 2 })
-    h.agents.get(dialogue)!.status = 'idle'
+    expect(await host.runTool(dialogue, 'send_bubble', { text: '结论：测试通过。', pause_ms: 0 })).toMatchObject({ ok: true })
+    expect(await host.runTool(dialogue, 'send_bubble', { text: '数据见上。', pause_ms: 0 })).toMatchObject({ ok: true })
+    expect(await host.runTool(dialogue, 'finish_turn', { mode: 'done' })).toMatchObject({ ok: true, bubbles: 2 })
+    host.agents.get(dialogue)!.status = 'idle'
   })
 
   it('falls back to summary-only short text and still uses result_delivery (no file approval)', async () => {
-    h = await startRuntime(undefined, { local: true })
-    setRoleCore(h)
-    readyShortTicket(h, 'short-summary', '仅摘要短结果', { summaryOnly: true })
-    await until(() => traces(h!, 'task-text-delivery').length >= 1)
-    expect(traces(h, 'file-approval-not-issued').length).toBe(0)
-    expect(h.runtime.store.receipts.list('ticket-short-short-summary').filter(r => r.artifact !== undefined)).toHaveLength(0)
+    const host = await startRuntime(undefined, { local: true })
+    h = host
+    setRoleCore(host)
+    readyShortTicket(host, 'short-summary', '仅摘要短结果', { summaryOnly: true })
+    await until(() => traces(host, 'task-text-delivery').length >= 1)
+    expect(traces(host, 'file-approval-not-issued').length).toBe(0)
+    expect(host.runtime.store.receipts.list('ticket-short-short-summary').filter(r => r.artifact !== undefined)).toHaveLength(0)
   })
 })
 
@@ -258,34 +262,36 @@ describe('QQ file capability gate and failure receipt (D9/D10)', () => {
   })
 
   it('gates a long document before file approval when the QQ file capability is off and degrades to a summary notice', async () => {
-    h = await startRuntime(undefined, { local: true })
-    setRoleCore(h)
-    const ticketId = readyShortTicket(h, 'long-gated', '结'.repeat(1500))
-    await until(() => traces(h!, 'file-approval-gated').length >= 1)
+    const host = await startRuntime(undefined, { local: true })
+    h = host
+    setRoleCore(host)
+    const ticketId = readyShortTicket(host, 'long-gated', '结'.repeat(1500))
+    await until(() => traces(host, 'file-approval-gated').length >= 1)
     // No artifact intent or approval card was created for the long document.
-    expect(h.runtime.store.receipts.list(ticketId).filter(r => r.artifact !== undefined)).toHaveLength(0)
-    expect(h.runtime.store.get(`myfish:file-gated:${ticketId}`)).toBeDefined()
-    await until(() => [...h!.tools.keys()].some(id => h.tools.get(id)?.has('brain_progress_notify')))
-    const brain = [...h.tools.keys()].find(id => h.tools.get(id)?.has('brain_progress_notify'))!
-    const brainPrompt = String(h.deliveries.mock.calls.map(([c]) => c).filter(c => c.sessionId === brain).at(-1)?.text ?? '')
+    expect(host.runtime.store.receipts.list(ticketId).filter(r => r.artifact !== undefined)).toHaveLength(0)
+    expect(host.runtime.store.get(`myfish:file-gated:${ticketId}`)).toBeDefined()
+    await until(() => [...host.tools.keys()].some(id => host.tools.get(id)?.has('brain_progress_notify')))
+    const brain = [...host.tools.keys()].find(id => host.tools.get(id)?.has('brain_progress_notify'))!
+    const brainPrompt = String(host.deliveries.mock.calls.map(([c]) => c).filter(c => c.sessionId === brain).at(-1)?.text ?? '')
     expect(brainPrompt).toContain('gated_file')
-    const eventId = `file-gated:${ticketId}:${h.runtime.store.tickets.get(ticketId)!.assignments[0]!.report!.revision}`
-    await h.runTool(brain, 'brain_progress_notify', { event_id: eventId, action: 'notify' })
-    h.agents.get(brain)!.status = 'idle'
-    await until(() => h!.deliveries.mock.calls.some(([c]) => c.text.includes('完整文档或附件已封存在控制台')))
-    expect(traces(h, 'dialogue-turn-start').some(t => String(t.logicalSessionId).startsWith('dialogue:group:'))).toBe(false)
+    const eventId = `file-gated:${ticketId}:${host.runtime.store.tickets.get(ticketId)!.assignments[0]!.report!.revision}`
+    await host.runTool(brain, 'brain_progress_notify', { event_id: eventId, action: 'notify' })
+    host.agents.get(brain)!.status = 'idle'
+    await until(() => host.deliveries.mock.calls.some(([c]) => c.text.includes('完整文档或附件已封存在控制台')))
+    expect(traces(host, 'dialogue-turn-start').some(t => String(t.logicalSessionId).startsWith('dialogue:group:'))).toBe(false)
   })
 
   it('sends a redacted owner-private receipt when an approved file delivery fails', async () => {
-    h = await startRuntime(undefined, { local: true })
-    setRoleCore(h)
-    failedTicket(h, 'receipt', '502 bad gateway')
-    const runtime = h.runtime as unknown as { onArtifactDeliveryFailed(info: { intentId: string; ticketId?: string; reason: string; mayHaveSubmitted: boolean }): void }
+    const host = await startRuntime(undefined, { local: true })
+    h = host
+    setRoleCore(host)
+    failedTicket(host, 'receipt', '502 bad gateway')
+    const runtime = host.runtime as unknown as { onArtifactDeliveryFailed(info: { intentId: string; ticketId?: string; reason: string; mayHaveSubmitted: boolean }): void }
     runtime.onArtifactDeliveryFailed({ intentId: 'intent-failed-1', ticketId: 'ticket-failed-receipt', reason: 'CAPABILITY_NOT_VERIFIED', mayHaveSubmitted: false })
-    await until(() => traces(h!, 'artifact-delivery-failed-notice').length >= 1)
-    await until(() => h!.deliveries.mock.calls.some(([c]) => c.text.includes('CAPABILITY_NOT_VERIFIED')))
-    const prompt = h.deliveries.mock.calls.map(([c]) => c).find(c => c.text.includes('CAPABILITY_NOT_VERIFIED'))!.text
+    await until(() => traces(host, 'artifact-delivery-failed-notice').length >= 1)
+    await until(() => host.deliveries.mock.calls.some(([c]) => c.text.includes('CAPABILITY_NOT_VERIFIED')))
+    const prompt = host.deliveries.mock.calls.map(([c]) => c).find(c => c.text.includes('CAPABILITY_NOT_VERIFIED'))!.text
     expect(prompt).toContain('文件没有发出去')
-    expect(traces(h, 'dialogue-turn-start').some(t => String(t.logicalSessionId).startsWith('dialogue:group:'))).toBe(false)
+    expect(traces(host, 'dialogue-turn-start').some(t => String(t.logicalSessionId).startsWith('dialogue:group:'))).toBe(false)
   })
 })
