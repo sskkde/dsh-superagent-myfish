@@ -5,6 +5,11 @@ import { join } from 'node:path'
 import { Runtime } from './app/runtime.ts'
 import { KV } from './kv.ts'
 import type { ChannelPolicy } from './channel/acl.ts'
+import {
+  ensureLocalBridgeSecrets,
+  resolveEffectiveOwnerBinding,
+  type StaticOwnerPolicyView,
+} from './app/channel-binding.ts'
 import type { RoleSnapshotSource } from './app/runtime.ts'
 import { Config, machineOf, type DeploymentConfig } from './deployment.ts'
 import { createMyFishManagementIntake, validateManagementSurface } from './router/myfish-management.ts'
@@ -43,28 +48,11 @@ export async function apply(ctx: Context, config: DeploymentConfig): Promise<voi
     installRound2ModelBudget(ctx, machine.b5BudgetGrant, join(machine.stateDir, 'b5-model-budget.json'),
       () => b5TaskBinding.current?.() === true)
   }
-  // Volatile trusted policy accessor: read on every inbound AND on every security pass, so a grant removed in
-  // the host config is revoked through the production chain before the next role/tool/send is admitted.
-  // R5 §4.2/§5.3: the single management owner binding, read fresh on every management decision (volatile config).
-  const currentManagementOwnerId = (): string => {
-    const configured = config.channelPolicy === undefined
-      ? undefined
-      : (config.channelPolicy as unknown as { get(): { managementOwnerId?: string } }).get()
-    return configured?.managementOwnerId ?? ''
-  }
   const personaLearningEnabled = (): boolean => {
     const configured = config.channelPolicy === undefined
       ? undefined
       : (config.channelPolicy as unknown as { get(): { personaLearningEnabled?: boolean } }).get()
     return configured?.personaLearningEnabled === true
-  }
-  const currentPolicy = (): ChannelPolicy | undefined => {
-    const configured = config.channelPolicy === undefined
-      ? undefined
-      : (config.channelPolicy as unknown as { get(): { ownerIds?: string[]; allowedGroups?: string[]; transportToken?: string } }).get()
-    return configured === undefined
-      ? undefined
-      : { owner_ids: [...(configured.ownerIds ?? [])], allowed_groups: [...(configured.allowedGroups ?? [])] }
   }
   // The management panel provides its own settings UI, so disable DSH's auto-generated settings page.
   ctx.inject(['settings'], child => { child.effect(() => child.settings.configure({ auto: false }, ctx.fiber)) })
@@ -78,6 +66,42 @@ export async function apply(ctx: Context, config: DeploymentConfig): Promise<voi
   const runtime = new Runtime(ctx, machine, restart, machine.b6CaseGrant === undefined ? undefined : {
     grant: machine.b6CaseGrant, now: () => Date.now(), real: true, openModelRound: true, modelBudget: b6ModelBudget!,
   })
+  // D4: the raw deployment YAML owner view. It is deliberately separate from `currentPolicy()` below, because the
+  // effective policy merges the runtime binding into `owner_ids`; the pairing state machine must still be able to tell
+  // whether the deployment itself statically locked the owner.
+  const staticOwnerPolicyView = (): StaticOwnerPolicyView | undefined => {
+    const configured = config.channelPolicy === undefined
+      ? undefined
+      : (config.channelPolicy as unknown as { get(): { managementOwnerId?: string; ownerIds?: string[] } }).get()
+    return configured === undefined
+      ? undefined
+      : {
+          managementOwnerId: configured.managementOwnerId ?? '',
+          ownerIds: [...(configured.ownerIds ?? [])],
+        }
+  }
+  // Volatile trusted policy accessor: read on every inbound AND on every security pass, so a grant removed in
+  // the host config is revoked through the production chain before the next role/tool/send is admitted.
+  // R5 §4.2/§5.3 + T07/D4: a non-empty YAML managementOwnerId/ownerIds is a read-only static lock; otherwise the
+  // controlled runtime binding stored in `KV.onboarding.channelBindings` supplies the single management owner.
+  const currentManagementOwnerId = (): string => {
+    const staticPolicy = staticOwnerPolicyView()
+    return resolveEffectiveOwnerBinding(staticPolicy, staticPolicy?.managementOwnerId,
+      runtime.store.get(KV.onboarding.channelBindings)).managementOwnerId
+  }
+  const currentPolicy = (): ChannelPolicy | undefined => {
+    const configured = config.channelPolicy === undefined
+      ? undefined
+      : (config.channelPolicy as unknown as { get(): { ownerIds?: string[]; allowedGroups?: string[]; transportToken?: string } }).get()
+    const staticPolicy = staticOwnerPolicyView()
+    const effective = resolveEffectiveOwnerBinding(staticPolicy, staticPolicy?.managementOwnerId,
+      runtime.store.get(KV.onboarding.channelBindings))
+    if (configured === undefined && effective.source === 'unbound') return undefined
+    return {
+      owner_ids: [...effective.ownerIds],
+      allowed_groups: [...(configured?.allowedGroups ?? [])],
+    }
+  }
   if (machine.b5BudgetGrant !== undefined) {
     const grant = machine.b5BudgetGrant
     // The B5 model budget refuses unless the grant's one group task is live, or the store is still untouched and the
@@ -91,6 +115,7 @@ export async function apply(ctx: Context, config: DeploymentConfig): Promise<voi
   // R4/R5: the full core (bounded owner port) and the explicit single manager binding; both re-read per use.
   runtime.setMyFishCoreSource(() => ctx.get('myFishCore' as never))
   runtime.setManagementOwnerIdSource(currentManagementOwnerId)
+  runtime.setStaticOwnerPolicySource(staticOwnerPolicyView)
   runtime.setPersonaLearningEnabledSource(personaLearningEnabled)
   // R5 §7.3: the single test-directory SourceKind is installed on every host (with or without a QQ bridge); its instance
   // stays inert until the deployment configures a canonical root, an explicit subscription and its own test-only rule.
@@ -117,6 +142,18 @@ export async function apply(ctx: Context, config: DeploymentConfig): Promise<voi
           /** T05/D6: private peer typing signal callback registration; returns a disposer. */
           setRouterTypingHandler?: (handler: ((signal: { channel: 'private'; conversation_id: string; event_type: 'typing' | 'stop'; at_ms: number }) => void) | null, options?: { capability?: string })
             => (() => void) | { ok: boolean; code?: string } | void
+          /** T07/D2: one-time handoff of the host-generated local bridge secret pair (host-only seam). */
+          adoptLocalHostSecrets?: (payload: { hostCapability: string; routerAuthToken: string })
+            => { ok?: boolean; code?: string } | void
+          /** T07/D5: merge the current runtime owner into the bridge's effective allowUsers (empty clears it). */
+          setRuntimeAllowUsers?: (userIds: readonly string[], options?: { capability?: string })
+            => { ok?: boolean; code?: string; count?: number } | void
+          /** T07/D3: 8-character pairing-code guard installed before the bridge's whitelist check. */
+          setPairingHandler?: (
+            handler: ((input: { userId: string; nickname: string; text: string; botId: number })
+              => Promise<{ matched: boolean; replyText?: string }> | { matched: boolean; replyText?: string }) | null,
+            options?: { capability?: string },
+          ) => (() => void) | { ok?: boolean; code?: string } | void
         }
         | undefined
       const register = bridge?.setRouterHandler
@@ -124,20 +161,44 @@ export async function apply(ctx: Context, config: DeploymentConfig): Promise<voi
         ctx.logger.info('dsh-superagent: qqBridge present without a router seam; channel idle')
         return
       }
-      // volatile：每次入站/认证读取当前值，撤权/换令牌在下一事件即生效。
-      const currentToken = (): string | undefined => {
-        const configured = config.channelPolicy === undefined
-          ? undefined
-          : (config.channelPolicy as unknown as { get(): { transportToken?: string } }).get()
-        return configured?.transportToken
+      // T07/D2: when YAML configured neither bridge secret, generate/read the 0600 local pair and hand it to the
+      // same-host bridge exactly once. YAML values always win and are never overwritten.
+      let adoptedRouterToken: string | undefined
+      let adoptedHostCapability: string | undefined
+      const yamlChannelPolicy = (): { transportToken?: string; hostCapability?: string } | undefined => {
+        try {
+          return config.channelPolicy === undefined
+            ? undefined
+            : (config.channelPolicy as unknown as { get(): { transportToken?: string; hostCapability?: string } }).get()
+        } catch { return undefined }
       }
-      // 宿主能力凭据（与 transport 令牌分开）：桥只接受持有 `hostCapability` 的宿主注册 handler 与发送。
-      const currentCapability = (): string => {
-        const configured = config.channelPolicy === undefined
-          ? undefined
-          : (config.channelPolicy as unknown as { get(): { hostCapability?: string } }).get()
-        return configured?.hostCapability ?? ''
+      const yamlTransportToken = (): string => yamlChannelPolicy()?.transportToken ?? ''
+      const yamlHostCapability = (): string => yamlChannelPolicy()?.hostCapability ?? ''
+      if (yamlTransportToken() === '' && yamlHostCapability() === '' && typeof bridge?.adoptLocalHostSecrets === 'function') {
+        try {
+          const secrets = ensureLocalBridgeSecrets(machine.stateDir, {
+            transportToken: yamlTransportToken(),
+            hostCapability: yamlHostCapability(),
+          })
+          const adoption = bridge.adoptLocalHostSecrets({
+            hostCapability: secrets.hostCapability,
+            routerAuthToken: secrets.routerAuthToken,
+          })
+          if (adoption !== undefined && typeof adoption === 'object' && adoption.ok === false && adoption.code !== 'ALREADY_CONFIGURED') {
+            ctx.logger.warn('dsh-superagent: qq bridge refused the local host secrets: %s', String(adoption.code ?? 'unknown'))
+          } else {
+            adoptedRouterToken = secrets.routerAuthToken
+            adoptedHostCapability = secrets.hostCapability
+          }
+        } catch (error) {
+          ctx.logger.warn('dsh-superagent: local bridge secrets unavailable: %s', String(error))
+        }
       }
+      // volatile：每次入站/认证读取当前值，撤权/换令牌在下一事件即生效。After the one-time local adoption the
+      // host capability MUST be the adopted value on this wire, or every later setRuntimeAllowUsers/sendRouterText
+      // would fail authentication.
+      const currentToken = (): string | undefined => yamlTransportToken() || adoptedRouterToken
+      const currentCapability = (): string => yamlHostCapability() || adoptedHostCapability || ''
       const sendViaBridge = async (payload: { channel: 'private' | 'group'; conversation_id: string; text: string; client_msg_id: string })
         : Promise<QqBridgeSendResult> => {
         if (typeof bridge?.sendRouterText !== 'function') return { status: 'unknown', reason: 'bridge has no router send seam' }
@@ -178,6 +239,29 @@ export async function apply(ctx: Context, config: DeploymentConfig): Promise<voi
         }
       }
       runtime.setDialogueBridgePorts({ sendInputStatus: sendDialogueInputStatus, sendEmojiLike: sendDialogueEmojiLike })
+      // T07/D5: keep the bridge's runtime owner allow-list in lockstep with the effective binding. The listener is
+      // invoked immediately with the current owner (empty on an unbound instance) and again on every bind/unbind.
+      runtime.setOnboardingBindingListener(ownerId => {
+        const users = ownerId.trim() === '' ? [] : [ownerId.trim()]
+        runtime.noteRuntimeAllowUsers(users)
+        if (typeof bridge?.setRuntimeAllowUsers !== 'function') return
+        const result = bridge.setRuntimeAllowUsers(users, { capability: currentCapability() })
+        if (result !== undefined && typeof result === 'object' && result.ok === false) {
+          ctx.logger.warn('dsh-superagent: qq bridge refused the runtime owner allow-list: %s', String(result.code ?? 'unknown'))
+        }
+      })
+      // T07/D3: the pairing guard stays installed for the whole bridge lifetime; the window itself (single-active,
+      // five-minute TTL, five-attempt burn) is the Runtime's durable state, so closing a window just makes the next
+      // message fall through without touching the bridge.
+      if (typeof bridge?.setPairingHandler === 'function') {
+        const pairingRegistration = bridge.setPairingHandler(
+          input => runtime.handlePairingMessage(input), { capability: currentCapability() })
+        if (typeof pairingRegistration === 'function') child.effect(() => () => pairingRegistration())
+        else if (pairingRegistration !== undefined && pairingRegistration !== null
+          && typeof pairingRegistration === 'object' && pairingRegistration.ok === false) {
+          ctx.logger.warn('dsh-superagent: qq bridge refused the pairing handler: %s', String(pairingRegistration.code ?? 'unknown'))
+        }
+      }
       // R3 §3.4: the verified file capability is durable KV evidence (registered by the deployment or an approved
       // verification batch), read fresh on every gate — never a peer's self-declared supports=true.
       const fileCapabilities = () => runtime.store.get(KV.channel.capability('qq'))
@@ -238,7 +322,8 @@ export async function apply(ctx: Context, config: DeploymentConfig): Promise<voi
       const channel = createQqChannelHost({ store: runtime.store, receive: trigger => runtime.receive(trigger), policy: currentPolicy,
         transportToken: currentToken, sendViaBridge, sendViaBridgeFile, fileCapabilities, paused: () => runtime.processingPaused,
         afterReceive: (trigger, decision) => runtime.afterReceive(trigger, decision), myFishManagement, tierManagement, projectManagement,
-        toolBundleManagement, onboarding: runtime.onboarding, jevObservation: input => runtime.observeJev(input),
+        toolBundleManagement, onboarding: runtime.onboarding, workspaceTrashConfirmation: runtime.workspaceTrashConfirmation,
+        jevObservation: input => runtime.observeJev(input),
         onHumanInbound: signal => runtime.noteDialogueInbound(signal), botMessageIndex })
       child.effect(() => () => channel.close())
       // router-only 出站走原 Outbox → SourceRegistry → 桥发送 seam（唯一发送事实源）
