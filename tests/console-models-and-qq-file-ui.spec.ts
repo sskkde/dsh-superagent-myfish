@@ -7,7 +7,7 @@
  * management-owner binding, redacted responses (never a key, env value, endpoint or host absolute path), and the
  * `GET settings` live status. The UI half renders the real settings and QQ pages against a minimal `fetch` stub.
  */
-import { act, createElement, type ReactElement } from 'react'
+import { act, createElement } from 'react'
 import { createRoot } from 'react-dom/client'
 import { afterEach, expect, it, vi } from 'vitest'
 import { registerHttp, type HttpHost } from '../src/app/http.ts'
@@ -436,13 +436,13 @@ it('exposes standalone cards that render the non-secret Jev status and the defau
   document.body.append(container)
   const root = createRoot(container)
   await act(async () => {
-    root.render(<PanelProvider t={t}>
-      <DshDefaultCard dshDefault={{ provider: 'host', model: 'default', reasoningEffort: 'medium' }} />
-      <DshDefaultCard dshDefault={undefined} />
-      <JevStatusCard status={{ configured: false, mode: 'off', provider: 'neohorse', apiKeyEnv: 'JEV_API_KEY', envConfigured: false,
-        warning: '缺少环境变量 JEV_API_KEY：Jev 旁路已停用并回退 Brain' }} />
-      <QqFileCapabilityCard capability={{ enabled: false, verifiedModes: [] }} onChanged={async () => {}} />
-    </PanelProvider>)
+    root.render(createElement(PanelProvider, { t, children: [
+      createElement(DshDefaultCard, { key: 'dsh', dshDefault: { provider: 'host', model: 'default', reasoningEffort: 'medium' } }),
+      createElement(DshDefaultCard, { key: 'dsh-missing', dshDefault: undefined }),
+      createElement(JevStatusCard, { key: 'jev', status: { configured: false, mode: 'off', provider: 'neohorse', apiKeyEnv: 'JEV_API_KEY', envConfigured: false,
+        warning: '缺少环境变量 JEV_API_KEY：Jev 旁路已停用并回退 Brain' } }),
+      createElement(QqFileCapabilityCard, { key: 'qq', capability: { enabled: false, verifiedModes: [] }, onChanged: async () => {} }),
+    ] }))
   })
   await settle()
   const text = container.textContent ?? ''
