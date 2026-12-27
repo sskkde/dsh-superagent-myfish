@@ -7,6 +7,7 @@ import { DECISION_FILTERS, DECISION_KINDS, usePoll, type DecisionFilter, type Se
 import { Button, DisclosureRow, Icon, InfoTip, Input, Pill, SegmentedControl, Switch } from './controls.tsx'
 import { SaveBar } from './draft.tsx'
 import { useAction, usePanel } from './provider.tsx'
+import { settingsRoute } from './route.ts'
 import { DecisionLine } from './rows.tsx'
 import { ConfigHistory, Field, Fields, ModelField, SourceField, numberOf, useBlockDraft, useSettings } from './settings-kit.tsx'
 import { localized, valueLabel, when } from './text.ts'
@@ -190,8 +191,10 @@ function PolicyBlock() {
 }
 
 function EvalBlock() {
-  const { t } = usePanel()
-  const block = useSettings().settings.blocks.eval
+  const { t, navigate } = usePanel()
+  const { settings } = useSettings()
+  const block = settings.blocks.eval
+  const effectiveEval = settings.effectiveModels?.eval
   const saved = { ...block.value, timeoutSeconds: String(block.value.timeoutSeconds) }
   const draft = useBlockDraft('eval', saved, block.revision, value => ({ ...value, timeoutSeconds: numberOf(value.timeoutSeconds) }))
   const value = draft.value
@@ -210,6 +213,13 @@ function EvalBlock() {
       </Field>
       <Section title={t('assessorModel')} hint={t('assessorModelHint')}>
         <ModelField id="dt-eval-model" value={value.model} onChange={model => edit({ model })} />
+        {effectiveEval && <div className="dt-row-meta" data-source={effectiveEval.source}>
+          <span className="dt-hint">{t('models.effective')}: <span className="dt-mono">{effectiveEval.provider} / {effectiveEval.model}{effectiveEval.reasoningEffort ? ` · ${effectiveEval.reasoningEffort}` : ''}</span></span>
+          <span className="dt-tag" data-tone={effectiveEval.source === 'sqlite' ? 'info' : 'neutral'}>{t(`models.source.${effectiveEval.source}`)}</span>
+        </div>}
+        <div className="dt-row-buttons">
+          <Button variant="ghost" size="sm" onClick={() => navigate(settingsRoute('models'))}>{t('models.role.eval')} · {t('settingsGroup.models')}</Button>
+        </div>
       </Section>
     </Fields>
     <SaveBar {...draft} onDiscard={draft.discard} />

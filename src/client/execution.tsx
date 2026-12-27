@@ -7,6 +7,7 @@ import { Button, DisclosureRow, Icon, InfoTip, Input, Pill, Switch } from './con
 import { SaveBar } from './draft.tsx'
 import { usePanel } from './provider.tsx'
 import { TicketLine } from './rows.tsx'
+import { settingsRoute } from './route.ts'
 import { ConfigHistory, Field, Fields, ModelField, numberOf, useBlockDraft, useSettings } from './settings-kit.tsx'
 import { localized } from './text.ts'
 import { ConfirmButton, Hint, LabelValue, LoadMore, LoadState, Section, StatusHead } from './widgets.tsx'
@@ -129,8 +130,8 @@ function BundleSlots({ bundles, tools, onChange }: {
 }
 
 export function ExecutionSettings() {
-  const { t, call } = usePanel()
-  const { blocks, environment, sources } = useSettings().settings
+  const { t, call, navigate } = usePanel()
+  const { blocks, environment, sources, effectiveModels } = useSettings().settings
   // Keep raw user text (such as separators between blocked commands) in the draft and parse only on save.
   const executor = blocks.executor.value
   const saved = { ...executor, maxWorkers: String(executor.maxWorkers), blockedCommands: executor.blockedCommands.join(' '),
@@ -165,7 +166,15 @@ export function ExecutionSettings() {
         <div className="dt-form dt-block">
           <h2 className="dt-block-title">{t('term.executor')}<InfoTip text={t('executorIntro')} /></h2>
           <Section title={t('executorModel')} hint={t('executorModelHint')}><ModelField id="dt-worker-model" value={value.model}
-            onChange={model => edit({ model })} /></Section>
+            onChange={model => edit({ model })} />
+            {effectiveModels?.worker && <div className="dt-row-meta" data-source={effectiveModels.worker.source}>
+              <span className="dt-hint">{t('models.effective')}: <span className="dt-mono">{effectiveModels.worker.provider} / {effectiveModels.worker.model}{effectiveModels.worker.reasoningEffort ? ` · ${effectiveModels.worker.reasoningEffort}` : ''}</span></span>
+              <span className="dt-tag" data-tone={effectiveModels.worker.source === 'sqlite' ? 'info' : 'neutral'}>{t(`models.source.${effectiveModels.worker.source}`)}</span>
+            </div>}
+            <div className="dt-row-buttons">
+              <Button variant="ghost" size="sm" onClick={() => navigate(settingsRoute('models'))}>{t('models.role.worker')} · {t('settingsGroup.models')}</Button>
+            </div>
+          </Section>
           <Field label={t('maxWorkers')} hint={t('maxWorkersHint')}>
             <Input type="number" min={LIMITS.maxWorkers.min} max={LIMITS.maxWorkers.max} required value={value.maxWorkers}
               onChange={event => edit({ maxWorkers: event.target.value })} />

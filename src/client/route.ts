@@ -10,7 +10,7 @@ export type Tab = typeof TABS[number]
 /** Secondary tabs hosted inside the orchestration tab. */
 export const ORCHESTRATION_TABS = ['source', 'trigger', 'eval', 'execution', 'workspaces'] as const
 export type OrchestrationTab = typeof ORCHESTRATION_TABS[number]
-export const SETTINGS_GROUPS = ['source', 'eval', 'execution', 'prompts', 'deployment'] as const
+export const SETTINGS_GROUPS = ['source', 'models', 'eval', 'execution', 'prompts', 'deployment'] as const
 export type SettingsGroup = typeof SETTINGS_GROUPS[number]
 
 export interface OrchestrationQuery {

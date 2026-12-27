@@ -164,7 +164,14 @@ jobs:
             tests/http-onboarding-and-workspaces.spec.ts \
             tests/channel-binding-runtime.spec.ts \
             tests/brain-autonomous-workspaces.spec.ts \
-            tests/onboarding-wizard-and-workspaces-ui.spec.ts
+            tests/onboarding-wizard-and-workspaces-ui.spec.ts \
+            tests/role-models-settings.spec.ts \
+            tests/delivery-and-failure-policy.spec.ts \
+            tests/ticket-failed-lifecycle.spec.ts \
+            tests/outbox-inline-base64.spec.ts \
+            tests/runtime-role-models-and-jev.spec.ts \
+            tests/runtime-failed-and-result-delivery.spec.ts \
+            tests/console-models-and-qq-file-ui.spec.ts
 
       - name: Build
         run: pnpm build
