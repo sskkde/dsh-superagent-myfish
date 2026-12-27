@@ -138,9 +138,10 @@ describe('Worker failed notification closure (D5/D6)', () => {
     // The local Worker failure ends the ticket automatically (`automatic: true`).
     failedTicket(host, 'private-auth', '401 Unauthorized: invalid api_key sk-SECRET-value at /home/runner/secret')
     // Brain callback turn.
-    await until(() => [...host.tools.keys()].some(id => host.tools.get(id)?.has('brain_progress_notify')))
-    const brain = [...host.tools.keys()].find(id => host.tools.get(id)?.has('brain_progress_notify'))!
-    const callbackPrompt = String(host.deliveries.mock.calls.map(([c]) => c).filter(c => c.sessionId === brain).at(-1)?.text ?? '')
+    await until(() => host.deliveries.mock.calls.some(([c]) => c.sessionId.startsWith('role-') && c.text.includes('failure_category')))
+    const brainCall = host.deliveries.mock.calls.map(([c]) => c).find(c => c.sessionId.startsWith('role-') && c.text.includes('failure_category'))!
+    const brain = brainCall.sessionId
+    const callbackPrompt = brainCall.text
     expect(callbackPrompt).toContain('failure_category')
     expect(callbackPrompt).toContain('模型鉴权未配置')
     // The raw failure text and secret never reach the model.
@@ -150,9 +151,10 @@ describe('Worker failed notification closure (D5/D6)', () => {
     await host.runTool(brain, 'brain_progress_notify', { event_id: eventId, action: 'notify' })
     host.agents.get(brain)!.status = 'idle'
     // Dialogue turn expresses the failure notice.
-    await until(() => [...host.tools.keys()].some(id => host.tools.get(id)?.has('send_bubble')))
-    const dialogue = [...host.tools.keys()].find(id => host.tools.get(id)?.has('send_bubble'))!
-    const dialoguePrompt = String(host.deliveries.mock.calls.map(([c]) => c).filter(c => c.sessionId === dialogue).at(-1)?.text ?? '')
+    await until(() => host.deliveries.mock.calls.some(([c]) => c.sessionId.startsWith('role-') && c.text.includes('本轮是任务通知')))
+    const dialogueCall = host.deliveries.mock.calls.map(([c]) => c).find(c => c.sessionId.startsWith('role-') && c.text.includes('本轮是任务通知'))!
+    const dialogue = dialogueCall.sessionId
+    const dialoguePrompt = dialogueCall.text
     expect(dialoguePrompt).toContain('模型鉴权未配置')
     expect(dialoguePrompt).not.toContain('sk-SECRET-value')
     await host.runTool(dialogue, 'send_bubble', { text: '任务没有完成：模型鉴权未配置。', pause_ms: 0 })
@@ -172,9 +174,10 @@ describe('Worker failed notification closure (D5/D6)', () => {
     await qqPrivateKind(host, sent)
     // A group-origin ticket still delivers to the owner's verified private task channel (taskChannel), never the group.
     failedTicket(host, 'group-fail', '502 bad gateway', { groupOrigin: true })
-    await until(() => [...host.tools.keys()].some(id => host.tools.get(id)?.has('brain_progress_notify')))
-    const brain = [...host.tools.keys()].find(id => host.tools.get(id)?.has('brain_progress_notify'))!
-    const prompt = String(host.deliveries.mock.calls.map(([c]) => c).filter(c => c.sessionId === brain).at(-1)?.text ?? '')
+    await until(() => host.deliveries.mock.calls.some(([c]) => c.sessionId.startsWith('role-') && c.text.includes('failure_category')))
+    const brainCall = host.deliveries.mock.calls.map(([c]) => c).find(c => c.sessionId.startsWith('role-') && c.text.includes('failure_category'))!
+    const brain = brainCall.sessionId
+    const prompt = brainCall.text
     // The task channel is the verified owner-private DM: it carries the de-identified category and never the group.
     expect(prompt).toContain('failure_category')
     expect(prompt).toContain('上游限流或服务不可用')
@@ -213,9 +216,10 @@ describe('short-result natural delivery and status_only zero approval (D7/D8)', 
     const eventId = `result:${ticketId}:${host.runtime.store.tickets.get(ticketId)!.assignments[0]!.report!.revision}`
     await host.runTool(brain, 'brain_progress_notify', { event_id: eventId, action: 'notify' })
     host.agents.get(brain)!.status = 'idle'
-    await until(() => [...host.tools.keys()].some(id => host.tools.get(id)?.has('send_bubble')))
-    const dialogue = [...host.tools.keys()].find(id => host.tools.get(id)?.has('send_bubble'))!
-    const dprompt = String(host.deliveries.mock.calls.map(([c]) => c).filter(c => c.sessionId === dialogue).at(-1)?.text ?? '')
+    await until(() => host.deliveries.mock.calls.some(([c]) => c.sessionId.startsWith('role-') && c.text.includes('本轮是任务结果交付')))
+    const dialogueCall = host.deliveries.mock.calls.map(([c]) => c).find(c => c.sessionId.startsWith('role-') && c.text.includes('本轮是任务结果交付'))!
+    const dialogue = dialogueCall.sessionId
+    const dprompt = dialogueCall.text
     expect(dprompt).toContain('result_text')
     expect(dprompt).toContain('结论：测试通过。')
     // A result_delivery turn may split into 1–3 private bubbles (not capped at 1 like a notice).
@@ -270,14 +274,15 @@ describe('QQ file capability gate and failure receipt (D9/D10)', () => {
     // No artifact intent or approval card was created for the long document.
     expect(host.runtime.store.receipts.list(ticketId).filter(r => r.artifact !== undefined)).toHaveLength(0)
     expect(host.runtime.store.get(`myfish:file-gated:${ticketId}`)).toBeDefined()
-    await until(() => [...host.tools.keys()].some(id => host.tools.get(id)?.has('brain_progress_notify')))
-    const brain = [...host.tools.keys()].find(id => host.tools.get(id)?.has('brain_progress_notify'))!
-    const brainPrompt = String(host.deliveries.mock.calls.map(([c]) => c).filter(c => c.sessionId === brain).at(-1)?.text ?? '')
+    await until(() => host.deliveries.mock.calls.some(([c]) => c.sessionId.startsWith('role-') && c.text.includes('gated_file')))
+    const brainCall = host.deliveries.mock.calls.map(([c]) => c).find(c => c.sessionId.startsWith('role-') && c.text.includes('gated_file'))!
+    const brain = brainCall.sessionId
+    const brainPrompt = brainCall.text
     expect(brainPrompt).toContain('gated_file')
     const eventId = `file-gated:${ticketId}:${host.runtime.store.tickets.get(ticketId)!.assignments[0]!.report!.revision}`
     await host.runTool(brain, 'brain_progress_notify', { event_id: eventId, action: 'notify' })
     host.agents.get(brain)!.status = 'idle'
-    await until(() => host.deliveries.mock.calls.some(([c]) => c.text.includes('完整文档或附件已封存在控制台')))
+    await until(() => host.deliveries.mock.calls.some(([c]) => c.text.includes('完整文档/附件已封存在控制台')))
     expect(traces(host, 'dialogue-turn-start').some(t => String(t.logicalSessionId).startsWith('dialogue:group:'))).toBe(false)
   })
 

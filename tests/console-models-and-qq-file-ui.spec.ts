@@ -81,7 +81,7 @@ const LIVE_STATUS = {
 function rpcRuntime() {
   const saves: unknown[] = []
   const store = {
-    settings: () => ({ paused: false }),
+    settings: () => SettingsSchema.parse({}),
     blockRevision: () => 3,
     tickets: { get: () => undefined, open: () => [] },
   }
@@ -96,6 +96,10 @@ function rpcRuntime() {
     runtime: {
       store,
       settings: { save: async (...args: unknown[]) => { saves.push(args); return { revision: 4, restarting: false } } },
+      sources: { instances: () => [], environments: () => [], declarations: () => [] },
+      health: {},
+      configured: () => false,
+      machine: { stateDir: '/tmp/state' },
       settingsLiveStatus: () => LIVE_STATUS,
       probeQqFileCapability,
       setQqFileCapabilityEnabled,
@@ -182,9 +186,12 @@ it('gates the new routes on same-origin, admitOwner and the management owner bin
       .toEqual({ status: 401, body: { error: 'Authenticated owner Peer required' } })
     expect(await serve(runtime, { mode: 'api' })(route.method, route.path, route.body))
       .toEqual({ status: 403, body: { error: 'Authenticated owner Peer required' } })
-    // A console-family route is never part of the pre-binding onboarding whitelist.
-    expect(await serve(runtime, { owner: '' })(route.method, route.path, route.body))
-      .toEqual({ status: 403, body: { error: 'Management owner binding is not configured' } })
+    // A console-family route is never part of the pre-binding onboarding whitelist; legacy settings routes only
+    // require the authenticated owner peer (no management-owner binding gate).
+    if (route.path.startsWith('console/')) {
+      expect(await serve(runtime, { owner: '' })(route.method, route.path, route.body))
+        .toEqual({ status: 403, body: { error: 'Management owner binding is not configured' } })
+    }
   }
   expect(probeQqFileCapability).not.toHaveBeenCalled()
   expect(setQqFileCapabilityEnabled).not.toHaveBeenCalled()
@@ -419,13 +426,14 @@ it('renders the QQ file capability card with default-off state, probe, byte limi
   expect(container.textContent).toContain(zh['qq.fileMaxInline'].replace('{bytes}', '5 MiB'))
   expect(container.textContent).toContain(zh['qq.fileMaxFile'].replace('{bytes}', '10 MiB'))
 
-  // Toggle: PUTs `{ enabled: true }` for the owner-private file capability.
-  const enableButton = [...container.querySelectorAll('button')].find(button => button.textContent === zh['qq.fileEnable'])!
-  expect(enableButton).toBeTruthy()
-  await act(async () => { enableButton.click() })
+  // The successful probe enabled the owner-private file capability, so the card now offers Disable; clicking it
+  // PUTs `{ enabled: false }`.
+  const toggleButton = [...container.querySelectorAll('button')].find(button => button.textContent === zh['qq.fileDisable'])!
+  expect(toggleButton).toBeTruthy()
+  await act(async () => { toggleButton.click() })
   await settle(); await settle()
   await vi.waitFor(() => expect(calls.some(call => call.path === 'console/qq/file-capability' && call.method === 'PUT')).toBe(true))
-  expect(calls.find(call => call.path === 'console/qq/file-capability' && call.method === 'PUT')?.body).toEqual({ enabled: true })
+  expect(calls.find(call => call.path === 'console/qq/file-capability' && call.method === 'PUT')?.body).toEqual({ enabled: false })
   expect(requests.length).toBeGreaterThan(0)
   await act(async () => { root.unmount() })
 })

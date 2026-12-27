@@ -140,10 +140,12 @@ export function jevConfigProblem(config: JevDeploymentConfig): string | undefine
     return 'apiKeyEnv must be an environment variable name'
   }
   if (config.endpoint !== undefined && config.endpoint !== '') {
-    try {
-      if ((config.provider ?? 'neohorse') === 'openai-chat') jevChatCompletionsEndpoint(config.endpoint)
-      else jevNeoHorseConfigProblem({ ...config, endpoint: config.endpoint })
-    } catch (error) { return error instanceof Error ? error.message : 'Invalid Jev endpoint' }
+    if ((config.provider ?? 'neohorse') === 'openai-chat') {
+      try { jevChatCompletionsEndpoint(config.endpoint) } catch (error) { return error instanceof Error ? error.message : 'Invalid Jev endpoint' }
+    } else {
+      const problem = jevNeoHorseConfigProblem({ ...config, endpoint: config.endpoint })
+      if (problem !== undefined) return problem
+    }
   }
   return undefined
 }
