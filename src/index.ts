@@ -10,7 +10,7 @@ import {
   resolveEffectiveOwnerBinding,
   type StaticOwnerPolicyView,
 } from './app/channel-binding.ts'
-import type { RoleSnapshotSource } from './app/runtime.ts'
+import type { QqFileCapabilityProbe, QqFileCapabilityProbeResult, QqFileCapabilityTransport, RoleSnapshotSource } from './app/runtime.ts'
 import { Config, machineOf, type DeploymentConfig } from './deployment.ts'
 import { createMyFishManagementIntake, validateManagementSurface } from './router/myfish-management.ts'
 import { createManagedProjectDispatch, createProjectManagementIntake } from './router/project-management.ts'
@@ -23,6 +23,19 @@ import { createB6ModelBudget, installB6ModelBudget } from './app/myfish-b6-model
 
 import { createQqChannelHost, qqSourceKind, type QqBridgeSendResult, type QqBridgeFileResult } from './channel/qq-channel.ts'
 import { myfishTestDirectoryKind } from './sources/myfish-test-directory.ts'
+
+/** T05/D9: normalize a bridge implementation descriptor (or plain string) into a short, de-identified identifier. */
+function normalizeImplementation(value: unknown): string {
+  const clean = (part: unknown): string => typeof part === 'string'
+    ? part.replace(/[\u0000-\u001f\u007f]+/g, ' ').replace(/\s+/g, ' ').trim().slice(0, 24) : ''
+  let text = ''
+  if (typeof value === 'string') text = clean(value)
+  else if (typeof value === 'object' && value !== null) {
+    const record = value as Record<string, unknown>
+    text = [clean(record.name), clean(record.family), clean(record.version)].filter(part => part !== '').join('/')
+  }
+  return text.slice(0, 64)
+}
 
 export const name = 'dsh-superagent'
 export const inject = ['agents', 'sessionController', 'sessionPersistence', 'workspaceRegistry', 'permissionPresets', 'tools', 'systemPrompt', 'skills', 'webServer', 'llm', 'subprocess']
@@ -131,8 +144,13 @@ export async function apply(ctx: Context, config: DeploymentConfig): Promise<voi
           setRouterHandler?: (handler: unknown, options?: { capability?: string }) => (() => void) | { ok: boolean; code?: string } | void
           sendRouterText?: (payload: { channel: 'private' | 'group'; conversation_id: string; text: string; client_msg_id: string }, options?: { capability?: string })
             => Promise<{ status?: 'sent' | 'unknown' | 'failed'; ok?: boolean; code?: string; provably_not_submitted?: boolean; message_id?: string; reason?: string }>
-          sendRouterFile?: (payload: { channel: 'private' | 'group'; conversation_id: string; path: string; name: string; client_msg_id: string }, options?: { capability?: string })
+          sendRouterFile?: (payload: { channel: 'private' | 'group'; conversation_id: string; path: string; name: string; client_msg_id: string;
+            mode?: 'local_path' | 'inline_base64'; content_base64?: string }, options?: { capability?: string })
             => Promise<{ status?: 'sent' | 'unknown' | 'failed'; ok?: boolean; code?: string; provably_not_submitted?: boolean; file_id?: string | null; message_id?: string; action?: string; reason?: string }>
+          /** T05/D9: controlled, host-only router file capability probe (never exposed to model tools). */
+          probeRouterFileCapability?: (options?: { capability?: string })
+            => Promise<{ ok?: boolean; connected?: boolean; routerOnly?: boolean; modes?: readonly string[]; maxInlineBytes?: number; maxFileBytes?: number;
+              implementation?: string | { name?: unknown; family?: unknown; version?: unknown }; code?: string; reason?: string }>
           /** T05/D6: private-chat input status seam (typing/stop); absent on older bridges. */
           sendRouterInputStatus?: (payload: { channel: 'private' | 'group'; conversation_id: string; event_type: 'typing' | 'stop' }, options?: { capability?: string })
             => Promise<{ ok?: boolean; code?: string }>
@@ -209,14 +227,56 @@ export async function apply(ctx: Context, config: DeploymentConfig): Promise<voi
         }
         return result as QqBridgeSendResult
       }
-      // R3 §3.4: the controlled file seam of the same host capability. A bridge without the seam is a fail-closed
-      // refusal at the SourceKind layer (provably not submitted), never a downgrade to text.
-      const sendViaBridgeFile = async (payload: { channel: 'private' | 'group'; conversation_id: string; path: string; name: string; client_msg_id: string })
+      // R3 §3.4 / D9 (#48): the controlled file seam of the same host capability. `inline_base64` carries the sealed bytes
+      // for cross-container QQ delivery; `local_path` keeps the same-host staging path. A bridge without the seam is a
+      // fail-closed refusal at the SourceKind layer (provably not submitted), never a downgrade to text.
+      const sendViaBridgeFile = async (payload: { channel: 'private' | 'group'; conversation_id: string; path: string; name: string; client_msg_id: string;
+        mode?: 'local_path' | 'inline_base64'; contentBase64?: string; content_base64?: string })
         : Promise<QqBridgeFileResult> => {
         if (typeof bridge?.sendRouterFile !== 'function') return { status: 'failed', provably_not_submitted: true, reason: 'bridge has no router file seam' }
-        const result = await bridge.sendRouterFile(payload, { capability: currentCapability() })
+        const wire: { channel: 'private' | 'group'; conversation_id: string; path: string; name: string; client_msg_id: string;
+          mode?: 'local_path' | 'inline_base64'; content_base64?: string } = {
+          channel: payload.channel, conversation_id: payload.conversation_id, path: payload.path ?? '', name: payload.name, client_msg_id: payload.client_msg_id,
+        }
+        if (payload.mode === 'inline_base64') {
+          wire.mode = 'inline_base64'
+          // The bridge expects snake_case `content_base64`; only pass it (and never a path) in inline mode.
+          const base64 = payload.content_base64 ?? payload.contentBase64
+          if (typeof base64 === 'string' && base64 !== '') wire.content_base64 = base64
+        } else if (payload.mode === 'local_path') {
+          wire.mode = 'local_path'
+        }
+        const result = await bridge.sendRouterFile(wire, { capability: currentCapability() })
         if (result.status === undefined) return { status: 'unknown', reason: result.code ?? 'bridge refused the host file send' }
         return result as QqBridgeFileResult
+      }
+      // T05/D9: controlled host-only capability probe. It returns only de-identified transport facts (mode names, byte caps,
+      // implementation name) and never a secret or absolute path; an older bridge without the seam reports unavailable.
+      const probeQqBridgeFileCapability = async (): Promise<QqFileCapabilityProbeResult> => {
+        if (typeof bridge?.probeRouterFileCapability !== 'function') {
+          return { ok: false, connected: false, routerOnly: false, modes: [], implementation: '', code: 'BRIDGE_PROBE_UNAVAILABLE' }
+        }
+        let raw: unknown
+        try {
+          raw = await bridge.probeRouterFileCapability({ capability: currentCapability() })
+        } catch {
+          return { ok: false, connected: false, routerOnly: false, modes: [], implementation: '', code: 'BRIDGE_PROBE_FAILED' }
+        }
+        const value = (typeof raw === 'object' && raw !== null ? raw : {}) as Record<string, unknown>
+        const modes = Array.isArray(value.modes)
+          ? value.modes.filter((mode): mode is 'inline_base64' | 'local_path' => mode === 'inline_base64' || mode === 'local_path')
+          : []
+        // T02's probe returns an implementation descriptor `{ name, family, version }`; normalize it to a short
+        // de-identified identifier (`name/family/version`, whitespace collapsed, ≤64 chars) and never echo paths,
+        // credentials or endpoints. A plain string (older seam) is normalized the same way.
+        const implementation = normalizeImplementation(value.implementation)
+        return {
+          ok: value.ok === true, connected: value.connected === true, routerOnly: value.routerOnly === true, modes,
+          ...(typeof value.maxInlineBytes === 'number' && Number.isFinite(value.maxInlineBytes) && value.maxInlineBytes > 0 ? { maxInlineBytes: value.maxInlineBytes } : {}),
+          ...(typeof value.maxFileBytes === 'number' && Number.isFinite(value.maxFileBytes) && value.maxFileBytes > 0 ? { maxFileBytes: value.maxFileBytes } : {}),
+          implementation,
+          ...(typeof value.code === 'string' && value.code !== '' ? { code: value.code.slice(0, 64) } : {}),
+        }
       }
       // T05/D3/D6: host-only light-interaction seams. A bridge without them degrades to no typing / no emoji reaction;
       // the text and file delivery paths stay untouched.
@@ -239,6 +299,12 @@ export async function apply(ctx: Context, config: DeploymentConfig): Promise<voi
         }
       }
       runtime.setDialogueBridgePorts({ sendInputStatus: sendDialogueInputStatus, sendEmojiLike: sendDialogueEmojiLike })
+      // T05/D9: install the controlled QQ private-file capability transport once the bridge is present.
+      const qqFileTransport: QqFileCapabilityTransport = {
+        probe: probeQqBridgeFileCapability as QqFileCapabilityProbe,
+        sendFile: sendViaBridgeFile,
+      }
+      runtime.setQqFileCapabilityTransport(qqFileTransport)
       // T07/D5: keep the bridge's runtime owner allow-list in lockstep with the effective binding. The listener is
       // invoked immediately with the current owner (empty on an unbound instance) and again on every bind/unbind.
       runtime.setOnboardingBindingListener(ownerId => {

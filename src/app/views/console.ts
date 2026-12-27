@@ -685,6 +685,53 @@ export function consoleNapcatRelogin(result: unknown): ConsoleNapcatReloginView 
     ...(typeof root.reason === 'string' ? { reason: textOf(root.reason) } : {}) }
 }
 
+/* ── QQ private file capability (D9 / #48) ─────────────────────────────────────────────────────────────── */
+
+export interface ConsoleQqFileCapabilityView {
+  readonly enabled: boolean
+  readonly verifiedModes: readonly string[]
+  readonly maxInlineBytes?: number
+  readonly maxFileBytes?: number
+  readonly verifiedAt?: string
+  readonly warning?: string
+}
+/** Normalize the redacted QQ private file capability status; never echoes a secret or absolute path. */
+export function consoleQqFileCapability(value: unknown): ConsoleQqFileCapabilityView {
+  const root = recordOf(value)
+  return {
+    enabled: boolOf(root.enabled),
+    verifiedModes: Array.isArray(root.verifiedModes) ? root.verifiedModes.filter((mode): mode is string => typeof mode === 'string') : [],
+    ...(typeof root.maxInlineBytes === 'number' ? { maxInlineBytes: root.maxInlineBytes } : {}),
+    ...(typeof root.maxFileBytes === 'number' ? { maxFileBytes: root.maxFileBytes } : {}),
+    ...(typeof root.verifiedAt === 'string' ? { verifiedAt: root.verifiedAt } : {}),
+    ...(typeof root.warning === 'string' ? { warning: textOf(root.warning) } : {}),
+  }
+}
+
+export interface ConsoleQqFileCapabilityProbeView {
+  readonly ok: boolean
+  readonly enabled: boolean
+  readonly connected: boolean
+  readonly routerOnly: boolean
+  readonly modes: readonly string[]
+  readonly maxInlineBytes?: number
+  readonly maxFileBytes?: number
+  readonly implementation?: string
+  readonly code?: string
+}
+/** Normalize the controlled QQ file-capability probe result; never echoes a secret, endpoint or path. */
+export function consoleQqFileCapabilityProbe(value: unknown): ConsoleQqFileCapabilityProbeView {
+  const root = recordOf(value)
+  return {
+    ok: boolOf(root.ok), enabled: boolOf(root.enabled), connected: boolOf(root.connected), routerOnly: boolOf(root.routerOnly),
+    modes: Array.isArray(root.modes) ? root.modes.filter((mode): mode is string => typeof mode === 'string') : [],
+    ...(typeof root.maxInlineBytes === 'number' ? { maxInlineBytes: root.maxInlineBytes } : {}),
+    ...(typeof root.maxFileBytes === 'number' ? { maxFileBytes: root.maxFileBytes } : {}),
+    ...(typeof root.implementation === 'string' ? { implementation: textOf(root.implementation) } : {}),
+    ...(typeof root.code === 'string' ? { code: textOf(root.code) } : {}),
+  }
+}
+
 /* ── Memory / OpenViking ──────────────────────────────────────────────────────────────────────────────────── */
 
 /** The host-only port shape T02 exposes on the OpenViking runtime; T06 binds it to the runtime. */
