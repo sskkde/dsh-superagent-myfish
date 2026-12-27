@@ -72,7 +72,8 @@ export interface StagedRefV1 {
     staging_id: string
     attempt_id: string
     intent_id: string
-    mode: 'local_path'
+    /** `local_path` keeps a staging copy under the state dir; `inline_base64` carries the bytes inline (D9, cross-container QQ). */
+    mode: 'local_path' | 'inline_base64'
     bytes: number
     sha256: string
     expires_at: string
@@ -109,7 +110,16 @@ export interface SealedDeliveryRefV1 {
     stagingId: string
     stagingPath: string
     expiresAt: string
+    /** How the channel receives the bytes: a staging path (`local_path`) or inline base64 (`inline_base64`, D9). Absent reads as `local_path`. */
+    deliveryMode?: 'local_path' | 'inline_base64'
+    /** Base64 of the sealed package bytes when `deliveryMode` is `inline_base64`; never present for `local_path`. */
+    contentBase64?: string
 }
+
+/** D9: the default hard cap on one inline-base64 package (5 MiB of file bytes, before base64 expansion). */
+export const INLINE_BASE64_MAX_BYTES = 5 * 1024 * 1024
+/** D9: the inline-base64 wire size of `bytes` file bytes (base64 expansion plus the `base64://` scheme prefix). */
+export const inlineBase64WireBytes = (bytes: number): number => 4 * Math.ceil(bytes / 3) + 9
 
 /** Credential- and key-shaped entries never enter a package, whatever the report registered. */
 const DENIED_NAME = /(^|[\\/])(\.git([\\/]|$)|\.env($|\.)|credentials(\.json)?$|id_rsa$|id_ed25519$|id_ecdsa$|known_hosts$|\.netrc$|\.git-credentials$|token\.json$)/i
@@ -615,16 +625,33 @@ export class Artifacts {
      * and sealed at publish time; staging copies exactly those bytes and verifies the hash again. Stage success is
      * staging — never a send (R3 §3.4).
      */
-    prepareDelivery(manifestId: string, attemptId: string, intentId: string): SealedDeliveryRefV1 {
+    prepareDelivery(manifestId: string, attemptId: string, intentId: string, deliveryMode: 'local_path' | 'inline_base64' = 'local_path'): SealedDeliveryRefV1 {
         const publication = this.host.store.get(KV.artifacts.publication(manifestId))
         const pkg = this.host.store.get(KV.artifacts.package(manifestId))
         if (publication === undefined || publication.state !== 'ready' || pkg === undefined) throw new Error('ARTIFACT_NOT_READY')
         const packageBytes = readFileSync(join(this.contentDir, pkg.sha256))
         if (sha256(packageBytes) !== pkg.sha256 || packageBytes.length !== pkg.bytes) throw new Error('ARTIFACT_BLOB_HASH_MISMATCH')
+        const expiresAt = new Date(Date.parse(this.host.now()) + STAGING_EXPIRY_MS).toISOString()
+        // D9 (#48): `inline_base64` carries the sealed package bytes with the delivery ref instead of a local path
+        // staging copy only the same host can read (a Docker NapCat cannot); the 5 MiB hard cap is enforced here too.
+        if (deliveryMode === 'inline_base64') {
+            if (packageBytes.length > INLINE_BASE64_MAX_BYTES) throw new Error('INLINE_BASE64_TOO_LARGE')
+            const stagingId = key('artifact-staging', manifestId, attemptId)
+            const staged: StagedRefV1 = {
+                staging_id: stagingId, attempt_id: attemptId, intent_id: intentId, mode: 'inline_base64',
+                bytes: packageBytes.length, sha256: pkg.sha256, expires_at: expiresAt, remote_cleanup_required: false
+            }
+            this.host.store.set(KV.artifacts.staging(stagingId), staged)
+            return {
+                manifestId, manifestRevision: 0, packageArtifactId: pkg.package_artifact_id, bytes: packageBytes.length,
+                packageSha256: pkg.sha256, filename: pkg.filename, mime: pkg.mime, stagingId, stagingPath: '', expiresAt,
+                deliveryMode: 'inline_base64', contentBase64: packageBytes.toString('base64')
+            }
+        }
         // Staging quota: live staging copies are bounded; a full staging area refuses a new stage instead of evicting.
         const live = this.host.store.keys(KV.artifacts.staging.prefix)
             .map(name => this.host.store.get(KV.artifacts.staging(name.slice(KV.artifacts.staging.prefix.length))))
-            .filter((staged): staged is StagedRefV1 => staged !== undefined)
+            .filter((staged): staged is StagedRefV1 => staged !== undefined && staged.mode === 'local_path')
         const stagingBytes = live.reduce((sum, staged) => sum + staged.bytes, 0)
         if (stagingBytes + packageBytes.length > STAGING_QUOTA_BYTES) throw new Error('STAGING_QUOTA_EXCEEDED')
         const stagingId = key('artifact-staging', manifestId, attemptId)
@@ -634,7 +661,6 @@ export class Artifacts {
         const fd = openSync(tmp, 'r')
         try { fsyncSync(fd) } finally { closeSync(fd) }
         renameSync(tmp, stagingPath)
-        const expiresAt = new Date(Date.parse(this.host.now()) + STAGING_EXPIRY_MS).toISOString()
         const staged: StagedRefV1 = {
             staging_id: stagingId, attempt_id: attemptId, intent_id: intentId, mode: 'local_path',
             bytes: packageBytes.length, sha256: pkg.sha256, expires_at: expiresAt, remote_cleanup_required: false
@@ -642,7 +668,8 @@ export class Artifacts {
         this.host.store.set(KV.artifacts.staging(stagingId), staged)
         return {
             manifestId, manifestRevision: 0, packageArtifactId: pkg.package_artifact_id, bytes: packageBytes.length,
-            packageSha256: pkg.sha256, filename: pkg.filename, mime: pkg.mime, stagingId, stagingPath, expiresAt
+            packageSha256: pkg.sha256, filename: pkg.filename, mime: pkg.mime, stagingId, stagingPath, expiresAt,
+            deliveryMode: 'local_path'
         }
     }
 
@@ -650,6 +677,11 @@ export class Artifacts {
     releaseStage(stagingId: string): { released: boolean; cleanup_failed?: boolean } {
         const staged = this.host.store.get(KV.artifacts.staging(stagingId))
         if (staged === undefined) return { released: false }
+        // An inline staging record never wrote a file; releasing only drops its ledger entry.
+        if (staged.mode === 'inline_base64') {
+            this.host.store.delete(KV.artifacts.staging(stagingId))
+            return { released: true }
+        }
         try { rmSync(join(this.stagingDir, stagingId), { force: true }) } catch {
             // A8: a failed cleanup is a durable OPS TODO — visible until a later release succeeds, never silently retried away.
             this.host.store.set(KV.artifacts.staging(stagingId), { ...staged, cleanup_failed: true })

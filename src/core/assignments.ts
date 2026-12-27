@@ -274,6 +274,12 @@ export class Assignments extends EnginePart {
         // A dropped report after a close the ticket deferred ends it as the close did, which its final notice tells.
         const outcome = report.state === 'dropped' ? this.tickets.followsDone(ticket)?.outcome ?? 'dropped' : report.state === 'ready' ? ready : undefined
         if (outcome) this.tickets.end(ticket.id, 'executor', outcome, at)
+        // D5 (#47): a local-backend delegated Worker reporting `failed` ends the ticket automatically as `failed`, so the
+        // failed work never stays `running` and occupies later private-conversation routing; the Brain was woken by the
+        // report itself. Repository tickets and direct owners keep the old `person/failed` waiting state.
+        if (report.state === 'failed' && ticket.execution?.backend === 'local' && (assignment.mode ?? 'delegated') === 'delegated') {
+            this.tickets.end(ticket.id, 'executor', 'failed', at, undefined, { automatic: true })
+        }
         return this.require(ticket.id)
     }
     /** The ticket, while it is open and `assignmentId` runs it. */

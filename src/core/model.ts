@@ -336,8 +336,8 @@ export interface PolicyEffect {
 }
 
 export type TicketEndBy = 'executor' | 'human'
-/** How a ticket ended: with its result, with its pull request merged or closed unmerged, with nothing to do, or stopped by a person. */
-export type TicketOutcome = 'completed' | 'merged' | 'closed' | 'dropped' | 'stopped'
+/** How a ticket ended: with its result, with its pull request merged or closed unmerged, with nothing to do, stopped by a person, or failed (D5: a local worker reported `failed`). */
+export type TicketOutcome = 'completed' | 'merged' | 'closed' | 'dropped' | 'stopped' | 'failed'
 /** A question for a person; `triggerId` is the human message that raised it, whose conversation it goes back to. */
 export interface Attention { id: string; question: string; triggerId?: string }
 /** Ticket aggregate: an authorized work item with its assignments, channels, thread bindings, and inputs. */

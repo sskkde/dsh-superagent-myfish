@@ -129,7 +129,7 @@ export function executorTools(host: ExecutorToolsHost, ticket: Ticket, execution
                 // R3 §3.2: the report's own revision, its input watermark, and the bounded document the publisher seals.
                 report_revision: z.number().int().positive().optional().describe('This report\'s own revision within the assignment: strictly increasing.'),
                 input_watermark: z.string().optional().describe('The id of the latest input this report was written against.'),
-                document_body: z.string().max(262144).optional().describe('Markdown result/status body (≤256 KiB UTF-8), published only through the Outbox.'),
+                document_body: z.string().max(262144).optional().describe('User-visible result body (Markdown, ≤256 KiB UTF-8): write the result text the user should see here (not only in summary), published only through the Outbox; summary remains a server-side fallback.'),
                 document_kind: z.enum(['result', 'status_only']).optional().describe('result needs state=ready; status_only records verified state without a result.'),
                 document_filename: z.string().min(1).max(120).refine(isRequestedMarkdownFilename, 'Use one safe, path-free .md filename.')
                     .optional().describe('Safe filename for one standalone Markdown result (≤65536 UTF-8 bytes).'),
