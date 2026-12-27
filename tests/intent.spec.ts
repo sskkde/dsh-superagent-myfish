@@ -32,15 +32,15 @@ describe('deterministic brain intent guard', () => {
 
   it('delivers a short task result as text, not a file', () => {
     expect(isShortTaskResult('确认。')).toBe(true)
-    expect(isShortTaskResult('x'.repeat(400))).toBe(true)
-    expect(isShortTaskResult('x'.repeat(401))).toBe(false)
+    expect(isShortTaskResult('x'.repeat(1000))).toBe(true)
+    expect(isShortTaskResult('x'.repeat(1001))).toBe(false)
     expect(isShortTaskResult('   ')).toBe(false)
   })
 
   it('delivers a short private report with no artifacts as text, including directory tickets without taskChannel', () => {
     expect(shouldDeliverReportAsText({ channelKind: 'private', reportBody: 'Observed change event: fixture, 91 bytes.', artifactCount: 0 })).toBe(true)
     expect(shouldDeliverReportAsText({ channelKind: 'private', reportBody: '确认。', artifactCount: 0 })).toBe(true)
-    expect(shouldDeliverReportAsText({ channelKind: 'private', reportBody: 'x'.repeat(401), artifactCount: 0 })).toBe(false)
+    expect(shouldDeliverReportAsText({ channelKind: 'private', reportBody: 'x'.repeat(1001), artifactCount: 0 })).toBe(false)
     expect(shouldDeliverReportAsText({ channelKind: 'private', reportBody: 'body', artifactCount: 1 })).toBe(false)
     expect(shouldDeliverReportAsText({ channelKind: 'group', reportBody: 'body', artifactCount: 0 })).toBe(false)
   })

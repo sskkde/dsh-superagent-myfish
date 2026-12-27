@@ -18,11 +18,11 @@ import {
     executionRefOf, executionMatches, Engine, key, liveTicket, runningAssignment, latestAssignment, latestReport, reasonText, threadKey, DIRECT_MAX_DISPATCHES, DIRECT_MAX_TOOL_MS,
     type ChannelRef, type DialogueRoleDeliveryBinding, type EngineForSettings, type OutboundMessage, type ReceiveResult, type RoutePlan, type Ticket, type Trigger, UserError
 } from '../core/index.ts'
-import { allowedSender, policyVersion, ProjectNameSchema, settingsPolicy, type DialogueConfig } from '../policy.ts'
+import { allowedSender, policyVersion, ProjectNameSchema, settingsPolicy, type DialogueConfig, type JevSettings, type RoleModel } from '../policy.ts'
 import { SourceRegistry } from '../sources/registry.ts'
 import { eventKeyOf } from '../contract/schema-v1.ts'
 import { Commands } from '../infra/commands.ts'
-import type { Deployment, Machine } from '../deployment.ts'
+import type { Deployment, JevDeploymentConfig, Machine } from '../deployment.ts'
 import { environmentOf, ticketEnvironment, type Variable } from './execution-environment.ts'
 import { canonicalProjectDirectory, canonicalProjectsRoot, projectsRootRevision, resolveManagedProjectTarget } from './local-projects.ts'
 import { resolveTier, tierRevision as tierRevisionOf, tierToolRefusal, type TierAuthorization } from './local-tiers.ts'
@@ -65,7 +65,7 @@ import type { SetupProblem } from '../setup.ts'
 import { DshExecutor, sourceTrigger, ticketOfSession, triggerMessage, workerSessionId } from '../executor/dsh.ts'
 import { ticketCard } from './cards.ts'
 import { MasterAssessor } from './assessment.ts'
-import { adjustBrainDecision, environmentReportText, ENVIRONMENT_QUEUE_TEXT, shouldDeliverReportAsText } from './intent.ts'
+import { adjustBrainDecision, classifyWorkerFailure, environmentReportText, ENVIRONMENT_QUEUE_TEXT, isShortTaskResult, resolveReportDeliveryText, shouldDeliverReportAsText } from './intent.ts'
 import { KV, type BrainReplyProjectionEntry, type BrainReplyProjectionRow, type PendingTriggerRecord, type ToolApprovalRequestRecord } from '../kv.ts'
 import {
     advanceOnboarding, advanceToCollectingOnBind, beginOnboarding, buildOnboardingSkippedReply, detectProfileEditIntent, extractProfileFields,
@@ -84,9 +84,9 @@ import { eventNotice, followupNotice } from './notices.ts'
 import { pullEndNotices } from '../sources/github-pull.ts'
 import { HealthBoard } from '../infra/health.ts'
 import { Outbox } from './outbox.ts'
-import { QQ_SOURCE, type QqOnboardingDispatch, type QqOnboardingInput, type QqOnboardingIntake } from '../channel/qq-channel.ts'
-import { Artifacts } from './artifacts.ts'
-import { consumeMyFishFileApproval, createMyFishFileGate, hasB5FileSupplementMarker, MYFISH_FILE_MAX_BYTES, myFishFileManifestExecutionCode, myFishFileOriginScopeCode, requestMyFishFileApproval } from './myfish-file-gate.ts'
+import { QQ_SOURCE, type QqBridgeFileResult, type QqOnboardingDispatch, type QqOnboardingInput, type QqOnboardingIntake } from '../channel/qq-channel.ts'
+import { Artifacts, inlineBase64WireBytes } from './artifacts.ts'
+import { consumeMyFishFileApproval, createMyFishFileGate, hasB5FileSupplementMarker, MYFISH_FILE_MAX_BYTES, MYFISH_FILE_REGULAR_MAX_BYTES, myFishFileManifestExecutionCode, myFishFileOriginScopeCode, requestMyFishFileApproval } from './myfish-file-gate.ts'
 import { createRound2TextReservation, hasRound2TextBudgetMarker } from './myfish-round2-text-budget.ts'
 import { bindB6ActionTicket, claimB6ActionEvent, createB6ActionTextReservation, type B6ActionGrant, type B6ActionOwnerAuthority } from './myfish-b6-action-budget.ts'
 import type { B6ModelBudget } from './myfish-b6-model-budget.ts'
@@ -121,7 +121,7 @@ import type { ChannelPolicy } from '../channel/acl.ts'
 import { createJevAdapter, jevRequestFields, type JevAdapterOptions } from '../router/jev-adapter.ts'
 import { JEV_DEADLINE_MS_DEFAULT, type JevAudit, type JevSignalPort, type JevTransport } from '../router/jev-port.ts'
 import { JEVAUDIT_MAX_ENTRIES, JevPersistedAudit, type JevAuditRecord } from '../router/jev-persisted-audit.ts'
-import { configuredJevMode, createConfiguredJevTransport } from '../router/jev-openai-chat.ts'
+import { configuredJevMode, createDynamicJevTransport, jevConfigProblem } from '../router/jev-openai-chat.ts'
 import { createMyFishMemoryAuthority, MYFISH_POLICY_SCOPE, type AuthorityMaintenanceSessionScope, type AuthorityMaintenanceSource, type AuthorityMemoryScope, type AuthorityProvenanceSource, type MaintenanceSourceRef, type MaintenanceView, type MaintenanceWithdrawal, type MyFishMemoryAuthority } from '../router/myfish-memory-authority.ts'
 import type { EnvironmentRuleView, MyFishOwnerPort, ProfileSyncResult, RestartOnboardingView } from './views/myfish.ts'
 import type { MemoryControlPort, QqControlPort } from './views/console.ts'
@@ -214,13 +214,41 @@ function hasExactObjectKeys(value: unknown, keys: readonly string[]): value is R
 
 interface HostDefaultModelService { readonly currentSelection: () => unknown }
 
-function trustedModelRoute(value: unknown, source: 'eval' | 'host' | 'brainModel' | 'dialogueModel'): { provider: string; model: string; reasoningEffort?: string } {
+function trustedModelRoute(value: unknown, source: 'eval' | 'host' | 'brainModel' | 'dialogueModel' | 'models' | 'executor'): { provider: string; model: string; reasoningEffort?: string } {
     if (!isPlainObject(value)) throw new Error(`ROLE_MODEL_ROUTE_UNAVAILABLE:${source}:selection`)
     const { provider, model, reasoningEffort } = value
     if (!isBoundedIdentity(provider) || !isBoundedIdentity(model)) throw new Error(`ROLE_MODEL_ROUTE_UNAVAILABLE:${source}:provider-model`)
     if (reasoningEffort !== undefined && !isBoundedIdentity(reasoningEffort)) throw new Error(`ROLE_MODEL_ROUTE_UNAVAILABLE:${source}:reasoning-effort`)
     return { provider, model, ...(reasoningEffort === undefined ? {} : { reasoningEffort }) }
 }
+
+/** #46 D2: which configuration tier supplied one effective model route. */
+export type ModelSource = 'sqlite' | 'yaml' | 'dsh-default'
+/** #46 D2: the resolved effective route for one role (or `available:false` when no tier had a route to offer). */
+export interface EffectiveModelRoute {
+    readonly source: ModelSource
+    readonly provider: string
+    readonly model: string
+    readonly reasoningEffort?: string
+}
+export type EffectiveRoleName = 'brain' | 'dialogue' | 'worker' | 'eval'
+/** #46 D3: generic bridge file-payload shape passed to `sendRouterFile` (inline_base64 carries `contentBase64`, never a path). */
+export type QqFileBridgePayload = { channel: 'private' | 'group'; conversation_id: string; path: string; name: string; client_msg_id: string;
+    mode?: 'local_path' | 'inline_base64'; contentBase64?: string; content_base64?: string }
+/** #46 D9: the redacted result of the controlled bridge file-capability probe (never a secret or absolute path). */
+export interface QqFileCapabilityProbeResult {
+    readonly ok: boolean
+    readonly connected: boolean
+    readonly routerOnly: boolean
+    readonly modes: readonly ('inline_base64' | 'local_path')[]
+    readonly maxInlineBytes?: number
+    readonly maxFileBytes?: number
+    readonly implementation: string
+    readonly code?: string
+}
+/** #46 D9: the host-only QQ private file seam installed by the composition root when the bridge is present. */
+export type QqFileCapabilityProbe = () => Promise<QqFileCapabilityProbeResult>
+export type QqFileCapabilityTransport = { probe: QqFileCapabilityProbe; sendFile: (payload: QqFileBridgePayload) => Promise<QqBridgeFileResult> }
 
 function hostDefaultModelRoute(ctx: Context): { provider: string; model: string; reasoningEffort?: string } {
     const service = ctx.get('agentDefaultModel' as never) as HostDefaultModelService | undefined
@@ -345,6 +373,16 @@ interface BrainCallback {
     readonly nextAction?: string
     readonly channel: ChannelRef
     readonly documentKind?: string
+    /** #47 D6: the de-identified failure category for a Worker `failed` callback (never the raw failure text). */
+    readonly failureCategory?: string
+    /** #48 D7: the de-identified short result text of a `result_delivery` callback; Dialogue relays it naturally. */
+    readonly resultDeliveryText?: string
+    /** #48 D7: the ticket title (never a path) carried into the Dialogue result relay. */
+    readonly title?: string
+    /** #48 D10: a file-capability-gated long-document/attachment delivery whose approval card is withheld; the notice degrades to a summary. */
+    readonly gatedFile?: boolean
+    /** #48 D8: the fixed file-delivery failure receipt text (approval approved but the Outbox gate refused/failed). */
+    readonly deliveryFailure?: string
     consumed?: boolean
 }
 interface BrainDecisionResult {
@@ -396,6 +434,14 @@ interface DialogueHandoff {
     /** D10: the workspace card facts (title/status, never a path) the Dialogue turn should confirm. */
     readonly workspace?: { readonly slug: string; readonly title: string; readonly status: string }
 }
+/** #48 D7: a controlled `result_delivery` handoff — the (de-identified) result text a short task hands to Dialogue for natural relay. */
+export interface ResultDeliveryHandoff {
+    readonly ticketId: string
+    readonly title?: string
+    readonly text: string
+    /** `group` relay keeps the 1–2 bubble group quota; `private` allows 1–3 bubbles. */
+    readonly audience: 'group' | 'private'
+}
 interface RoleHistoryEntry {
     readonly id: string
     readonly at: string
@@ -412,6 +458,8 @@ interface DialogueJob {
     readonly prompt: string
     readonly receiptId: string
     readonly kind: 'reply' | 'acknowledgement' | 'notice'
+    /** #48 D7: the controlled result_delivery callback (Brain → Dialogue) that may split into 1–3 private / 1–2 group bubbles. */
+    readonly resultDelivery?: ResultDeliveryHandoff
     /** Where the message is sent; an acknowledged group task's acknowledgement goes to the owner's private channel. */
     readonly channel?: ChannelRef
     readonly ticketId?: string
@@ -461,6 +509,8 @@ interface DialogueToolTurnState {
     readonly maxSteps: number
     /** Task notices are one complete bubble, never `silent`. */
     readonly notice: boolean
+    /** #48 D7: result delivery allows 1–3 (private) / 1–2 (group) bubbles and visible facts; a plain notice stays 1 bubble. */
+    readonly resultDelivery: boolean
     readonly allowSilent: boolean
     readonly typingEnabled: boolean
     readonly typingChannel: 'private' | 'group' | 'task'
@@ -497,9 +547,9 @@ export interface DialogueHumanInboundSignal {
     readonly human: boolean
 }
 
-/** T05/D1: task notices are exactly one full bubble and may never end silently. */
+/** T05/D1: task notices are exactly one full bubble and may never end silently; #48 D7 result_delivery is a controlled exception. */
 function isDialogueNotice(job: DialogueJob): boolean {
-    return job.kind !== 'reply'
+    return job.kind !== 'reply' && job.resultDelivery === undefined
 }
 
 /** Feishu marks a direct chat with `address.direct:'true'` and no `kind`; QQ uses `kind:'private'`. */
@@ -507,13 +557,14 @@ function isPrivateChannel(channel: { readonly address: { readonly kind?: string;
     return channel.address.kind === 'private' || channel.address.direct === 'true'
 }
 
-/** T05/D1: the ordinary-chat bubble quota; notices are capped at one regardless of audience. */
+/** T05/D1/D7: the ordinary-chat bubble quota; notices are capped at one regardless of audience, result_delivery keeps 1–3 private / 1–2 group. */
 export function dialogueBubbleLimit(
     settings: { readonly maxBubblesPrivate: number; readonly maxBubblesGroup: number },
-    audience: 'group' | 'private' | 'task', notice: boolean,
+    audience: 'group' | 'private' | 'task', notice: boolean, resultDelivery = false,
 ): number {
     if (notice) return 1
-    return audience === 'group' ? settings.maxBubblesGroup : settings.maxBubblesPrivate
+    const cap = audience === 'group' ? Math.min(2, settings.maxBubblesGroup) : Math.min(3, settings.maxBubblesPrivate)
+    return resultDelivery ? cap : audience === 'group' ? settings.maxBubblesGroup : settings.maxBubblesPrivate
 }
 
 /** D4: truncation is chosen over rejection so one over-long model sentence cannot discard the whole reply. */
@@ -535,9 +586,14 @@ export function resolveDialogueReaction(value: unknown): { emoji: ReactEmoji; em
 }
 
 /** D1: every tool-loop Dialogue turn carries the same closed expression protocol (notices are stricter). */
-function dialogueToolProtocol(dialogue: DialogueConfig, notice: boolean): string {
+function dialogueToolProtocol(dialogue: DialogueConfig, notice: boolean, resultDelivery = false): string {
     if (notice) {
         return '\n本轮是任务通知：必须使用 send_bubble 工具发送恰好 1 条完整短句；禁止 finish_turn({mode:"silent"})；不要直接输出裸文本。'
+    }
+    if (resultDelivery) {
+        const maxPrivate = Math.min(3, dialogue.maxBubblesPrivate)
+        const maxGroup = Math.min(2, dialogue.maxBubblesGroup)
+        return `\n本轮是任务结果交付：请用 send_bubble({text, pause_ms?}) 分条自然口语化转述给定结果（私聊 1–${maxPrivate} 条、群聊 1–${maxGroup} 条，每条不超过 ${dialogue.maxBubbleChars} 字）；忠实转述要点、关键数据和来源链接，不编造事实或链接。结束时调用 finish_turn({mode:'done'})。不要直接输出裸文本。`
     }
     return `\n本轮必须使用工具表达：用 send_bubble({text, pause_ms?}) 分条回复（普通闲聊私聊最多 ${dialogue.maxBubblesPrivate} 条、群聊最多 ${dialogue.maxBubblesGroup} 条，每条不超过 ${dialogue.maxBubbleChars} 字）；可先 react_emoji 再 send_bubble，或 react_emoji + finish_turn({mode:'silent'}) 只贴表情；结束时调用 finish_turn({mode:'done'|'silent'})。不要直接输出裸文本。`
 }
@@ -581,6 +637,17 @@ function sanitizeProgressText(text: string, max: number): string {
 }
 const BRAIN_PROGRESS_FALLBACK = '任务状态有更新，请以任务记录中的最新状态为准。'
 const BRAIN_PROJECT_MISSING_FALLBACK = '这个本地任务没有派发：当前没有可用的已登记本地项目，请先在管理面板登记项目名和绝对目录后重试。'
+/** #48 D10: fixed, de-identified failure notice when a Worker task fails (the owner-private wording names the category). */
+const BRAIN_FAILURE_FALLBACK = '这个任务没有完成：执行过程中出现异常。可以稍后重试或查看任务记录。'
+const BRAIN_FAILURE_FALLBACK_GROUP = '这个任务这次没有完成，可以稍后重试或查看任务记录。'
+/** #48 D10: fixed summary text emitted when the QQ private file capability is not enabled; Dialogue may paraphrase it. */
+const BRAIN_FILE_GATED_FALLBACK = '完整文档或附件已封存在控制台，可在「QQ 渠道」开启文件上传后再外发。'
+/** #48 D10: fixed redacted receipt when an approved file delivery is still blocked or fails in the Outbox. */
+const BRAIN_DELIVERY_FAILED_FALLBACK = '文件没有发出去：QQ 文件上传能力未开启或校验未通过，文件仍封存在控制台，可在「QQ 渠道」检查后重新发送。'
+/** #48 D7: the system instruction that makes a Dialogue turn relay a short result naturally (1–3 private / 1–2 group bubbles). */
+const RESULT_DELIVERY_INSTRUCTION = '本轮是任务结果交付：请用自然口语（按你的日常说话风格）如实转述下面给出的结果要点、关键数据和来源链接；不要编造事实、数字或链接，不要提绝对路径或内部细节。'
+/** #46 D3: persist the last observed model signature per logical Brain/Dialogue session, keyed by role. */
+const ROLE_MODEL_SIGNATURE_PREFIX = 'myfish:router:role-model-signature:'
 
 function openVikingSummaryFromEvents(events: readonly { type?: string; data?: unknown }[]): string | undefined {
     const chunks: string[] = []
@@ -1121,6 +1188,12 @@ export class Runtime extends Service implements SourceHost {
     private readonly dialogueToolTurns = new Map<string, DialogueToolTurnState>()
     /** D9: last observed tool-loop mode per logical Dialogue session; a hot change fences the reused Session profile. */
     private readonly dialogueToolLoopModes = new Map<string, boolean>()
+    /** #46 D3: last observed model signature per logical Brain/Dialogue session; a hot change rotates its generation. */
+    private readonly roleModelSignatures = new Map<string, string>()
+    /** #48 D9: host-only QQ private file transport installed by the composition root when the bridge is present. */
+    private qqFileTransport?: QqFileCapabilityTransport
+    /** #46 D3: true when the Jev adapter is driven by the dynamic transport (false in fixture hosts that inject a static one). */
+    private jevDynamicEnabled = false
     private readonly dialogueBargeIn = new DialogueBargeInController()
     private dialogueBridgePorts: DialogueBridgePorts = {
         sendInputStatus: async () => ({ ok: false, code: 'BRIDGE_SEAM_UNAVAILABLE' }),
@@ -1258,11 +1331,13 @@ export class Runtime extends Service implements SourceHost {
                 validateDialogueDelivery: (binding, message) => this.validateDialogueDelivery(binding, message),
                 ...(reserveTextAttempt === undefined ? {} : { reserveTextAttempt }),
                 ...(b6Isolation === undefined ? {} : { requireDurableDelivery: true }),
+                // #48 D10: an approved file that the Outbox gate refuses/fails still sends the owner a redacted receipt.
+                onArtifactDeliveryFailed: info => this.onArtifactDeliveryFailed(info),
                 artifacts: {
-                    prepareDelivery: (manifestId, attemptId, intentId) => {
+                    prepareDelivery: (manifestId, attemptId, intentId, mode) => {
                         const sealed = this.artifacts
                         if (sealed === undefined) throw new Error('ARTIFACTS_UNAVAILABLE')
-                        return sealed.prepareDelivery(manifestId, attemptId, intentId)
+                        return sealed.prepareDelivery(manifestId, attemptId, intentId, mode)
                     },
                     releaseStage: stagingId => {
                         const sealed = this.artifacts
@@ -1386,7 +1461,13 @@ export class Runtime extends Service implements SourceHost {
                         // R3 §3.2: an end that carries no executor document gets the ledger's mechanical status-only fallback —
                         // real references only, no reconstructed Report, and it never blocks or delays the control that already happened.
                         const endedHere = store.tickets.get(event.data.ticketId)
-                        if (endedHere !== undefined && !endedHere.assignments.some(item => item.report?.document !== undefined)) {
+                        // #47 D6: a failed/automatic end must not enqueue a `status_only` placeholder seal.
+                        const failedEnd = endedHere?.ended?.outcome === 'failed' || event.data.automatic === true
+                        // #48 D7: a short result already delivered as text (`myfish:text-delivery:<ticket>`) never gets a
+                        // mechanical `status_only` placeholder seal — the text delivery is the whole result.
+                        const textDelivered = store.get(`myfish:text-delivery:${event.data.ticketId}`) !== undefined
+                        if (endedHere !== undefined && !failedEnd && !textDelivered
+                            && !endedHere.assignments.some(item => item.report?.document !== undefined)) {
                             runtime.effects.enqueue('artifact_publish', `artifact-status:${event.data.ticketId}`,
                                 { ticketId: event.data.ticketId, mode: 'status_only', reason: event.data.outcome })
                         }
@@ -1506,19 +1587,19 @@ export class Runtime extends Service implements SourceHost {
                 dialogueTurnActive: sessionId => [...this.dialogueToolTurns.values()].some(state => state.handle.agentSessionId === sessionId),
                 memoryScopeOfSession: sessionId => this.memoryScopeRow(sessionId),
             })
-            // R4 §9: the adapter is a REAL composition-root object; the default is OFF (0 calls). A transport is installed
-            // only from complete volatile config and a non-empty process env key; diagnostics never include the key/input.
-            const jevConfig = machine.jev?.get() ?? { enabled: false, deadlineMs: JEV_DEADLINE_MS_DEFAULT }
+            // R4 §9 / #46 D3: the adapter is a REAL composition-root object; the default is OFF (0 calls). The dynamic
+            // transport reads the merged runtime config and `process.env[apiKeyEnv]` on every send, so a saved override or
+            // a rotated key takes effect without a restart; an unavailable/invalid config degrades to Brain (fail-closed).
             this.jevOptions = {
-                transport: undefined,
-                enabled: () => this.jevOptions?.transport !== undefined,
-                shadow: () => configuredJevMode(this.machine.jev?.get()) !== 'bypass',
+                transport: createDynamicJevTransport(() => this.effectiveJevConfig()),
+                enabled: () => this.jevDynamicEnabled,
+                shadow: () => this.jevMode() !== 'bypass',
                 questionRevision: 'jev-q-v1',
                 policyEpoch: () => this.admission.epoch(MYFISH_POLICY_SCOPE),
-                deadlineMs: jevConfig.deadlineMs ?? JEV_DEADLINE_MS_DEFAULT,
+                // #46 D3: read the deadline on every classify so a saved runtime override takes effect on the next call.
+                deadlineMs: () => this.effectiveJevConfig().deadlineMs ?? JEV_DEADLINE_MS_DEFAULT,
             }
-            const transport = createConfiguredJevTransport(jevConfig)
-            if (transport !== undefined) this.setJevTransport(transport)
+            this.jevDynamicEnabled = true
             this.jevAdapter = createJevAdapter(this.jevOptions)
             // D6/D9: ordinary Dialogue chat is the only debounced queue; control commands, approvals, management commands,
             // onboarding and pipeline notices do not wait on the chat window (the QQ intake consumes control traffic before
@@ -1619,15 +1700,16 @@ export class Runtime extends Service implements SourceHost {
                     input.role === 'dialogue' ? (this.dialogueConfig().toolLoopEnabled ? [...DIALOGUE_TOOLS] : [])
                         : input.role === 'brain' ? (input.purpose === 'task-execution' ? [...TASK_TOOLS] : ['brain_decide', 'brain_progress_notify']) : [],
                 agentOptions: (role: RoleOpenInput['role']) => {
-                    if (role === 'worker') return store.settings().eval.model ?? {}
+                    // #46 D2: Worker uses executor.model; Brain/Dialogue use `models.*` (SQLite) over YAML over the DSH
+                    // default. Eval/Orchestrator keep the shared `eval.model` route (never the Brain/Dialogue override).
+                    if (role === 'worker') return store.settings().executor.model ?? {}
                     if (this.b6Isolation?.real === true && role === 'brain') return { provider: 'pinaic', model: 'gpt-6-luna', maxTokens: 800 }
-                    const roleModel = role === 'brain' ? this.machine.brainModel : this.machine.dialogueModel
-                    const configured = store.settings().eval.model
-                    const route = roleModel !== undefined
-                        ? trustedModelRoute(roleModel, role === 'brain' ? 'brainModel' : 'dialogueModel')
-                        : configured === null || configured === undefined
-                            ? hostDefaultModelRoute(ctx)
-                            : trustedModelRoute(configured, 'eval')
+                    const roleModel = role === 'brain' ? store.settings().models.brain : store.settings().models.dialogue
+                    const yamlModel = role === 'brain' ? this.machine.brainModel : this.machine.dialogueModel
+                    const configRoute = roleModel !== null && roleModel !== undefined ? roleModel : yamlModel
+                    const route = configRoute !== undefined
+                        ? trustedModelRoute(configRoute, roleModel !== null && roleModel !== undefined ? 'models' : role === 'brain' ? 'brainModel' : 'dialogueModel')
+                        : hostDefaultModelRoute(ctx)
                     return { provider: route.provider, model: route.model,
                         ...(route.reasoningEffort === undefined ? {} : { reasoningEffort: route.reasoningEffort }) }
                 },
@@ -3608,6 +3690,32 @@ export class Runtime extends Service implements SourceHost {
 
     managementEpoch(scope: string): number { return this.admission.epoch(scope) }
 
+    /**
+     * #46 D4 / #48 D9: the live, de-identified status block the settings view carries (effective models with source
+     * labels, Jev env/key status and QQ file capability). Never includes a secret value, endpoint or absolute path.
+     */
+    settingsLiveStatus(): {
+        models: {
+            brain?: EffectiveModelRoute; dialogue?: EffectiveModelRoute; worker?: EffectiveModelRoute; eval?: EffectiveModelRoute;
+            dshDefault?: { provider: string; model: string; reasoningEffort?: string }
+        }
+        jev: { configured: boolean; mode: string; provider: string; apiKeyEnv: string; envConfigured: boolean; warning?: string }
+        qqFile: { enabled: boolean; verifiedModes: readonly string[]; maxInlineBytes?: number; maxFileBytes?: number; verifiedAt?: string }
+    } {
+        const models = this.effectiveModelsView()
+        return {
+            models: {
+                ...(models.brain === undefined ? {} : { brain: models.brain }),
+                ...(models.dialogue === undefined ? {} : { dialogue: models.dialogue }),
+                ...(models.worker === undefined ? {} : { worker: models.worker }),
+                ...(models.eval === undefined ? {} : { eval: models.eval }),
+                ...(models.dshDefault === undefined ? {} : { dshDefault: models.dshDefault }),
+            },
+            jev: this.jevModelStatus(),
+            qqFile: this.qqFileCapabilityStatus(),
+        }
+    }
+
     /** The validated owner page port; absent while the core is absent (the route then refuses). */
     myFish(): ReturnType<typeof validateMyFishOwnerPort> { return validateMyFishOwnerPort(this.myFishCoreSource?.()) }
 
@@ -3825,15 +3933,239 @@ export class Runtime extends Service implements SourceHost {
     }
 
     private jevMode(): ReturnType<typeof configuredJevMode> {
-        try { return configuredJevMode(this.machine.jev?.get()) } catch { return 'off' }
+        try { return configuredJevMode(this.effectiveJevConfig()) } catch { return 'off' }
+    }
+
+    /** #46 D2: the merged Jev configuration — runtime SQLite `jev` block (non-null fields) over deployment YAML. */
+    effectiveJevConfig(): JevDeploymentConfig {
+        let yaml: JevDeploymentConfig = {}
+        try { yaml = this.machine.jev?.get() ?? {} } catch { yaml = {} }
+        let runtime: JevSettings | undefined
+        try { runtime = this.store.settings?.().jev } catch { runtime = undefined }
+        const pick = <T>(local: T | null | undefined, deployed: T | undefined): T | undefined =>
+            local === null || local === undefined ? deployed : local
+        const endpoint = pick(runtime?.endpoint, yaml.endpoint)
+        const model = pick(runtime?.model, yaml.model)
+        const apiKeyEnv = pick(runtime?.apiKeyEnv, yaml.apiKeyEnv)
+        const provider = pick(runtime?.provider, yaml.provider)
+        const mode = pick(runtime?.mode, yaml.mode)
+        const enabled = pick(runtime?.enabled, yaml.enabled)
+        const deadlineMs = pick(runtime?.deadlineMs, yaml.deadlineMs)
+        const bypassMinConfidence = pick(runtime?.bypassMinConfidence, yaml.bypassMinConfidence)
+        return {
+            ...(enabled === undefined ? {} : { enabled }),
+            ...(provider === undefined ? {} : { provider }),
+            ...(mode === undefined ? {} : { mode }),
+            // An empty string clears the inherited YAML endpoint/model/key-env value.
+            endpoint: endpoint === '' ? '' : endpoint ?? '',
+            model: model === '' ? '' : model ?? '',
+            apiKeyEnv: apiKeyEnv === '' ? '' : apiKeyEnv ?? '',
+            ...(deadlineMs === undefined ? {} : { deadlineMs }),
+            ...(bypassMinConfidence === undefined ? {} : { bypassMinConfidence }),
+        }
+    }
+
+    /** #46 D1/D3: redacted Jev status (never echoes the endpoint, API key value or any environment value). */
+    jevModelStatus(): { configured: boolean; mode: string; provider: string; apiKeyEnv: string; envConfigured: boolean; warning?: string } {
+        const config = this.effectiveJevConfig()
+        const mode = configuredJevMode(config)
+        const provider = config.provider ?? 'neohorse'
+        const apiKeyEnv = config.apiKeyEnv ?? ''
+        const envConfigured = apiKeyEnv !== '' && typeof process.env[apiKeyEnv] === 'string' && process.env[apiKeyEnv]!.trim() !== ''
+        const configured = mode !== 'off' && (config.endpoint ?? '').trim() !== '' && (config.model ?? '').trim() !== '' && apiKeyEnv.trim() !== ''
+        const problem = jevConfigProblem(config)
+        // Only warn when a Jev route is actually requested (enabled / a non-off mode / an endpoint is set); an inherited
+        // empty config stays quiet ("off") instead of claiming the Jev bypass is already active and degraded.
+        const requested = config.enabled === true || mode !== 'off' || (config.endpoint ?? '') !== ''
+        let warning: string | undefined
+        if (problem !== undefined) warning = problem
+        else if (requested && !envConfigured) {
+            warning = apiKeyEnv.trim() === '' ? 'Jev 未配置 apiKeyEnv，旁路已停用并回退 Brain' : `缺少环境变量 ${apiKeyEnv}：Jev 旁路已停用并回退 Brain`
+        }
+        return { configured, mode, provider, apiKeyEnv, envConfigured, ...(warning === undefined ? {} : { warning }) }
+    }
+
+    /** #46 D3: whether the merged Jev config + live `process.env[apiKeyEnv]` currently yield a usable transport. */
+    private jevDynamicAvailable(): boolean {
+        try {
+            const config = this.effectiveJevConfig()
+            if (jevConfigProblem(config) !== undefined) return false
+            if (configuredJevMode(config) === 'off') return false
+            if ((config.endpoint ?? '').trim() === '' || (config.model ?? '').trim() === '') return false
+            const env = config.apiKeyEnv ?? ''
+            if (env.trim() === '') return false
+            const value = process.env[env]
+            return typeof value === 'string' && value.trim() !== ''
+        } catch { return false }
+    }
+
+    /** #46 D2: resolve one role's effective model with precedence SQLite override > deployment YAML > DSH default. */
+    resolveEffectiveModel(role: EffectiveRoleName): EffectiveModelRoute | undefined {
+        let settings: ReturnType<Store['settings']> | undefined
+        try { settings = this.store.settings?.() } catch { settings = undefined }
+        const sqlite = (value: RoleModel | null | undefined): RoleModel | undefined =>
+            value === null || value === undefined ? undefined : value
+        const configured: { value: RoleModel; source: ModelSource } | undefined =
+            role === 'brain'
+                ? (sqlite(settings?.models.brain) !== undefined ? { value: sqlite(settings?.models.brain)!, source: 'sqlite' }
+                    : this.machine.brainModel !== undefined ? { value: this.machine.brainModel, source: 'yaml' } : undefined)
+                : role === 'dialogue'
+                    ? (sqlite(settings?.models.dialogue) !== undefined ? { value: sqlite(settings?.models.dialogue)!, source: 'sqlite' }
+                        : this.machine.dialogueModel !== undefined ? { value: this.machine.dialogueModel, source: 'yaml' } : undefined)
+                    : role === 'worker'
+                        ? (sqlite(settings?.executor.model) !== undefined ? { value: sqlite(settings?.executor.model)!, source: 'sqlite' } : undefined)
+                        : (sqlite(settings?.eval.model) !== undefined ? { value: sqlite(settings?.eval.model)!, source: 'sqlite' } : undefined)
+        if (configured !== undefined) {
+            const value = configured.value
+            return { source: configured.source, provider: value.provider, model: value.model,
+                ...(value.reasoningEffort === undefined ? {} : { reasoningEffort: value.reasoningEffort }) }
+        }
+        try {
+            const route = hostDefaultModelRoute(this.ctx)
+            return { source: 'dsh-default', provider: route.provider, model: route.model,
+                ...(route.reasoningEffort === undefined ? {} : { reasoningEffort: route.reasoningEffort }) }
+        } catch { return undefined }
+    }
+
+    /** #46 D2: all four roles' effective model routes plus the read-only DSH global default (never mutated). */
+    effectiveModelsView(): {
+        brain: EffectiveModelRoute | undefined; dialogue: EffectiveModelRoute | undefined; worker: EffectiveModelRoute | undefined;
+        eval: EffectiveModelRoute | undefined; dshDefault: { provider: string; model: string; reasoningEffort?: string } | undefined
+    } {
+        let dshDefault: { provider: string; model: string; reasoningEffort?: string } | undefined
+        try {
+            const route = hostDefaultModelRoute(this.ctx)
+            dshDefault = { provider: route.provider, model: route.model,
+                ...(route.reasoningEffort === undefined ? {} : { reasoningEffort: route.reasoningEffort }) }
+        } catch { dshDefault = undefined }
+        return {
+            brain: this.resolveEffectiveModel('brain'), dialogue: this.resolveEffectiveModel('dialogue'),
+            worker: this.resolveEffectiveModel('worker'), eval: this.resolveEffectiveModel('eval'), dshDefault,
+        }
+    }
+
+    /** #46 D3: the model signature (provider/model/reasoningEffort) the Brain/Dialogue role currently resolves to. */
+    private modelSignature(role: 'brain' | 'dialogue'): string {
+        const route = this.resolveEffectiveModel(role)
+        return route === undefined ? '' : JSON.stringify([route.provider, route.model, route.reasoningEffort ?? ''])
+    }
+
+    /** #46 D3: a changed Brain/Dialogue model signature rotates the logical session's generation (first observation only records it). */
+    private rotateRoleModelIfChanged(logicalSessionId: string, role: 'brain' | 'dialogue', store: 'brain' | 'dialogue'): boolean {
+        const signature = this.modelSignature(role)
+        if (signature === '') return false
+        const key = `${ROLE_MODEL_SIGNATURE_PREFIX}${role}:${logicalSessionId}`
+        let previous = this.roleModelSignatures.get(key)
+        if (previous === undefined) {
+            try { previous = this.store.get<string>(key) } catch { previous = undefined }
+        }
+        if (previous === undefined) {
+            this.roleModelSignatures.set(key, signature)
+            try { this.store.set(key, signature) } catch { /* signature memo is advisory */ }
+            return false
+        }
+        if (previous === signature) return false
+        this.roleModelSignatures.set(key, signature)
+        try { this.store.set(key, signature) } catch { /* signature memo is advisory */ }
+        this.bumpRoleGeneration(logicalSessionId, `${store} model changed`)
+        return true
+    }
+
+    /** #48 D9: install the host-only QQ private file transport (probe + send file) once the bridge is present. */
+    setQqFileCapabilityTransport(transport: QqFileCapabilityTransport): void { this.qqFileTransport = transport }
+
+    /** #48 D9: redacted view of the QQ private file capability record stored under `KV.channel.capability('qq')`. */
+    qqFileCapabilityStatus(): { enabled: boolean; verifiedModes: readonly string[]; maxInlineBytes?: number; maxFileBytes?: number; verifiedAt?: string } {
+        const record = this.store.get(KV.channel.capability('qq'))
+        if (record === undefined || record.file_enabled !== true) return { enabled: false, verifiedModes: [] }
+        return {
+            enabled: true, verifiedModes: [...record.staging_modes],
+            ...(record.verified_max_file_bytes === undefined ? {} : { maxFileBytes: record.verified_max_file_bytes }),
+            // #48 D9: the outward `maxInlineBytes` is the raw decoded limit, not the base64 wire size.
+            ...(record.verified_max_inline_bytes !== undefined ? { maxInlineBytes: record.verified_max_inline_bytes }
+                : record.verified_max_wire_bytes === undefined ? {} : { maxInlineBytes: record.verified_max_wire_bytes }),
+            ...(record.verified_at === undefined ? {} : { verifiedAt: record.verified_at }),
+        }
     }
 
     /**
-     * R4 §9/§11: the shadow observation path is unchanged for OFF/SHADOW routing; BYPASS classifies only at dispatch.
-     * The adapter still enforces one attempt, deadline and closed response validation.
+     * #48 D9: host-only capability probe. Probes the bridge's `probeRouterFileCapability` seam through the composition
+     * root, validates it, and on success writes the verified `ChannelCapabilitiesV1` evidence record to
+     * `KV.channel.capability('qq')`; stays default-off when the bridge is absent or the probe fails.
      */
+    async probeQqFileCapability(): Promise<{ ok: boolean; enabled: boolean; connected: boolean; routerOnly: boolean; modes: readonly string[];
+        maxInlineBytes?: number; maxFileBytes?: number; implementation?: string; code?: string }> {
+        const transport = this.qqFileTransport
+        if (transport === undefined) return { ok: false, enabled: false, connected: false, routerOnly: false, modes: [], code: 'BRIDGE_PROBE_UNAVAILABLE' }
+        let result: QqFileCapabilityProbeResult
+        try { result = await transport.probe() } catch { return { ok: false, enabled: false, connected: false, routerOnly: false, modes: [], code: 'BRIDGE_PROBE_FAILED' } }
+        const usableModes = result.modes.filter(mode => mode === 'inline_base64' || mode === 'local_path')
+        if (!result.ok || !result.connected || !result.routerOnly || usableModes.length === 0) {
+            return { ok: false, enabled: false, connected: result.connected, routerOnly: result.routerOnly, modes: usableModes,
+                ...(result.maxInlineBytes === undefined ? {} : { maxInlineBytes: result.maxInlineBytes }),
+                ...(result.maxFileBytes === undefined ? {} : { maxFileBytes: result.maxFileBytes }),
+                ...(result.implementation === '' ? {} : { implementation: result.implementation }),
+                code: result.code ?? 'FILE_CAPABILITY_NOT_AVAILABLE' }
+        }
+        const record = {
+            schema_version: 1 as const,
+            adapter_instance_id: 'qq',
+            implementation: result.implementation || 'qq-bridge',
+            backend_version: 'probe',
+            target_digest: digestOf(`qq:private:owner:${this.managementOwnerId()}`),
+            text_enabled: true,
+            file_enabled: true,
+            staging_modes: usableModes as ('local_path' | 'shared_path' | 'inline_base64')[],
+            // #48 D9: the bridge reports the raw decoded inline limit; the Outbox gate compares base64 wire bytes, so the
+            // record binds BOTH the raw limit (for the redacted status view) and its wire expansion.
+            ...(result.maxInlineBytes === undefined ? {} : {
+                verified_max_wire_bytes: inlineBase64WireBytes(result.maxInlineBytes),
+                verified_max_inline_bytes: result.maxInlineBytes,
+            }),
+            ...(result.maxFileBytes === undefined ? {} : { verified_max_file_bytes: result.maxFileBytes }),
+            allowed_mime: ['.md', '.zip'],
+            evidence_refs: ['host-capability-probe'],
+            verified_at: new Date().toISOString(),
+            config_revision: 1,
+        }
+        this.store.set(KV.channel.capability('qq'), record)
+        return { ok: true, enabled: true, connected: true, routerOnly: true, modes: usableModes,
+            ...(result.maxInlineBytes === undefined ? {} : { maxInlineBytes: result.maxInlineBytes }),
+            ...(result.maxFileBytes === undefined ? {} : { maxFileBytes: result.maxFileBytes }),
+            implementation: result.implementation || 'qq-bridge' }
+    }
+
+    /** #48 D9: enable (via probe) or disable (revoke the capability record) the QQ private file upload capability. */
+    async setQqFileCapabilityEnabled(enabled: boolean): Promise<{ ok: boolean; enabled: boolean; modes?: readonly string[]; code?: string }> {
+        if (enabled) {
+            const probed = await this.probeQqFileCapability()
+            return probed.ok ? { ok: true, enabled: true, modes: probed.modes } : { ok: false, enabled: false, code: probed.code ?? 'FILE_CAPABILITY_NOT_AVAILABLE' }
+        }
+        const existing = this.store.get(KV.channel.capability('qq'))
+        if (existing !== undefined) {
+            const revoked = { ...existing, file_enabled: false, evidence_refs: [...existing.evidence_refs, 'host-capability-disabled'] }
+            this.store.set(KV.channel.capability('qq'), revoked)
+        }
+        return { ok: true, enabled: false }
+    }
+
+    /** #48 D10: whether the QQ file capability is enabled and verified (gate for issuing a file-approval card). */
+    private qqFileCapabilityEnabled(): boolean {
+        const record = this.store.get(KV.channel.capability('qq'))
+        if (record === undefined || record.file_enabled !== true) return false
+        const modes = record.staging_modes
+        return modes.includes('inline_base64') || modes.includes('local_path')
+    }
+
+/**
+ * R4 §9/§11: the shadow observation path is unchanged for OFF/SHADOW routing; BYPASS classifies only at dispatch.
+ * The adapter still enforces one attempt, deadline and closed response validation.
+ */
     observeJev(input: { text: string; scope: string }): void {
         if (this.jevMode() !== 'shadow') return
+        // #46 D3: the dynamic transport reads the merged config per call; when it is currently unavailable (missing key
+        // env, invalid endpoint) the port is OFF (fail-closed) and no request is made.
+        if (this.jevDynamicEnabled && this.jevDynamicAvailable() === false) return
         const adapter = this.jevAdapter
         if (adapter === undefined || !adapter.enabled) return
         const safe = jevSafeInput(input.text)
@@ -3857,6 +4189,7 @@ export class Runtime extends Service implements SourceHost {
 
     private async jevChatBypassEligible(trigger: Trigger, decision: Decision): Promise<boolean> {
         if (this.jevMode() !== 'bypass' || decision.needsClarification === true || !jevBypassTriggerSafe(trigger)) return false
+        if (this.jevDynamicEnabled && this.jevDynamicAvailable() === false) return false
         const adapter = this.jevAdapter
         const channel = trigger.channel
         if (adapter === undefined || !adapter.enabled || channel === undefined) return false
@@ -3887,7 +4220,7 @@ export class Runtime extends Service implements SourceHost {
         if (outcome.audit !== undefined) this.jevAuditLog().record(outcome.audit)
         if (!outcome.ok || this.jevMode() !== 'bypass') return false
         if (outcome.response.signal.kind !== 'route' || outcome.response.signal.intent !== 'chat') return false
-        const configuredMinimum = this.machine.jev?.get()?.bypassMinConfidence
+        const configuredMinimum = this.effectiveJevConfig().bypassMinConfidence
         const minimum = typeof configuredMinimum === 'number' && Number.isFinite(configuredMinimum)
             && configuredMinimum >= 0 && configuredMinimum <= 1 ? configuredMinimum : 0.85
         return typeof outcome.response.signal.confidence === 'number' && outcome.response.signal.confidence >= minimum
@@ -5136,6 +5469,9 @@ export class Runtime extends Service implements SourceHost {
             const ticketId = typeof event.data.ticketId === 'string' ? event.data.ticketId : ''
             const ticket = this.store.tickets.get(ticketId)
             if (ticket === undefined) return
+            // #47 D6: a failed ticket ends automatically (`automatic: true`) and must not wake Brain a second time; the
+            // `assignment.reported` failed branch below already handled the single notification.
+            if (event.type === 'ticket.ended' && (ticket.ended?.outcome === 'failed' || event.data.automatic === true)) return
             const origin = this.store.triggers.get(ticket.origin.triggerId)
             const channel = ticket.taskChannel ?? origin?.channel
             if (origin === undefined || channel === undefined) return
@@ -5148,11 +5484,27 @@ export class Runtime extends Service implements SourceHost {
                 const report = assignment.report
                 const attention = ticket.attention !== undefined
                 const state = attention ? 'human_action' : String(event.data.state ?? report?.state ?? '')
-                if (!attention && state !== 'ready' && state !== 'blocked') return
+                // #48 D7/D8: a ready result is closed by the ONE delivery path. A report with a sealed document is handled
+                // by the `artifact_publish` effect → `onArtifactPublished`; a summary-only short result is handed to the
+                // controlled `result_delivery` callback here directly. Neither sends the legacy `report:` progress notice.
+                if (state === 'ready') {
+                    if (event.data.hasDocument === true) return
+                    const deliveryText = resolveReportDeliveryText(report)
+                    if (report !== undefined && report.state === 'ready' && isShortTaskResult(deliveryText)) {
+                        this.deliverShortResult(ticket, channel, origin, assignment, report, deliveryText)
+                        return
+                    }
+                }
+                if (!attention && state !== 'ready' && state !== 'blocked' && state !== 'failed') return
                 const eventId = `report:${ticket.id}:${assignment.id}:${String(report?.revision ?? report?.at ?? assignment.endedAt ?? assignment.startedAt ?? '')}`
+                // #47 D6: the raw failure summary is classified to a fixed de-identified category; the raw text never leaves.
+                const failed = state === 'failed'
+                const failureCategory = failed ? classifyWorkerFailure(report?.summary) : undefined
                 callback = {
                     eventId, ticketId: ticket.id, assignmentId: assignment.id, state, channel,
-                    summary: state === 'ready' ? '任务已产出结果，等待交付' : state === 'blocked' ? '任务被阻塞，需要人工处理' : '任务需要人工操作',
+                    summary: failed ? '任务执行失败' : state === 'ready' ? '任务已产出结果，等待交付'
+                        : state === 'blocked' ? '任务被阻塞，需要人工处理' : '任务需要人工操作',
+                    ...(failureCategory === undefined ? {} : { failureCategory }),
                     ...(attention ? { nextAction: '请查看并处理待确认问题' } : {}),
                     ...(typeof event.data.documentKind === 'string' ? { documentKind: event.data.documentKind }
                         : report?.document?.kind === undefined ? {} : { documentKind: report.document.kind }),
@@ -5192,7 +5544,9 @@ export class Runtime extends Service implements SourceHost {
             try {
                 await this.brainTurn(job)
             } catch (error) {
-                if (job.callback?.consumed !== true) this.enqueueBrainProgressNotice(job, undefined, undefined, true)
+                // #47 D6: a callback turn that throws still falls back once to the fixed de-identified notice; a failed
+                // callback gets the failure fallback text.
+                if (job.callback?.consumed !== true) this.enqueueBrainProgressNotice(job, undefined, undefined, true, 'brain-callback-fallback')
                 throw error
             } finally {
                 if (batch !== undefined) this.immediateQueues.complete('brain', logical, batch.batchId)
@@ -5211,6 +5565,17 @@ export class Runtime extends Service implements SourceHost {
         // D10: the callback turn carries the optional progress-card patch; it is applied in this same turn, with no
         // extra LLM round, before the notify/silent expression decision.
         this.applyCallbackWorkspaceUpdate(job, args.workspace_update)
+        // #48 D7: the result_delivery callback carries the short result text; notifying hands it to Dialogue for a
+        // natural 1–3 (private) / 1–2 (group) relay. `silent` still records the event without a dialogue turn.
+        if (job.callback.resultDeliveryText !== undefined) {
+            if (args.action === 'silent') {
+                this.store.set(KV.router.brainNotify(args.event_id), { schema_version: 1, at: new Date().toISOString(), kind: 'notify' })
+                this.traceRouter('result-delivery-silent', { logicalSessionId: job.logicalSessionId, eventId: args.event_id })
+                return { action: 'silent' }
+            }
+            this.enqueueResultDeliveryDialogue(job, job.callback, job.callback.resultDeliveryText, false)
+            return { action: 'notify', queued: true }
+        }
         if (args.action === 'silent') {
             this.store.set(KV.router.brainNotify(args.event_id), { schema_version: 1, at: new Date().toISOString(), kind: 'notify' })
             this.traceRouter('brain-progress-silent', { logicalSessionId: job.logicalSessionId, eventId: args.event_id })
@@ -5243,7 +5608,8 @@ export class Runtime extends Service implements SourceHost {
             this.traceRouter('workspace-ledger-callback-failed', { ticketId: callback.ticketId, error: String(error) })
         }
     }
-    private enqueueBrainProgressNotice(job: BrainJob, summary: string | undefined, nextAction: string | undefined, fallback: boolean): void {
+    private enqueueBrainProgressNotice(job: BrainJob, summary: string | undefined, nextAction: string | undefined, fallback: boolean,
+        fallbackTrace?: string): void {
         const callback = job.callback
         if (callback === undefined) return
         const key = KV.router.brainNotify(callback.eventId)
@@ -5261,25 +5627,48 @@ export class Runtime extends Service implements SourceHost {
                 return
             }
             this.store.set(key, { schema_version: 1, at: new Date().toISOString(), kind: fallback ? 'fallback' : 'notify', receipt_id: receiptId })
+            // #47 D6 / #48 D10: each callback class has its own fixed, de-identified fallback and prompt instruction so a
+            // failed task, a refused file delivery and a file-capability-gated long document never use the progress wording.
+            const failed = callback.failureCategory !== undefined
+            const failureFallback = audience === 'group' ? BRAIN_FAILURE_FALLBACK_GROUP : BRAIN_FAILURE_FALLBACK
+            const fallbackText = callback.deliveryFailure ?? (callback.gatedFile ? BRAIN_FILE_GATED_FALLBACK : failed ? failureFallback : BRAIN_PROGRESS_FALLBACK)
+            const failureLine = failed && audience === 'private' && callback.failureCategory !== undefined
+                ? `私聊主人可附上脱敏分类：${callback.failureCategory}（不要输出原始错误、堆栈、密钥、环境变量值或绝对路径）。`
+                : ''
+            const gatedLine = callback.gatedFile
+                ? '请告知：完整文档/附件已封存在控制台，可在「QQ 渠道」开启文件上传后再外发（不要提绝对路径或内部细节）。'
+                : ''
+            const receipt = callback.deliveryFailure !== undefined
+                ? `文件未能发送（脱敏原因：${callback.deliveryFailure}）。请告知用户可以稍后在「QQ 渠道」检查文件上传能力后再试。`
+                : ''
             const payload = {
                 ticket_id: callback.ticketId,
                 state: callback.state,
-                summary: fallback ? BRAIN_PROGRESS_FALLBACK : (summary ?? callback.summary),
-                next_action: nextAction ?? callback.nextAction,
+                summary: fallback ? fallbackText : (summary ?? callback.summary),
+                ...(callback.failureCategory === undefined ? {} : { failure_category: callback.failureCategory }),
+                ...(callback.deliveryFailure === undefined ? {} : { delivery_failure: callback.deliveryFailure }),
+                ...(nextAction === undefined && callback.nextAction === undefined ? {} : { next_action: nextAction ?? callback.nextAction }),
                 document_kind: callback.documentKind,
             }
-            const prompt = `${fallback ? 'Express this fixed progress fallback' : 'Express this task progress notice'} as one short neutral sentence in the language of the original message. Do not add facts, results, numbers, paths or commands.\n${JSON.stringify(payload)}`
+            const instruction = failed
+                ? `${fallback ? 'Express this fixed failure fallback' : 'Express this task failure notice'} as one short neutral sentence in the language of the original message. ${failureLine} Do not output raw error text, stack traces, keys, environment values or absolute paths.`
+                : callback.deliveryFailure !== undefined
+                    ? `Express this fixed file-delivery failure receipt as one short neutral sentence in the language of the original message. ${receipt} Do not add facts, results, numbers, paths or commands.`
+                    : callback.gatedFile
+                        ? `Express this file-capability-gated notice as one short neutral sentence in the language of the original message. ${gatedLine}`
+                        : `${fallback ? 'Express this fixed progress fallback' : 'Express this task progress notice'} as one short neutral sentence in the language of the original message. Do not add facts, results, numbers, paths or commands.`
+            const prompt = `${instruction}\n${JSON.stringify(payload)}`
             const dialogueJob: DialogueJob = {
                 trigger: job.trigger, logicalSessionId: logical, scope: job.scope, audience,
                 generation: this.sessionGeneration(logical), prompt, receiptId, kind: 'notice',
-                channel: callback.channel, fallbackText: BRAIN_PROGRESS_FALLBACK,
+                channel: callback.channel, fallbackText,
             }
             this.roleScopes.set(logical, job.scope)
             this.schedule(`dialogue:${logical}`, async () => {
                 const batch = this.immediateQueues.next('dialogue', logical)
                 try { await this.dialogueTurn(dialogueJob) } finally { if (batch !== undefined) this.immediateQueues.complete('dialogue', logical, batch.batchId) }
             })
-            this.traceRouter(fallback ? 'brain-progress-fallback' : 'brain-progress-notify', {
+            this.traceRouter(fallback ? (fallbackTrace ?? 'brain-progress-fallback') : failed ? 'brain-failure-notify' : 'brain-progress-notify', {
                 logicalSessionId: job.logicalSessionId, eventId: callback.eventId, receiptId,
             })
         } catch (error) {
@@ -5349,7 +5738,11 @@ export class Runtime extends Service implements SourceHost {
         this.admission.assert(job.scope)
         this.assertSourcesCurrent(job.logicalSessionId, job.generation)
         for (const trigger of job.triggers) this.persistPendingTrigger(job.logicalSessionId, trigger)
-        const rotated = job.callback === undefined && this.rotateColdRole(job.logicalSessionId, 'brain')
+        // #46 D3: a changed Brain model signature rotates the generation before this turn opens, so the new turn
+        // runs on the new model with a lightweight cross-generation handoff seed (a first observation only records it).
+        const modelRotated = this.rotateRoleModelIfChanged(job.logicalSessionId, 'brain', 'brain')
+        const coldRotated = job.callback === undefined && this.rotateColdRole(job.logicalSessionId, 'brain')
+        const rotated = modelRotated || coldRotated
         job.generation = this.sessionGeneration(job.logicalSessionId)
         const previous = this.brainJobs.get(job.logicalSessionId)
         if (previous !== undefined) previous.terminal = true
@@ -5406,6 +5799,9 @@ export class Runtime extends Service implements SourceHost {
         const callbackPayload = callback === undefined ? undefined : {
             event_id: callback.eventId, ticket_id: callback.ticketId, assignment_id: callback.assignmentId,
             state: callback.state, summary: callback.summary, next_action: callback.nextAction, document_kind: callback.documentKind,
+            ...(callback.failureCategory === undefined ? {} : { failure_category: callback.failureCategory }),
+            ...(callback.resultDeliveryText === undefined ? {} : { result_delivery: true, result_text: sanitizeProgressText(callback.resultDeliveryText, 1000) }),
+            ...(callback.gatedFile === true ? { gated_file: true } : {}),
         }
         const prompt = callback === undefined
             ? `Only decide listed trigger cards; call brain_decide with the exact trigger_id for each decision.\n${JSON.stringify(cards)}${projectContext}${bundleContext}${workspaceContext}${contextBlock}${seed}${replyProjection.text}`
@@ -5423,7 +5819,12 @@ export class Runtime extends Service implements SourceHost {
         if (completed) this.markBrainReplyProjection(job.logicalSessionId, replyProjection.receiptIds)
         this.traceRouter('brain-idle', { logicalSessionId: job.logicalSessionId, triggerIds: job.triggers.map(trigger => trigger.id), decided: job.decided })
         if (callback !== undefined) {
-            if (callback.consumed !== true) this.enqueueBrainProgressNotice(job, undefined, undefined, true)
+            if (callback.consumed !== true) {
+                // #48 D7: a Brain turn that ends without consuming a result_delivery callback must not replace the result
+                // with the generic progress fallback; relay the result text to Dialogue through the result-delivery fallback.
+                if (callback.resultDeliveryText !== undefined) this.enqueueResultDeliveryFallback(job, callback, job.trigger)
+                else this.enqueueBrainProgressNotice(job, undefined, undefined, true, 'brain-callback-fallback')
+            }
             this.touchRoleActivity(job.logicalSessionId)
             this.traceRouter('brain-callback-done', { logicalSessionId: job.logicalSessionId, eventId: callback.eventId, consumed: callback.consumed === true })
             return
@@ -5924,8 +6325,12 @@ export class Runtime extends Service implements SourceHost {
     }
     private async dialogueTurn(job: DialogueJob): Promise<void> {
         this.traceRouter('dialogue-turn-start', { logicalSessionId: job.logicalSessionId, triggerId: job.trigger.id, kind: job.kind })
+        // #46 D3: a changed Dialogue model signature rotates the generation before this turn opens (a first observation
+        // only records it); the rotated first turn gets a lightweight handoff seed.
+        const modelRotated = this.rotateRoleModelIfChanged(job.logicalSessionId, 'dialogue', 'dialogue')
         // D5: only a long idle period rotates a Dialogue generation; the rotated first turn gets a lightweight handoff seed.
-        const rotated = this.rotateColdRole(job.logicalSessionId, 'dialogue')
+        const coldRotated = this.rotateColdRole(job.logicalSessionId, 'dialogue')
+        const rotated = modelRotated || coldRotated
         // D9 hot switch: a changed tool-loop mode must rebuild the reused Session profile (and its tool registry), not just
         // change the branch this turn takes. The first observation of a logical session only records the mode.
         const toolLoopMode = this.dialogueConfig().toolLoopEnabled
@@ -6063,14 +6468,15 @@ export class Runtime extends Service implements SourceHost {
     ): Promise<void> {
         const dialogue = this.dialogueConfig()
         const notice = isDialogueNotice(job)
+        const resultDelivery = job.resultDelivery !== undefined
         const controller = this.dialogueBargeIn.begin(job.logicalSessionId)
-        const maxBubbles = dialogueBubbleLimit(dialogue, job.audience, notice)
+        const maxBubbles = dialogueBubbleLimit(dialogue, job.audience, notice, resultDelivery)
         const state: DialogueToolTurnState = {
             logicalSessionId: job.logicalSessionId, job, roleInput, handle, agent, controller,
             maxBubbles,
             maxBubbleChars: dialogue.maxBubbleChars,
             maxSteps: Math.max(6, maxBubbles + 2),
-            notice, allowSilent: !notice,
+            notice, resultDelivery, allowSilent: !notice && !resultDelivery,
             typingEnabled: dialogue.typingEnabled && job.audience === 'private',
             typingChannel: job.channel?.address.kind === 'group' ? 'group' : job.audience,
             bubbles: 0, nextBubbleIndex: 0, bubbleTail: Promise.resolve(),
@@ -6082,7 +6488,7 @@ export class Runtime extends Service implements SourceHost {
         const inboundRef: { id: string | null } = { id: null }
         try {
             const seed = rotated ? this.roleHandoffSeed(job.logicalSessionId, 'dialogue') : ''
-            let reply = await this.askDialogue(job, agent, `${job.prompt}${dialogueToolProtocol(dialogue, notice)}${seed}\n\n现在时间：${now}`, true, inboundRef)
+            let reply = await this.askDialogue(job, agent, `${job.prompt}${dialogueToolProtocol(dialogue, notice, resultDelivery)}${seed}\n\n现在时间：${now}`, true, inboundRef)
             if (controller.signal.aborted) state.interrupted = true
             // D7: no tool call + a non-empty bare text -> one short correction round; never silently lose a real
             // sentence. The first text need not already pass validation: any direct text is the wrong protocol.
@@ -6108,7 +6514,7 @@ export class Runtime extends Service implements SourceHost {
                     await this.dialogueFallbackOrSilent(state)
                 }
             } else if (!state.interrupted && state.sent.length === 0
-                && (state.notice || (state.emojiSuccesses === 0 && !state.concluded))) {
+                && (state.notice || state.resultDelivery || (state.emojiSuccesses === 0 && !state.concluded))) {
                 // D1: a task notice must always end with its one complete text bubble — even if the model only reacted
                 // with an emoji or finished `done` without text. Ordinary chat may end silently only when it did not
                 // explicitly conclude; an emoji-only `silent` chat stays silent.
@@ -6612,6 +7018,30 @@ export class Runtime extends Service implements SourceHost {
         })
     }
     /**
+     * #48 D7/D8: the ONE short-result text delivery path, shared by the ready-report wake and the sealed publication seam.
+     * It records the per-ticket text-delivery marker (suppressing the terminal file notice and any `status_only` seal),
+     * traces the intent, and in local mode hands the text to the controlled `result_delivery` callback; a repository
+     * backend runtime keeps its historical direct Outbox text send so a short result still reaches the owner.
+     */
+    private deliverShortResult(ticket: Ticket, channel: ChannelRef, origin: Trigger | undefined,
+        assignment: Ticket['assignments'][number] | undefined, report: NonNullable<Ticket['assignments'][number]['report']>,
+        deliveryText: string): void {
+        const textIntentId = key('text-delivery', ticket.id, report.at ?? '', String(report.revision ?? ''))
+        this.store.set(`myfish:text-delivery:${ticket.id}`, { intentId: textIntentId, at: report.at ?? new Date().toISOString() })
+        this.traceRouter('task-text-delivery', { ticketId: ticket.id, intentId: textIntentId, chars: deliveryText.length })
+        // Brain callbacks exist only in the local deployment backend (see `wakeBrainForEvent`); a repository-backend
+        // runtime keeps its historical direct Outbox text send so a short result still reaches the owner.
+        const localDeployment = this.configured() && this.setup.deployment.mode === 'local'
+        if (localDeployment) { this.enqueueResultDelivery(ticket, channel, origin, assignment, deliveryText); return }
+        const reportArtifacts = report.document?.artifacts ?? []
+        if (shouldDeliverReportAsText({ channelKind: channel.address.kind, reportBody: deliveryText, artifactCount: reportArtifacts.length })) {
+            this.outbox.send({
+                id: textIntentId, channel, text: deliveryText, kind: 'notice', ticketId: ticket.id,
+                ...(assignment === undefined ? {} : { execution: { ticketId: ticket.id, assignmentId: assignment.id, ownerEpoch: ticket.assignments.length } })
+            })
+        }
+    }
+    /**
      * A sealed document is published: record the unique artifact intent on the ONE Outbox (idempotent by delivery key) and
      * enqueue the Dialogue role's closed task notice. The notice carries only the neutral filename — never the body.
      */
@@ -6627,8 +7057,11 @@ export class Runtime extends Service implements SourceHost {
         // path. The text is the task report body; no file intent is created and the terminal file notice is suppressed for
         // this ticket (see `enqueueTicketTerminal`), so no owner/group file is attempted.
         const report = latestReport(ticket)
-        const reportBody = report?.document?.body?.trim() ?? ''
         const reportArtifacts = report?.document?.artifacts ?? []
+        // #48 D7/D8: a ready ticket whose result carries no workspace attachment is resolved to its user-visible text
+        // (document_body first, summary fallback); at most SHORT_TASK_TEXT_MAX characters it is a short result.
+        const deliveryText = resolveReportDeliveryText(report)
+        const shortResult = report?.state === 'ready' && reportArtifacts.length === 0 && isShortTaskResult(deliveryText)
         // Round-2 B6: a test-directory report is the card's exact Chinese metadata line (same user-visible facts, never the
         // file body or the model's wording), under the same text-delivery intent and marker that suppress the file notice.
         // A missing report, unrenderable metadata, an unexpected artifact, a non-private/changed/unauthorized owner target
@@ -6663,18 +7096,25 @@ export class Runtime extends Service implements SourceHost {
             })
             return
         }
-        if (shouldDeliverReportAsText({
-          channelKind: channel.address.kind,
-          reportBody,
-          artifactCount: reportArtifacts.length,
-        })) {
-            const textIntentId = key('text-delivery', ticket.id, report?.at ?? '', String(report?.revision ?? ''))
-            this.outbox.send({
-                id: textIntentId, channel, text: reportBody, kind: 'notice', ticketId: ticket.id,
-                ...(assignment === undefined ? {} : { execution: { ticketId: ticket.id, assignmentId: assignment.id, ownerEpoch: ticket.assignments.length } })
-            })
-            this.store.set(`myfish:text-delivery:${ticket.id}`, { intentId: textIntentId, at: report?.at ?? new Date().toISOString() })
-            this.traceRouter('task-text-delivery', { ticketId: ticket.id, intentId: textIntentId, chars: reportBody.length })
+        // #48 D7: a short result (≤ SHORT_TASK_TEXT_MAX, no attachment) is never sealed as a file and never gets a file
+        // approval. It runs through the controlled `result_delivery` callback: Brain → Dialogue relays the text in
+        // 1–3 private / 1–2 group bubbles (a private task result to the owner's private chat, an ordinary group result in
+        // its own group). A private ticket result and every long document/attachment still go only to the owner's DM.
+        // It is checked BEFORE the status-only guard so a summary-only ready report (whose ledger fallback manifest is
+        // `status_only`) still delivers its short text instead of silently vanishing.
+        if (shortResult && report !== undefined) {
+            // Any other short result (e.g. a group channel in a repository deployment) has no Brain role to relay it;
+            // the marker inside `deliverShortResult` still suppresses the file notice, so it ends as a clean text send
+            // rather than an approval.
+            this.deliverShortResult(ticket, channel, origin, assignment, report, deliveryText)
+            return
+        }
+        // #48 D8: a `status_only` placeholder manifest (a ledger-status fallback or a report document of kind status_only)
+        // is never delivered as a file or a file-approval card; it stays an internal ledger/console record and no
+        // `myfish.file.upload` approval is ever minted for it.
+        const manifestOrigin = this.store.get(KV.artifacts.manifest(info.manifestId))?.origin.kind
+        if (report?.document?.kind === 'status_only' || manifestOrigin === 'ledger_status') {
+            this.traceRouter('status-only-no-file-approval', { ticketId: ticket.id, manifestId: info.manifestId })
             return
         }
         const intentId = key('artifact-delivery', this.artifactDeliveryKey(ticket, info.manifestRevision, info.packageSha256))
@@ -6685,8 +7125,11 @@ export class Runtime extends Service implements SourceHost {
             this.traceRouter('file-approval-not-issued', { ticketId: ticket.id, intentId, code: 'B5_FILE_SUPPLEMENT_M34_CONFLICT' })
             return
         }
-        const m34Bound = !b5FilesOnly && this.m34BindArtifact(intentId, info, channel)
-        if (!b5FilesOnly && (m34Bound || m34PermitActive(this.store))) {
+        // #48 D10: the QQ private file capability gate runs before ANY file path (including a live M34 permit); an M34
+        // batch that needs the file therefore also requires the owner to enable QQ file upload in the console first.
+        const fileCapabilityOn = this.qqFileCapabilityEnabled()
+        const m34Bound = !b5FilesOnly && fileCapabilityOn && this.m34BindArtifact(intentId, info, channel)
+        if (!b5FilesOnly && fileCapabilityOn && (m34Bound || m34PermitActive(this.store))) {
             this.outbox.send({
                 id: intentId, channel, text: '', kind: 'notice', ticketId: ticket.id,
                 ...(assignment !== undefined ? { execution: { ticketId: ticket.id, assignmentId: assignment.id, ownerEpoch: ticket.assignments.length } } : {}),
@@ -6698,7 +7141,181 @@ export class Runtime extends Service implements SourceHost {
             if (!m34Bound) this.enqueueTaskNotice(ticket, channel, info.filename, intentId)
             return
         }
+        // #48 D10: a long document (> SHORT_TASK_TEXT_MAX) or workspace attachment to the owner's DM is gated on the
+        // QQ private file capability. When it is not enabled/verified, no "待批准" card is sent; Brain → Dialogue gets a
+        // summary plus the explicit "sealed in the console, enable QQ file upload first" guidance instead.
+        if (!fileCapabilityOn) {
+            this.traceRouter('file-approval-gated', { ticketId: ticket.id, intentId, code: 'FILE_CAPABILITY_NOT_ENABLED' })
+            this.enqueueGatedFileNotice(ticket, channel, origin, assignment, deliveryText)
+            return
+        }
         this.requestArtifactFileApproval(ticket, channel, info, intentId)
+    }
+    /**
+     * #48 D7: the controlled `result_delivery` callback (Brain → Dialogue). A short result text is handed to Brain, which
+     * confirms with `brain_progress_notify`, and Dialogue relays it naturally (1–3 private / 1–2 group bubbles). The
+     * target is the ticket's private task channel when it has one (a private/group task result goes to the owner's DM),
+     * or the origin conversation for an ordinary group ticket with no private mapping.
+     */
+    private enqueueResultDelivery(ticket: Ticket, channel: ChannelRef, origin: Trigger | undefined, assignment: Ticket['assignments'][number] | undefined,
+        text: string): void {
+        if (origin === undefined) return
+        const audience: 'group' | 'private' = channel.address.kind === 'private' ? 'private' : 'group'
+        const logical = `brain:${audience}:${channel.thread}`
+        const eventId = `result:${ticket.id}:${String(assignment?.report?.revision ?? assignment?.report?.at ?? '')}`
+        const key = KV.router.brainWake(eventId)
+        if (this.store.get(key) !== undefined) return
+        const callback: BrainCallback = {
+            eventId, ticketId: ticket.id, ...(assignment === undefined ? {} : { assignmentId: assignment.id }), state: 'result',
+            summary: '任务结果已产出，等待交付', channel, resultDeliveryText: text,
+        }
+        const queued = this.immediateQueues.enqueue('brain', logical, { id: eventId, at: Date.now() })
+        if (!queued.accepted) {
+            this.traceRouter('result-delivery-queue-refused', { logical, eventId, ticketId: ticket.id, code: queued.code ?? 'unknown' })
+            return
+        }
+        this.store.set(key, { schema_version: 1, at: new Date().toISOString(), kind: 'report' })
+        const job: BrainJob = {
+            trigger: origin, triggers: Object.freeze([origin]), scope: this.roleScope({ ...origin, channel }), logicalSessionId: logical,
+            decided: false, terminal: false, decisionResults: new Map(), generation: this.sessionGeneration(logical), control: false, callback,
+        }
+        this.roleScopes.set(logical, job.scope)
+        this.traceRouter('brain-callback-enqueued', { logical, eventId, ticketId: ticket.id, result: true })
+        this.schedule(`brain:${logical}`, async () => {
+            const batch = this.immediateQueues.next('brain', logical)
+            try {
+                await this.brainTurn(job)
+            } catch (error) {
+                if (job.callback?.consumed !== true) this.enqueueResultDeliveryFallback(job, callback, origin)
+                throw error
+            } finally {
+                if (batch !== undefined) this.immediateQueues.complete('brain', logical, batch.batchId)
+            }
+        })
+    }
+    /** #48 D7: Brain failed before consuming a result_delivery callback — relay the short text directly to Dialogue. */
+    private enqueueResultDeliveryFallback(job: BrainJob, callback: BrainCallback, origin: Trigger): void {
+        if (callback.consumed === true || callback.resultDeliveryText === undefined) return
+        callback.consumed = true
+        this.enqueueResultDeliveryDialogue(job, callback, callback.resultDeliveryText, true)
+    }
+    /** #48 D7: enqueue the Dialogue `result_delivery` turn carrying the short result text (1–3 private / 1–2 group bubbles). */
+    private enqueueResultDeliveryDialogue(job: BrainJob, callback: BrainCallback, text: string, fallback: boolean): void {
+        try {
+            const audience: 'group' | 'private' = callback.channel.address.kind === 'private' ? 'private' : 'group'
+            const logical = `dialogue:${audience}:${callback.channel.thread}`
+            const receiptId = `result-delivery:${callback.eventId}`
+            const notifyKey = KV.router.brainNotify(callback.eventId)
+            if (this.store.get(notifyKey) !== undefined) return
+            const queued = this.immediateQueues.enqueue('dialogue', logical, { id: receiptId, at: Date.now() })
+            if (!queued.accepted) {
+                this.traceRouter('result-delivery-queue-refused', { logical, eventId: callback.eventId, code: queued.code ?? 'unknown' })
+                return
+            }
+            this.store.set(notifyKey, { schema_version: 1, at: new Date().toISOString(), kind: 'notify', receipt_id: receiptId })
+            const safeText = sanitizeProgressText(text, 1000)
+            const payload = {
+                kind: 'result_delivery', ticket_id: callback.ticketId,
+                result_text: safeText,
+                ...(callback.title === undefined ? {} : { title: sanitizeProgressText(callback.title, 120) }),
+            }
+            const prompt = `${RESULT_DELIVERY_INSTRUCTION}${audience === 'group' ? '群聊结果限制 1–2 条短气泡。' : '私聊结果限制 1–3 条短气泡。'} 可以保留关键数据与来源链接。\n${JSON.stringify(payload)}`
+            // R1 §7.2: a ticket-bound Outbox intent must cite its trusted Assignment ref; the Outbox refuses a
+            // ticketId-only intent at submit. A result delivery is bound to the reporting ticket, so cite it here.
+            const ticket = this.store.tickets.get(callback.ticketId)
+            const execution = ticket === undefined ? undefined : executionRefOf(ticket)
+            const dialogueJob: DialogueJob = {
+                trigger: job.trigger, logicalSessionId: logical, scope: job.scope, audience,
+                generation: this.sessionGeneration(logical), prompt, receiptId, kind: 'reply',
+                channel: callback.channel,
+                ...(execution === undefined ? {} : { ticketId: callback.ticketId, execution }),
+                // D7: if the Dialogue turn fails or ends empty, the fallback bubble is the faithful result text itself
+                // (never a generic "could not reply" line that would drop the result the user asked for).
+                fallbackText: safeText,
+                resultDelivery: { ticketId: callback.ticketId, text: safeText, audience,
+                    ...(callback.title === undefined ? {} : { title: callback.title }) },
+            }
+            this.roleScopes.set(logical, job.scope)
+            this.schedule(`dialogue:${logical}`, async () => {
+                const batch = this.immediateQueues.next('dialogue', logical)
+                try { await this.dialogueTurn(dialogueJob) } finally { if (batch !== undefined) this.immediateQueues.complete('dialogue', logical, batch.batchId) }
+            })
+            this.traceRouter(fallback ? 'result-delivery-fallback' : 'result-delivery', { logicalSessionId: job.logicalSessionId, eventId: callback.eventId, receiptId })
+        } catch (error) {
+            this.traceRouter('result-delivery-failed', { logicalSessionId: job.logicalSessionId, eventId: callback.eventId, error: String(error) })
+        }
+    }
+    /** #48 D10: file-capability-gated long document/attachment — Brain → Dialogue sends a summary + enable-upload guidance. */
+    private enqueueGatedFileNotice(ticket: Ticket, channel: ChannelRef, origin: Trigger | undefined,
+        assignment: Ticket['assignments'][number] | undefined, deliveryText: string): void {
+        if (origin === undefined) return
+        const audience: 'group' | 'private' = channel.address.kind === 'private' ? 'private' : 'group'
+        const logical = `brain:${audience}:${channel.thread}`
+        const eventId = `file-gated:${ticket.id}:${String(assignment?.report?.revision ?? assignment?.report?.at ?? '')}`
+        const key = KV.router.brainWake(eventId)
+        if (this.store.get(key) !== undefined) return
+        const summary = sanitizeProgressText(deliveryText, 300)
+        const callback: BrainCallback = {
+            eventId, ticketId: ticket.id, ...(assignment === undefined ? {} : { assignmentId: assignment.id }), state: 'gated',
+            summary: summary !== '' ? summary : '完整文档或附件已封存在控制台。', channel, gatedFile: true, title: ticket.title,
+        }
+        const queued = this.immediateQueues.enqueue('brain', logical, { id: eventId, at: Date.now() })
+        if (!queued.accepted) return
+        this.store.set(key, { schema_version: 1, at: new Date().toISOString(), kind: 'report' })
+        this.store.set(`myfish:file-gated:${ticket.id}`, { eventId, at: new Date().toISOString() })
+        const job: BrainJob = {
+            trigger: origin, triggers: Object.freeze([origin]), scope: this.roleScope({ ...origin, channel }), logicalSessionId: logical,
+            decided: false, terminal: false, decisionResults: new Map(), generation: this.sessionGeneration(logical), control: false, callback,
+        }
+        this.roleScopes.set(logical, job.scope)
+        this.traceRouter('brain-callback-enqueued', { logical, eventId, ticketId: ticket.id, gated: true })
+        this.schedule(`brain:${logical}`, async () => {
+            const batch = this.immediateQueues.next('brain', logical)
+            try {
+                await this.brainTurn(job)
+            } catch (error) {
+                if (job.callback?.consumed !== true) this.enqueueBrainProgressNotice(job, undefined, undefined, true, 'brain-callback-fallback')
+                throw error
+            } finally {
+                if (batch !== undefined) this.immediateQueues.complete('brain', logical, batch.batchId)
+            }
+        })
+    }
+    /**
+     * #48 D10: an approved file intent was refused by the Outbox gate or settled failed/unknown. Send the owner's private
+     * chat a redacted failure receipt (never the group, never the raw error/path/key).
+     */
+    private onArtifactDeliveryFailed(info: { intentId: string; ticketId?: string; reason: string; mayHaveSubmitted: boolean }): void {
+        try {
+            const reason = String(info.reason ?? '').replace(/[^A-Z0-9_]/g, '').slice(0, 48) || 'DELIVERY_FAILED'
+            const ticket = info.ticketId === undefined ? undefined : this.store.tickets.get(info.ticketId)
+            if (ticket === undefined) return
+            const origin = this.store.triggers.get(ticket.origin.triggerId)
+            const channel = ticket.taskChannel ?? origin?.channel
+            if (origin === undefined || channel === undefined || channel.address.kind !== 'private' || channel.source !== QQ_SOURCE) return
+            const audience: 'private' = 'private'
+            const logical = `dialogue:${audience}:${channel.thread}`
+            const receiptId = key('artifact-delivery-failed', info.intentId, reason)
+            if (this.store.receipts.get(receiptId) !== undefined) return
+            const notifyKey = `myfish:artifact-failed-notice:${receiptId}`
+            if (this.store.get(notifyKey) !== undefined) return
+            const queued = this.immediateQueues.enqueue('dialogue', logical, { id: receiptId, at: Date.now() })
+            if (!queued.accepted) return
+            this.store.set(notifyKey, { schema_version: 1, at: new Date().toISOString(), receipt_id: receiptId })
+            const prompt = `${BRAIN_DELIVERY_FAILED_FALLBACK} 请用一条自然的短句把它告诉主人（脱敏原因代码：${reason}）。不要输出原始错误、路径或密钥。`
+            const dialogueJob: DialogueJob = {
+                trigger: origin, logicalSessionId: logical, scope: this.roleScope({ ...origin, channel }), audience,
+                generation: this.sessionGeneration(logical), prompt, receiptId, kind: 'notice', channel, fallbackText: BRAIN_DELIVERY_FAILED_FALLBACK,
+            }
+            this.roleScopes.set(logical, dialogueJob.scope)
+            this.schedule(`dialogue:${logical}`, async () => {
+                const batch = this.immediateQueues.next('dialogue', logical)
+                try { await this.dialogueTurn(dialogueJob) } finally { if (batch !== undefined) this.immediateQueues.complete('dialogue', logical, batch.batchId) }
+            })
+            this.traceRouter('artifact-delivery-failed-notice', { ticketId: ticket.id, intentId: info.intentId, reason })
+        } catch (error) {
+            this.traceRouter('artifact-delivery-failed-notice-error', { intentId: info.intentId, error: String(error) })
+        }
     }
     /**
      * R4/R5: show the sealed package metadata in a deterministic owner-private control notice, then wait for the exact
@@ -6708,12 +7325,23 @@ export class Runtime extends Service implements SourceHost {
     private requestArtifactFileApproval(ticket: Ticket, channel: ChannelRef, info: {
         ticketId: string; manifestId: string; manifestRevision: number; filename: string; bytes: number; packageSha256: string
     }, intentId: string): void {
+        // #48 D10: the QQ private file capability must still be enabled/verified immediately before the pending card is issued.
+        if (!this.qqFileCapabilityEnabled()) {
+            this.traceRouter('file-approval-gated', { ticketId: ticket.id, intentId, code: 'FILE_CAPABILITY_NOT_ENABLED' })
+            return
+        }
         const ownerId = this.managementOwnerId()
         const policy = this.channelPolicySource?.()
         const execution = executionRefOf(ticket)
         const manifest = this.store.get(KV.artifacts.manifest(info.manifestId))
         const publication = this.store.get(KV.artifacts.publication(info.manifestId))
         const pkg = this.store.get(KV.artifacts.package(info.manifestId))
+        // #48 D9: the regular path allows the 5 MiB inline cap and `.md`/`.zip` packages; the isolated B5 supplement keeps
+        // its original 64 KiB Markdown-only bound.
+        const b5FilesOnly = this.machine.requireB5FileSupplement === true || hasB5FileSupplementMarker(this.store)
+        const maxBytes = b5FilesOnly ? MYFISH_FILE_MAX_BYTES : MYFISH_FILE_REGULAR_MAX_BYTES
+        const extensionAllowed = pkg !== undefined && (pkg.filename.toLowerCase().endsWith('.md')
+            || (!b5FilesOnly && pkg.filename.toLowerCase().endsWith('.zip')))
         if (ownerId === '' || !this.channelPolicyHealthy || policy === undefined || !policy.owner_ids.includes(ownerId)
             || channel.source !== 'qq' || channel.address.kind !== 'private' || channel.thread !== ownerId
             || channel.address.conversation_id !== ownerId || execution === undefined || myFishFileOriginScopeCode(this.store, ticket.id, policy) !== undefined
@@ -6722,7 +7350,8 @@ export class Runtime extends Service implements SourceHost {
             || myFishFileManifestExecutionCode(this.store, manifest, execution) !== undefined
             || manifest.manifest_sha256 === '' || (manifest.audience !== 'owner_private' && manifest.audience !== 'task_private')
             || pkg.package_artifact_id !== key('artifact-package', info.manifestId) || pkg.bytes !== info.bytes || pkg.sha256 !== info.packageSha256
-            || pkg.filename !== info.filename || pkg.bytes <= 0 || pkg.bytes > MYFISH_FILE_MAX_BYTES || !pkg.filename.toLowerCase().endsWith('.md')) {
+            || pkg.filename !== info.filename || pkg.bytes <= 0 || pkg.bytes > maxBytes
+            || !extensionAllowed) {
             this.traceRouter('file-approval-not-issued', { ticketId: ticket.id, intentId, code: 'FILE_APPROVAL_PRECONDITION_FAILED' })
             return
         }
@@ -6735,6 +7364,7 @@ export class Runtime extends Service implements SourceHost {
         this.store.atomic(() => {
             const issued = requestMyFishFileApproval(this.approvals, {
                 ticketId: ticket.id, execution, recipient: ownerId, manifestDigest: manifest.manifest_sha256, fileDelivery,
+                ...(b5FilesOnly ? { b5Strict: true } : {}),
             })
             if (!issued.ok) {
                 this.traceRouter('file-approval-not-issued', { ticketId: ticket.id, intentId, code: issued.code })
@@ -6800,6 +7430,8 @@ export class Runtime extends Service implements SourceHost {
             deliveryState: this.outbox.inspectAttempt(intentId)?.state ?? 'none' as const, file: filename, nextAction: 'none'
         }
         if (channel.address.kind === 'private') this.privateThreadOwners.set(channel.thread, origin.actor.id)
+        // #48 D10: suppress the second terminal notice once a file-capability-gated summary was already sent for this ticket.
+        if (this.store.get(`myfish:file-gated:${ticket.id}`) !== undefined) return
         const job: DialogueJob = {
             trigger: origin, logicalSessionId: logical, scope: `qq:${audience}:${channel.thread}`, audience,
             purpose: 'task_notice', generation: this.sessionGeneration(logical),

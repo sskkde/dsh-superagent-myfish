@@ -69,6 +69,30 @@ export const RuleSchema = z.object({ id: RuleIdSchema, name: z.string().trim().m
 export type Rule = z.infer<typeof RuleSchema>
 export const RoleModelSchema = z.object({ provider: z.string().trim().min(1), model: z.string().trim().min(1), reasoningEffort: z.string().trim().min(1).optional() }).strict()
 export type RoleModel = z.infer<typeof RoleModelSchema>
+/** #46 D1: runtime overrides for the Brain and Dialogue roles (`null` inherits the deployment YAML, then the DSH default). Worker and Eval keep using executor.model and eval.model. */
+export const RoleModelsConfigSchema = z.object({
+  brain: RoleModelSchema.nullable().default(null),
+  dialogue: RoleModelSchema.nullable().default(null),
+}).strict()
+export type RoleModelsConfig = z.infer<typeof RoleModelsConfigSchema>
+/** #46 D1: the only credential reference the runtime settings may hold — an environment variable name, never the secret value. */
+export const JEV_API_KEY_ENV_PATTERN = /^[A-Z][A-Z0-9_]{1,63}$/
+/**
+ * #46 D1: runtime Jev override block. Every field is nullable so `null` inherits the deployment YAML value (and an
+ * empty string clears the inherited endpoint/model/apiKeyEnv); the block carries only an environment variable name
+ * (`apiKeyEnv`), never an API key value.
+ */
+export const JevSettingsSchema = z.object({
+  enabled: z.boolean().nullable().default(null),
+  provider: z.enum(['neohorse', 'openai-chat']).nullable().default(null),
+  mode: z.enum(['off', 'shadow', 'bypass']).nullable().default(null),
+  endpoint: z.string().max(2048).nullable().default(null),
+  model: z.string().max(256).nullable().default(null),
+  apiKeyEnv: z.string().nullable().default(null).refine(value => value === null || value === '' || JEV_API_KEY_ENV_PATTERN.test(value), 'apiKeyEnv must be an environment variable name'),
+  deadlineMs: z.number().int().min(1).max(60000).nullable().default(null),
+  bypassMinConfidence: z.number().min(0).max(1).nullable().default(null),
+}).strict()
+export type JevSettings = z.infer<typeof JevSettingsSchema>
 
 export const AllowedSchema = z.object({ id: z.string().trim().min(1).max(200), name: z.string().trim().max(100).optional() }).strict()
 const Weak = z.enum(['inferred', 'ignore'])
@@ -183,9 +207,11 @@ export const SettingsSchema = z.object({
   executor: ExecutorConfigSchema.default(() => ExecutorConfigSchema.parse({})),
   delivery: DeliveryLimitsSchema.default(() => DeliveryLimitsSchema.parse({})),
   dialogue: DialogueConfigSchema.default(() => DialogueConfigSchema.parse({})),
+  models: RoleModelsConfigSchema.default(() => RoleModelsConfigSchema.parse({})),
+  jev: JevSettingsSchema.default(() => JevSettingsSchema.parse({})),
 }).strict()
 export type Settings = z.infer<typeof SettingsSchema>
-export type SettingsBlock = 'policy' | 'eval' | 'executor' | 'dialogue' | `source:${string}`
+export type SettingsBlock = 'policy' | 'eval' | 'executor' | 'dialogue' | 'models' | 'jev' | `source:${string}`
 export type SettingsSave = SettingsBlock | 'pause'
 export type SettingsOrigin = 'panel' | 'tool' | 'sync' | 'system'
 

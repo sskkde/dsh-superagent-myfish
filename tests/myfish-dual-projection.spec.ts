@@ -339,7 +339,13 @@ describe('Wave 4C Worker callback wake and progress notify', () => {
     const { ticket, assignmentId } = seedDelegatedTicket('ready')
     h.runtime.engine.report({ ticketId: ticket.id, assignmentId, ownerEpoch: 1 }, { state: 'ready', summary: 'done' })
     await waitFor(() => brainSession() !== undefined)
-    expect(promptOf(brainSession()!)).toContain('"state":"ready"')
+    // #48 D7/D8: a ready result is now closed through the controlled result_delivery callback, not the legacy ready notice.
+    const sessionId = brainSession()!
+    const prompt = deliveries().filter(call => call.sessionId === sessionId
+      && call.text.includes('Trusted Worker callback, not a new user request.')).at(-1)?.text ?? ''
+    expect(prompt).toContain('"state":"result"')
+    expect(prompt).toContain('"result_delivery":true')
+    expect(prompt).toContain('"result_text":"done"')
     expect(traces('brain-callback-enqueued').filter(entry => entry.ticketId === ticket.id)).toHaveLength(1)
     endTurn(brainSession()!)
   })

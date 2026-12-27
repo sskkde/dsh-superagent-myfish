@@ -4,7 +4,7 @@ import { mkdtempSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { Store } from '../src/app/store.ts'
-import { createMyFishFileGate, MYFISH_FILE_ATTEMPT_LIMIT, requestMyFishFileApproval } from '../src/app/myfish-file-gate.ts'
+import { createMyFishFileGate, MYFISH_FILE_ATTEMPT_LIMIT, MYFISH_FILE_REGULAR_MAX_BYTES, requestMyFishFileApproval } from '../src/app/myfish-file-gate.ts'
 import { KV } from '../src/kv.ts'
 import { Approvals } from '../src/router/approval.ts'
 import type { ArtifactManifestV1 } from '../src/app/artifacts.ts'
@@ -95,18 +95,26 @@ describe('R4/R5 file gate', () => {
     store.close()
   })
 
-  it('refuses group targets, non-Markdown, oversize and pre-approval intents without charging a slot', () => {
+  it('refuses group targets, unsupported extensions, oversize and pre-approval intents without charging a slot', () => {
     const { store, approvals, gate } = rig()
     const good = approvedIntent(store, approvals, 2)
     expect(gate.verifyIntent(id(20), { ...good.receipt, channel: { ...good.receipt.channel, address: { conversation_id: OWNER, kind: 'group' } } }))
       .toEqual({ ok: false, code: 'FILE_TARGET_NOT_PRIVATE' })
-    expect(gate.verifyIntent(good.intentId, { ...good.receipt, artifact: { ...good.receipt.artifact, filename: 'task.zip' } }))
+    expect(gate.verifyIntent(good.intentId, { ...good.receipt, artifact: { ...good.receipt.artifact, filename: 'task.txt' } }))
       .toEqual({ ok: false, code: 'FILE_NOT_MARKDOWN' })
-    expect(gate.verifyIntent(good.intentId, { ...good.receipt, artifact: { ...good.receipt.artifact, bytes: 65_537 } }))
+    expect(gate.verifyIntent(good.intentId, { ...good.receipt, artifact: { ...good.receipt.artifact, bytes: MYFISH_FILE_REGULAR_MAX_BYTES + 1 } }))
       .toEqual({ ok: false, code: 'FILE_OVERSIZE' })
     const pending = approvedIntent(store, approvals, 3, { approved: false })
     expect(gate.verifyIntent(pending.intentId, pending.receipt)).toEqual({ ok: false, code: 'FILE_APPROVAL_REQUIRED' })
     expect(store.get('myfish.file-attempts')).toBeUndefined()
+    store.close()
+  })
+
+  it('accepts a regular .zip workspace package up to the 5 MiB inline cap and charges one slot', () => {
+    const { store, approvals, gate } = rig()
+    const zip = approvedIntent(store, approvals, 4, { bytes: 4 * 1024 * 1024, filename: 'task-4-r1.zip' })
+    expect(gate.verifyIntent(zip.intentId, zip.receipt)).toEqual({ ok: true })
+    expect(store.get('myfish.file-attempts')).toBe(1)
     store.close()
   })
 

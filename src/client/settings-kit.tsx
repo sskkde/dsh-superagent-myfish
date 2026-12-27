@@ -127,7 +127,10 @@ export function ConfigHistory({ blocks, versions, focus }: { blocks: string[]; v
   const [open, setOpen] = useState(!!focus)
   const [data, setData] = useState<HistoryView>()
   const [error, setError] = useState<string>()
-  const revisions = JSON.stringify([Object.values(settings.blocks).map(block => block.revision), sources.map(source => source.revision)])
+  const runtimeBlocks = settings.runtimeBlocks
+  const revisions = JSON.stringify([Object.values(settings.blocks).map(block => block.revision),
+    [runtimeBlocks?.models?.revision, runtimeBlocks?.jev?.revision, runtimeBlocks?.dialogue?.revision],
+    sources.map(source => source.revision)])
   useEffect(() => { if (open) call('GET policy/history').then(setData, failure => setError(errorText(failure))) }, [open, call, revisions])
   const listed = (block: string | undefined) => block ? blocks.some(item => item === block || (item.endsWith(':')
     && block.startsWith(item))) : blocks.includes('policy')

@@ -168,6 +168,11 @@ const settingsView = (): ApiResponse<'GET settings'> => ({
   blocks: { policy: { value: server.settings.policy, revision: server.revisions.policy ?? 0 },
     eval: { value: server.settings.eval, revision: server.revisions.eval ?? 0 },
     executor: { value: server.settings.executor, revision: server.revisions.executor ?? 0 } },
+  runtimeBlocks: {
+    dialogue: { value: server.settings.dialogue, revision: server.revisions.dialogue ?? 0 },
+    models: { value: server.settings.models, revision: server.revisions.models ?? 0 },
+    jev: { value: server.settings.jev, revision: server.revisions.jev ?? 0 },
+  },
   sources: sourceSettings(),
   environment: { root: '/srv/dsh-superagent/work', variables: [
     { owner: 'executor', enabled: true, variables: [{ key: 'DSH_SUPERAGENT_DIR', description: { zh: '工单的执行目录',
@@ -432,7 +437,11 @@ const ROUTES: { [K in keyof Api]: Route<K> } = {
   'PUT myfish/profile': { body: true, answer: () => refuse(500, 'Profile writes are not configured in this fixture') },
   'POST myfish/profile/retry-ov-sync': { answer: () => refuse(500, 'Profile sync is not configured in this fixture') },
   'POST myfish/profile/restart-onboarding': { answer: () => refuse(500, 'Profile onboarding is not configured in this fixture') },
+  'PUT settings/models': { body: true, answer: () => refuse(500, 'Models settings are not configured in this fixture') },
+  'PUT settings/jev': { body: true, answer: () => refuse(500, 'Jev settings are not configured in this fixture') },
   'GET console/qq': { answer: () => refuse(500, 'QQ console is not configured in this fixture') },
+  'POST console/qq/file-capability/probe': { answer: () => refuse(500, 'QQ file capability is not configured in this fixture') },
+  'PUT console/qq/file-capability': { body: true, answer: () => refuse(500, 'QQ file capability is not configured in this fixture') },
   'PUT console/qq/settings': { body: true, answer: () => refuse(500, 'QQ settings are not configured in this fixture') },
   'GET console/qq/napcat/qr': { answer: () => refuse(500, 'NapCat QR is not configured in this fixture') },
   'POST console/qq/napcat/relogin': { answer: () => refuse(500, 'NapCat relogin is not configured in this fixture') },

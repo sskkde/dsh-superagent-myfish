@@ -316,6 +316,11 @@ describe('B5 pin, trusted inbound and file arming', () => {
     expect(required.verifyIntent(intentId, receipt)).toEqual({ ok: false, code: 'FILE_SUPPLEMENT_NOT_BOUND' })
     const armed = createMyFishFileGate(store, { ownerId: () => OWNER, requireSupplement: true, supplement: fileGrantOf() })
     expect(armed.verifyIntent(intentId, receipt)).toEqual({ ok: false, code: 'FILE_APPROVAL_REQUIRED' })
+    // B5 strict keeps the original Markdown-only 64 KiB bound for the sealed file.
+    expect(armed.verifyIntent(intentId, { ...receipt, artifact: { ...receipt.artifact, filename: 'x.zip' } }))
+      .toEqual({ ok: false, code: 'FILE_NOT_MARKDOWN' })
+    expect(armed.verifyIntent(intentId, { ...receipt, artifact: { ...receipt.artifact, bytes: 65_537 } }))
+      .toEqual({ ok: false, code: 'FILE_OVERSIZE' })
     const drifted = createMyFishFileGate(store, { ownerId: () => OWNER, requireSupplement: true, supplement: fileGrantOf({ ticketId: 'other-ticket' }) })
     expect(drifted.verifyIntent(intentId, receipt)).toEqual({ ok: false, code: 'FILE_SUPPLEMENT_CONFIGURATION_CONFLICT' })
     store.close()

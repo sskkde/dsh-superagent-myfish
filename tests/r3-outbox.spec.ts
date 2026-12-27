@@ -206,7 +206,7 @@ describe('R3 RT15 the capability gate', () => {
       ['no capability', { capability: false }],
       ['oversize', { capability: { verified_max_file_bytes: 10 } }],
       ['wire cap', { capability: { verified_max_wire_bytes: 10 } }],
-      ['no local_path', { capability: { staging_modes: ['inline_base64'] } }],
+      ['no local_path', { capability: { staging_modes: ['shared_path'] } }],
     ]
     for (const [label, options] of cases) {
       const r = await rig(options)

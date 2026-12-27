@@ -1,6 +1,7 @@
 /** QQ channel page: bridge/NapCat health, QR login, and the non-secret high-frequency settings. */
 import { useEffect, useState } from 'react'
-import type { ConsoleNapcatReloginView, ConsoleQqInstalledView, ConsoleQqView } from './api.ts'
+import type { ConsoleNapcatReloginView, ConsoleQqFileCapability, ConsoleQqFileCapabilityProbeView, ConsoleQqInstalledView,
+  ConsoleQqView } from './api.ts'
 import { usePoll } from './api.ts'
 import { Button, Icon, Input, Switch, Tag } from './controls.tsx'
 import type { DshSuperagentKey } from './locales.ts'
@@ -171,6 +172,90 @@ function Degraded({ title, hint }: { title: string; hint: string }) {
   </section>
 }
 
+/** Format a byte limit for the file capability card; falls back to the raw number when unknown. */
+export function formatBytes(bytes: number | undefined): string {
+  if (bytes === undefined) return ''
+  if (bytes >= 1024 * 1024) return `${(bytes / (1024 * 1024)).toFixed(bytes % (1024 * 1024) === 0 ? 0 : 1)} MiB`
+  if (bytes >= 1024) return `${(bytes / 1024).toFixed(0)} KiB`
+  return `${bytes} B`
+}
+
+/** Normalize the redacted capability status: keep only known transfer modes and numeric limits (never a secret or path). */
+export function qqFileCapabilityView(value: ConsoleQqFileCapability | undefined): ConsoleQqFileCapability {
+  const modes = (value?.verifiedModes ?? []).filter(mode => mode === 'inline_base64' || mode === 'local_path')
+  return { enabled: value?.enabled === true, verifiedModes: modes, ...(value?.maxInlineBytes === undefined ? {} : { maxInlineBytes: value.maxInlineBytes }),
+    ...(value?.maxFileBytes === undefined ? {} : { maxFileBytes: value.maxFileBytes }),
+    ...(value?.verifiedAt === undefined ? {} : { verifiedAt: value.verifiedAt }) }
+}
+
+/** Whether a probe result reports at least one usable private-file transfer mode (inline_base64 or local_path). */
+export function qqFileProbeUsable(probe: ConsoleQqFileCapabilityProbeView | undefined): boolean {
+  return probe?.ok === true && probe.enabled === true
+    && probe.modes.some(mode => mode === 'inline_base64' || mode === 'local_path')
+}
+
+/**
+ * #48 D9: QQ private file upload capability card (owner private chat only, default off).
+ * Shows the redacted status, a probe button, verified transfer modes and byte limits, and an enable/disable toggle.
+ */
+export function QqFileCapabilityCard({ capability, onChanged }: {
+  capability: ConsoleQqFileCapability | undefined; onChanged: () => Promise<unknown>
+}) {
+  const { t, call, notify } = usePanel()
+  const [busy, setBusy] = useState(false)
+  const [probe, setProbe] = useState<ConsoleQqFileCapabilityProbeView>()
+  const status = qqFileCapabilityView(capability)
+  const probeNow = async () => {
+    setBusy(true)
+    try {
+      const result = await call('POST console/qq/file-capability/probe')
+      setProbe(result)
+      if (result.ok) notify(t('qq.fileProbeOk'))
+      else notify(t('qq.fileProbeFailed', { code: result.code ?? 'unknown' }))
+      await onChanged()
+    } catch (failure) { notify(errorText(failure)) } finally { setBusy(false) }
+  }
+  const toggle = async (enabled: boolean) => {
+    setBusy(true)
+    try {
+      const result = await call('PUT console/qq/file-capability', { body: { enabled } })
+      const done = enabled ? result.enabled === true : result.enabled !== true
+      if (done) notify(t(result.enabled ? 'qq.fileEnabledDone' : 'qq.fileDisabledDone'))
+      else notify(t('qq.fileProbeFailed', { code: result.warning ?? 'unknown' }))
+      await onChanged()
+    } catch (failure) { notify(errorText(failure)) } finally { setBusy(false) }
+  }
+  const modes = status.verifiedModes
+  return <Section title={t('qq.fileCapability')} hint={t('qq.fileCapabilityHint')}
+    badge={<Tag tone={status.enabled ? 'success' : 'neutral'}>{status.enabled ? t('qq.fileEnabled') : t('qq.fileDisabled')}</Tag>}>
+    <div className="dt-row-meta">
+      <span>{t('qq.fileModes')}: {modes.length
+        ? modes.map(mode => t(`qq.fileMode.${mode}` as DshSuperagentKey)).join(t('listSeparator')) : t('qq.fileNoModes')}</span>
+    </div>
+    {(status.maxInlineBytes !== undefined || status.maxFileBytes !== undefined) && <div className="dt-row-meta">
+      <span>{t('qq.fileLimits')}: {status.maxInlineBytes !== undefined && t('qq.fileMaxInline', { bytes: formatBytes(status.maxInlineBytes) })}
+        {status.maxInlineBytes !== undefined && status.maxFileBytes !== undefined ? ' · ' : ''}
+        {status.maxFileBytes !== undefined && t('qq.fileMaxFile', { bytes: formatBytes(status.maxFileBytes) })}</span>
+    </div>}
+    {status.verifiedAt && <Hint>{t('qq.fileVerifiedAt', { at: when(status.verifiedAt, t('lang')) })}</Hint>}
+    {probe && <div className="dt-row-meta">
+      <span>{t('qq.fileProbeConnected', { value: probe.connected ? t('yes') : t('no') })}</span>
+      <span>{t('qq.fileProbeModes', { modes: probe.modes.length
+        ? probe.modes.map(mode => t(`qq.fileMode.${mode}` as DshSuperagentKey)).join(t('listSeparator')) : t('qq.fileNoModes') })}</span>
+      {(probe.maxInlineBytes !== undefined || probe.maxFileBytes !== undefined) && <span>
+        {probe.maxInlineBytes !== undefined && t('qq.fileMaxInline', { bytes: formatBytes(probe.maxInlineBytes) })}
+        {probe.maxInlineBytes !== undefined && probe.maxFileBytes !== undefined ? ' · ' : ''}
+        {probe.maxFileBytes !== undefined && t('qq.fileMaxFile', { bytes: formatBytes(probe.maxFileBytes) })}</span>}
+    </div>}
+    <div className="dt-row-buttons">
+      <Button variant="outline" size="sm" icon={<Icon name="refresh" size={14} />} disabled={busy}
+        onClick={() => { void probeNow() }}>{t('qq.fileProbe')}</Button>
+      <Button variant={status.enabled ? 'ghost' : 'primary'} size="sm" disabled={busy}
+        onClick={() => { void toggle(!status.enabled) }}>{status.enabled ? t('qq.fileDisable') : t('qq.fileEnable')}</Button>
+    </div>
+  </Section>
+}
+
 function QqQrCard() {
   const { t, call, notify } = usePanel()
   const [busy, setBusy] = useState(false)
@@ -280,6 +365,7 @@ function QqSettingsCard({ view, onChanged }: { view: ConsoleQqInstalledView; onC
 export function QqPage() {
   const { t, call } = usePanel()
   const { data, error, reload } = usePoll(() => call('GET console/qq'), [call])
+  const { data: settingsData, reload: reloadSettings } = usePoll(() => call('GET settings'), [call], 15000)
   if (!data) return <LoadState error={error} loading />
   if (!data.installed) return <div className="dt-form"><Degraded title={t('qq.title')} hint={t('qq.degradedHint')} /></div>
   const view = data as ConsoleQqInstalledView
@@ -304,6 +390,8 @@ export function QqPage() {
           port: String(view.napcat.port) })}</span>}</div>
     </Section>
     <QqQrCard />
+    <QqFileCapabilityCard capability={settingsData?.qqFileCapability}
+      onChanged={async () => { await Promise.all([reload(), reloadSettings()]) }} />
     <QqSettingsCard view={view} onChanged={reload} />
     {view.patch.exists && <Hint>{t('qq.patch', { reason: view.patch.reason })}</Hint>}
   </div>

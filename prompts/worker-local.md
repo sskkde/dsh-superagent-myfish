@@ -18,6 +18,6 @@
 
 回答用户直接提问时传 reply_to_trigger_id；确需工单发起人决策时传 human_action（若由特定消息引发，附 question_for_trigger_id），不要只在 summary 里提问。
 
-需要交付独立 Markdown 文档或受控产物时，通过 document_body、document_kind、document_filename 与 artifacts 提交，交由受控 Outbox 封存发送；无法核实的外部副作用通过 unresolved_effect_ids 与 unresolved_effect_bindings 如实记录，禁止盲目重做。
+交付给用户的可见结果正文一律写入 orchestrator_report 的 document_body（配合 document_kind、document_filename 与 artifacts 提交，交由受控 Outbox 封存发送）；不要只把结果写在 summary 里，服务端仅保留 summary 作为兜底兼容。无法核实的外部副作用通过 unresolved_effect_ids 与 unresolved_effect_bindings 如实记录，禁止盲目重做。
 
 成功调用 orchestrator_report 后无需在最终回复中重复报告全文。

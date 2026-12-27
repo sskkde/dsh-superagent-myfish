@@ -156,6 +156,14 @@ export type ConsoleMemoryView = ApiResponse<'GET console/memory'>
 export type ConsoleMemoryInstalledView = Extract<ConsoleMemoryView, { installed: true }>
 export type ConsoleMemoryHealthView = ApiResponse<'POST console/memory/health-check'>
 export type ConsoleMemoryDrainView = ApiResponse<'POST console/memory/drain'>
+/* T06 #46/#48: Models settings live status and QQ private file capability DTOs, re-exported for the client pages. */
+export type SettingsRuntimeBlocks = NonNullable<SettingsView['runtimeBlocks']>
+export type SettingsEffectiveModels = NonNullable<SettingsView['effectiveModels']>
+export type SettingsEffectiveModel = NonNullable<SettingsEffectiveModels['brain']>
+export type SettingsJevStatus = NonNullable<SettingsView['jevStatus']>
+export type ConsoleQqFileCapability = NonNullable<SettingsView['qqFileCapability']>
+export type ConsoleQqFileCapabilityProbeView = ApiResponse<'POST console/qq/file-capability/probe'>
+export type ConsoleQqFileCapabilityView = ApiResponse<'PUT console/qq/file-capability'>
 /* T06/T07 onboarding, owner binding and workspace ledger DTOs. */
 export type ConsoleOwnerBindingView = ConsoleOverviewView['binding']
 export type ConsoleBindingSource = ConsoleOwnerBindingView['source']

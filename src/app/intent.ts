@@ -62,11 +62,58 @@ export function adjustBrainDecision(input: BrainIntentInput): BrainIntentResult 
   return { kind: input.kind }
 }
 
-/** A short task result that should be delivered as text, not as a file (owner decision: short tasks reply in text). */
-export const SHORT_TASK_TEXT_MAX = 400
+/**
+ * #48 D7: a short task result that should be delivered as text, not as a file (owner decision: short tasks reply in text).
+ * Results of at most 1000 characters are relayed by Brain → Dialogue as natural text instead of a sealed file approval.
+ */
+export const SHORT_TASK_TEXT_MAX = 1000
 export function isShortTaskResult(body: string): boolean {
   const value = body.trim()
   return value.length > 0 && value.length <= SHORT_TASK_TEXT_MAX
+}
+
+/** The report fields `resolveReportDeliveryText` reads: the result `document.body` (preferred) and `summary` (fallback). */
+export interface ReportDeliveryInput {
+  readonly summary?: string | null
+  readonly document?: { readonly kind?: string; readonly body?: string | null } | null
+}
+
+/**
+ * #48 D7: resolve the user-visible text of a worker report. The submitted `document.body` is preferred; when it is
+ * missing or blank (or the report is `status_only`), the `summary` is the fallback. Returns the trimmed text, or an
+ * empty string when the report carries neither.
+ */
+export function resolveReportDeliveryText(report: ReportDeliveryInput | null | undefined): string {
+  if (report === null || report === undefined) return ''
+  const body = typeof report.document?.body === 'string' ? report.document.body.trim() : ''
+  if (body !== '') return body
+  return typeof report.summary === 'string' ? report.summary.trim() : ''
+}
+
+/** #47 D6: the fixed, de-identified failure categories shown to the owner; never the raw error text. */
+export const WORKER_FAILURE_CATEGORIES = ['模型鉴权未配置', '模型请求超时', '上游限流或服务不可用', '执行异常'] as const
+export type WorkerFailureCategory = (typeof WORKER_FAILURE_CATEGORIES)[number]
+
+/**
+ * #47 D6: classify a raw worker failure summary into one fixed, de-identified category. The raw summary may contain
+ * stack traces, API keys, environment values, endpoint URLs or absolute paths; none of them is ever echoed back.
+ */
+export function classifyWorkerFailure(summary: unknown): WorkerFailureCategory {
+  const text = typeof summary === 'string' ? summary : summary === null || summary === undefined ? '' : String(summary)
+  const value = text.toLowerCase()
+  // Model authentication / missing credentials (401/403, invalid or absent API key, auth errors).
+  if (/\b401\b|\b403\b|unauthori[sz]ed|forbidden|authentication|invalid[_ -]?api[_ -]?key|api[_ -]?key|no auth|missing (auth|key|token|credential)|credential|auth(entication)? (failed|error|required)/i.test(value)) {
+    return '模型鉴权未配置'
+  }
+  // Timeouts and aborted requests.
+  if (/\btimeout\b|timed? ?out|etimedout|deadline exceeded|abort(ed|error)?\b|time limit/i.test(value)) {
+    return '模型请求超时'
+  }
+  // Upstream rate limits, unavailable services and network failures.
+  if (/\b429\b|\b502\b|\b503\b|\b504\b|rate[_ -]?limit|too many requests|service unavailable|unavailable|overloaded|econnreset|econnrefused|enotfound|network|fetch failed|upstream|bad gateway|gateway timeout|http 5\d\d/i.test(value)) {
+    return '上游限流或服务不可用'
+  }
+  return '执行异常'
 }
 
 /**

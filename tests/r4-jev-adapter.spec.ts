@@ -155,6 +155,22 @@ describe('R4 Jev adapter: deadline, abort, late response, transport error', () =
     expect(adapter.auditTrail()[0]!.outcome).toBe('JEV_DEADLINE_EXCEEDED')
   })
 
+  it('reads a function deadline on every classify so a saved config change applies to the next request', async () => {
+    let deadlineMs = 25
+    const fixedNow = 1_700_000_000_000
+    const { transport, calls } = recordingTransport((wire: JevRequest) => routeResponse(wire))
+    const adapter = createJevAdapter({ transport, enabled: () => true, questionRevision: 'q1', policyEpoch: () => 1,
+      deadlineMs: () => deadlineMs, now: () => fixedNow })
+    const request = fields('route', '热更新超时') as never as ReturnType<typeof jevRequestFields>
+    expect((await adapter.classify(request as never, controller())).ok).toBe(true)
+    deadlineMs = 4_000
+    expect((await adapter.classify(request as never, controller())).ok).toBe(true)
+    expect(calls.map(call => call.request.deadline_at)).toEqual([
+      new Date(fixedNow + 25).toISOString(),
+      new Date(fixedNow + 4_000).toISOString(),
+    ])
+  })
+
   it('discards the response when the caller aborts the turn', async () => {
     const ac = new AbortController()
     const { transport } = recordingTransport(routeResponse({} as never))

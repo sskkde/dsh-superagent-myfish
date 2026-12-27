@@ -28,7 +28,8 @@ export interface JevAdapterOptions {
   questionRevision: string
   /** The Router's current policy epoch, read per call and bound into every request. */
   policyEpoch: () => number
-  deadlineMs?: number
+  /** The shared turn deadline; a function is read per classify so a saved config takes effect on the next request. */
+  deadlineMs?: number | (() => number)
   now?: () => number
 }
 
@@ -46,13 +47,16 @@ const PRIVACY_VERDICTS = ['allow_candidate', 'deny', 'unknown'] as const
 
 export function createJevAdapter(options: JevAdapterOptions): JevSignalPort & { readonly auditTrail: () => readonly JevAudit[] } {
   const now = options.now ?? (() => Date.now())
-  const deadlineMs = options.deadlineMs ?? JEV_DEADLINE_MS_DEFAULT
   const trail: JevAudit[] = []
   return {
     get enabled(): boolean { return options.enabled() },
     async classify(request, signal) {
       const startedAt = now()
       const startedIso = new Date(startedAt).toISOString()
+      // Read the deadline per classify: a runtime config save must change the next request without a restart.
+      const deadlineMs = typeof options.deadlineMs === 'function'
+        ? options.deadlineMs()
+        : options.deadlineMs ?? JEV_DEADLINE_MS_DEFAULT
       const enabled = options.enabled()
       const base = {
         request_id: request.request_id,
