@@ -352,7 +352,10 @@ describe('short-result natural delivery and status_only zero approval (D7/D8)', 
     await until(() => host.deliveries.mock.calls.some(([c]) => c.text.includes('本轮是任务结果交付')))
     const dialogueCall = host.deliveries.mock.calls.map(([c]) => c).find(c => c.text.includes('本轮是任务结果交付'))!
     expect(dialogueCall.text).toContain('私聊结果限制 1–3 条短气泡')
-    expect(traces(host, 'dialogue-turn-start').some(t => t.logicalSessionId === `dialogue:private:${OWNER}`)).toBe(true)
+    // The Dialogue role session is keyed by the logical session id; the group-origin task opened an owner-private one.
+    const dialogueKeys = host.runtime.roleSessions.keys()
+    expect(dialogueKeys.some(key => key.includes(`dialogue:private:${OWNER}`))).toBe(true)
+    expect(dialogueKeys.some(key => key.includes('dialogue:group:'))).toBe(false)
     expect(traces(host, 'dialogue-turn-start').some(t => String(t.logicalSessionId).startsWith('dialogue:group:'))).toBe(false)
   })
 })
