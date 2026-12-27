@@ -73,7 +73,7 @@ export const DIALOGUE_TEXT_MAX = 2000
  */
 export function executionStateProjection(ticket: Pick<Ticket, 'ended' | 'assignments' | 'attention'>): DialogueExecutionState {
   const outcome = ticket.ended?.outcome
-  if (outcome !== undefined) return outcome === 'stopped' || outcome === 'dropped' ? 'cancelled' : 'completed'
+  if (outcome !== undefined) return outcome === 'stopped' || outcome === 'dropped' ? 'cancelled' : outcome === 'failed' ? 'failed' : 'completed'
   const report = ticket.assignments.at(-1)?.report
   if (ticket.attention !== undefined || report?.state === 'blocked') return 'waiting_approval'
   if (report?.state === 'failed') return 'failed'
