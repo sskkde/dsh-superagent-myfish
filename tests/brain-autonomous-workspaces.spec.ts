@@ -410,7 +410,9 @@ describe('D10 audience-isolated ledger and cross-generation persistence', () => 
     const root = h.runtime.store.settings().executor.projectsRoot
     mkdirSync(join(root, 'group-app'))
     h.runtime.settings.registerManagedProject('group-app', join(root, 'group-app'), 'test')
-    const trigger = qqGroup('group-accept-card', '@bot 记录群项目进度')
+    // A group task goes to the owner's verified private channel, while the card itself keeps the group audience.
+    const trigger: Trigger = { ...qqGroup('group-accept-card', '@bot 记录群项目进度'),
+      privateChannel: { source: 'qq', thread: OWNER, address: { conversation_id: OWNER, kind: 'private' } } }
     const brain = await startBrain(h, trigger)
     expect(await runTool(h, brain, 'brain_decide', {
       trigger_id: trigger.id, kind: 'accept', title: '群项目', project: 'group-app',
