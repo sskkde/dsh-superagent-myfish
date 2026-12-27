@@ -128,7 +128,7 @@ describe('R2 product Runtime composition', () => {
     expect(h.createdOptions.get(role)?.agentOptions).toEqual({ provider: 'host-provider', model: 'host-model' })
   })
 
-  it('uses brainModel for Brain decisions and task rounds while Dialogue keeps the shared Eval route', async () => {
+  it('uses brainModel for Brain decisions and task rounds while Dialogue falls back to the DSH default', async () => {
     await h.stop()
     h = await startRuntime(undefined, { brainModel: { provider: 'brain-provider', model: 'brain-model', reasoningEffort: 'high' } })
     setRoleCore(h)
@@ -143,7 +143,7 @@ describe('R2 product Runtime composition', () => {
     expect(h.createdOptions.get(brain.agentSessionId)?.agentOptions)
       .toEqual({ provider: 'brain-provider', model: 'brain-model', reasoningEffort: 'high' })
     expect(h.createdOptions.get(dialogue.agentSessionId)?.agentOptions)
-      .toEqual({ provider: 'eval-provider', model: 'eval-model', reasoningEffort: 'low' })
+      .toEqual({ provider: 'host-provider', model: 'host-model' })
 
     const trigger = feishu('brain-task-route', '@bot do the approved task')
     h.runtime.receive(trigger)
@@ -189,7 +189,7 @@ describe('R2 product Runtime composition', () => {
     expect([...h.createdOptions.keys()].filter(id => id.startsWith('role-'))).toHaveLength(0)
   })
 
-  it('keeps Brain and Dialogue on the shared Eval route when brainModel is absent', async () => {
+  it('falls back to the DSH default for Brain and Dialogue when no model override exists', async () => {
     setRoleCore(h)
     const settings = h.runtime.store.settings()
     h.runtime.store.saveSettings({ ...settings, eval: { ...settings.eval,
@@ -198,7 +198,7 @@ describe('R2 product Runtime composition', () => {
       generation: 1, audience: 'group', at: '2026-12-03T12:10:00.000Z' })
     const dialogue = await h.runtime.roleSessions.open({ logicalSessionId: 'dialogue:no-override', role: 'dialogue', purpose: 'chat',
       generation: 1, audience: 'group', at: '2026-12-03T12:10:00.000Z' })
-    const shared = { provider: 'eval-provider', model: 'eval-model', reasoningEffort: 'low' }
+    const shared = { provider: 'host-provider', model: 'host-model' }
     expect(h.createdOptions.get(brain.agentSessionId)?.agentOptions).toEqual(shared)
     expect(h.createdOptions.get(dialogue.agentSessionId)?.agentOptions).toEqual(shared)
   })
@@ -214,7 +214,7 @@ describe('R2 product Runtime composition', () => {
     expect([...h.createdOptions.keys()].filter(id => id.startsWith('role-'))).toHaveLength(0)
   })
 
-  it('keeps an explicit eval route whole ahead of the host default', async () => {
+  it('keeps Dialogue on the host default instead of the shared Eval route', async () => {
     setRoleCore(h)
     const settings = h.runtime.store.settings()
     h.runtime.store.saveSettings({ ...settings, eval: { ...settings.eval, model: { provider: 'eval-provider', model: 'eval-model', reasoningEffort: 'low' } } })
@@ -223,7 +223,7 @@ describe('R2 product Runtime composition', () => {
     h.runtime.afterReceive(trigger, { action: 'dialogue', reason: 'chat', ticketId: null, needsClarification: false })
     await until(() => roleSessions().length === 1)
     const role = roleSessions()[0]!
-    expect(h.createdOptions.get(role)?.agentOptions).toEqual({ provider: 'eval-provider', model: 'eval-model', reasoningEffort: 'low' })
+    expect(h.createdOptions.get(role)?.agentOptions).toEqual({ provider: 'host-provider', model: 'host-model' })
   })
 
   it('creates a Worker Session with the configured executor model as agentOptions', async () => {
