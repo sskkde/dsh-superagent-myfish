@@ -439,6 +439,17 @@ const ROUTES: { [K in keyof Api]: Route<K> } = {
   'GET console/memory': { answer: () => refuse(500, 'Memory console is not configured in this fixture') },
   'POST console/memory/health-check': { answer: () => refuse(500, 'Memory health is not configured in this fixture') },
   'POST console/memory/drain': { answer: () => refuse(500, 'Memory drain is not configured in this fixture') },
+  // T08/#43: cold-start onboarding and workspace ledger routes are not exercised by the legacy panel fixtures.
+  'GET console/onboarding/bootstrap': { answer: () => refuse(500, 'Onboarding bootstrap is not configured in this fixture') },
+  'POST console/onboarding/pairing/start': { answer: () => refuse(500, 'Pairing start is not configured in this fixture') },
+  'POST console/onboarding/pairing/cancel': { answer: () => refuse(500, 'Pairing cancel is not configured in this fixture') },
+  'POST console/onboarding/bind-manual': { body: true, answer: () => refuse(500, 'Manual binding is not configured in this fixture') },
+  'POST console/onboarding/align': { answer: () => refuse(500, 'Onboarding alignment is not configured in this fixture') },
+  'POST console/onboarding/unbind': { answer: () => refuse(500, 'Onboarding unbind is not configured in this fixture') },
+  'GET console/workspaces': { answer: () => refuse(500, 'Workspaces are not configured in this fixture') },
+  'POST console/workspaces/:slug/archive': { answer: () => refuse(500, 'Workspace archive is not configured in this fixture') },
+  'POST console/workspaces/:slug/restore': { answer: () => refuse(500, 'Workspace restore is not configured in this fixture') },
+  'DELETE console/workspaces/trash/:entryId': { body: true, answer: () => refuse(500, 'Workspace trash purge is not configured in this fixture') },
 }
 
 function match(method: string, segments: string[]) {

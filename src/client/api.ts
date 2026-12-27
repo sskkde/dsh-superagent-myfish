@@ -173,5 +173,4 @@ export type ConsoleWorkspaceItemView = ConsoleWorkspacesView['active'][number]
 export type ConsoleWorkspaceTrashItemView = ConsoleWorkspacesView['trash'][number]
 export type ConsoleWorkspaceMutationView = ApiResponse<'POST console/workspaces/:slug/archive'>
 export type ConsoleTrashPurgeView = ApiResponse<'DELETE console/workspaces/trash/:entryId'>
-export type ConsoleNapcatQrView = ApiResponse<'GET console/qq/napcat/qr'>
 export type ConsoleNapcatQrInstalledView = Extract<ConsoleNapcatQrView, { installed: true }>
