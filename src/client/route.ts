@@ -8,7 +8,7 @@ import type { T } from './text.ts'
 export const TABS = ['overview', 'profile', 'qq', 'memory', 'orchestration', 'settings'] as const
 export type Tab = typeof TABS[number]
 /** Secondary tabs hosted inside the orchestration tab. */
-export const ORCHESTRATION_TABS = ['source', 'trigger', 'eval', 'execution'] as const
+export const ORCHESTRATION_TABS = ['source', 'trigger', 'eval', 'execution', 'workspaces'] as const
 export type OrchestrationTab = typeof ORCHESTRATION_TABS[number]
 export const SETTINGS_GROUPS = ['source', 'eval', 'execution', 'prompts', 'deployment'] as const
 export type SettingsGroup = typeof SETTINGS_GROUPS[number]
@@ -115,6 +115,7 @@ function parseOrchestration(record: string | undefined, query: Record<string, un
     case 'execution': return record
       ? orchestrationRoute('execution', {}, record)
       : orchestrationRoute('execution', { filter: pick(TICKET_FILTERS, query?.filter) })
+    case 'workspaces': return orchestrationRoute('workspaces')
     case 'source': return orchestrationRoute('source')
   }
 }

@@ -10,6 +10,7 @@ import { SourceStatus } from './source.tsx'
 import { ThreadPage } from './thread.tsx'
 import { TicketPage } from './ticket.tsx'
 import { TriggerStatus } from './trigger.tsx'
+import { WorkspacesPage } from './workspaces.tsx'
 
 export function OrchestrationPage({ route }: { route: OrchestrationRoute }) {
   const { t, navigate } = usePanel()
@@ -27,6 +28,7 @@ export function OrchestrationPage({ route }: { route: OrchestrationRoute }) {
         window={route.query.window} paused={!!state?.paused} />
       case 'execution': return route.id !== undefined ? <TicketPage key={route.id} id={route.id} />
         : state ? <ExecutionStatus filter={(route.query.filter as TicketFilter | undefined) ?? 'open'} state={state} reload={reload} /> : waiting
+      case 'workspaces': return <WorkspacesPage />
     }
   })()
   return <div className="dt-form">
