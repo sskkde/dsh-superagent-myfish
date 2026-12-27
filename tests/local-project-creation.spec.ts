@@ -88,7 +88,8 @@ function qqGroup(eventId: string, text: string): Trigger {
 }
 
 const deliveries = () => host!.deliveries.mock.calls.map(([call]) => call)
-const promptOf = (sessionId: string) => deliveries().filter(call => call.sessionId === sessionId && call.text.includes('A message reached the Router')).at(-1)?.text ?? ''
+const promptOf = (sessionId: string) => deliveries().filter(call => call.sessionId === sessionId
+  && (call.text.includes('Only decide listed trigger cards') || call.text.includes('A message reached the Router'))).at(-1)?.text ?? ''
 
 async function startBrain(h: Host, trigger: Trigger): Promise<string> {
   h.runtime.receive(trigger)
