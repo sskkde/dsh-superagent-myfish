@@ -19,6 +19,8 @@ import type {
   ConsoleManualBindView,
   ConsoleOverviewView,
   ConsolePairingStartView,
+  ConsoleQqFileCapabilityProbeView,
+  ConsoleQqFileCapabilityView,
   ConsoleQqSettingsView,
   ConsoleQqView,
   ConsoleTrashPurgeView,
@@ -71,6 +73,13 @@ export interface Api {
   'POST executor/pause': { body: { paused: boolean }; response: { paused: boolean } }
   'GET executor/tools': { response: { tools: { name: string }[] } }
   'PUT settings/:block': { body: { value: unknown; revision: number }; response: { revision: number; restarting: boolean } }
+  /**
+   * #46 D4: explicit contract for the runtime Models and Jev settings blocks (same handler as `PUT settings/:block`,
+   * same sameOrigin + admitOwner gate, optimistic-concurrency `revision`). `models` carries brain/dialogue RoleModel|null;
+   * `jev` carries the nullable runtime override block (apiKeyEnv is a variable NAME only, never a secret value).
+   */
+  'PUT settings/models': { body: { value: unknown; revision: number }; response: { revision: number; restarting: boolean } }
+  'PUT settings/jev': { body: { value: unknown; revision: number }; response: { revision: number; restarting: boolean } }
   'GET policy/history': { response: HistoryView }
   'POST policy-sync/:id': { response: { policy: unknown } }
   'POST setup/check': { response: { restarting: true } }
@@ -107,6 +116,10 @@ export interface Api {
   'PUT console/qq/settings': { body: { entries: { key: string; value: unknown }[] }; response: ConsoleQqSettingsView | { installed: false } }
   'GET console/qq/napcat/qr': { response: ConsoleNapcatQrView | { installed: false } }
   'POST console/qq/napcat/relogin': { response: ConsoleNapcatReloginView | { installed: false } }
+  /** #48 D9: host-only QQ private file capability probe result (redacted: no secret, endpoint or absolute path). */
+  'POST console/qq/file-capability/probe': { response: ConsoleQqFileCapabilityProbeView }
+  /** #48 D9: enable/disable the QQ private file upload capability; returns the redacted capability status. */
+  'PUT console/qq/file-capability': { body: { enabled: boolean }; response: ConsoleQqFileCapabilityView }
   'GET console/memory': { response: ConsoleMemoryView }
   'POST console/memory/health-check': { response: ConsoleMemoryHealthView | { installed: false } }
   'POST console/memory/drain': { response: ConsoleMemoryDrainView | { installed: false } }

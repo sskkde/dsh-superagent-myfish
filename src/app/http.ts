@@ -52,6 +52,8 @@ import {
   consoleManualBindView,
   consoleOverview,
   consolePairingStartView,
+  consoleQqFileCapability,
+  consoleQqFileCapabilityProbe,
   consoleQqPage,
   consoleQqSettings,
   consoleTrashPurgeView,
@@ -62,6 +64,7 @@ import {
   type MemoryControlPort,
   type QqControlPort,
 } from './views/console.ts'
+import type { SettingsLiveStatus } from './views/settings.ts'
 
 export interface HttpHost {
   readonly store: Store
@@ -121,6 +124,15 @@ export interface HttpHost {
   archiveWorkspace?(slug: string): Promise<unknown>
   restoreWorkspace?(slug: string): Promise<unknown>
   purgeTrashedWorkspace?(entryId: string): Promise<unknown>
+  /**
+   * #46 D4 / #48 D9: live, de-identified settings status (effective models with source labels, Jev env/key status,
+   * QQ private file capability). Absent on older/partial hosts, in which case GET settings omits the live fields.
+   */
+  settingsLiveStatus?(): SettingsLiveStatus
+  /** #48 D9: host-only QQ private file capability probe (writes the verified evidence record on success). */
+  probeQqFileCapability?(): Promise<unknown>
+  /** #48 D9: enable (via probe) or disable (revoke) the QQ private file upload capability. */
+  setQqFileCapabilityEnabled?(enabled: boolean): Promise<unknown>
 }
 /**
  * Represents a client-facing 400 or 404 error raised during management route parsing or lookup.
@@ -390,8 +402,10 @@ const DecisionsQuery = z.object({ kind: z.string().default(''), window: z.litera
 const count = z.coerce.number().int().nonnegative()
 const PromptsQuery = z.object({ revision: count.optional(), offset: count.default(0) })
 const SourceBlock = z.templateLiteral(['source:', z.string().regex(/^[a-z][a-z0-9-]*$/)])
-const SettingsBlockSchema = z.union([z.enum(['policy', 'eval', 'executor']), SourceBlock])
+const SettingsBlockSchema = z.union([z.enum(['policy', 'eval', 'executor', 'models', 'jev']), SourceBlock])
 const SaveRequest = z.object({ value: z.unknown(), revision: z.number().int().nonnegative() })
+/** #48 D9: the QQ private file capability toggle accepts only a boolean `enabled`. */
+const QqFileCapabilityRequest = z.object({ enabled: z.boolean() }).strict()
 
 function routes(runtime: HttpHost, ctx: Context, commandReplay: { run<T>(key: string, digest: string, work: () => Promise<T>): Promise<T> }): Routes {
   const { store } = runtime
@@ -403,7 +417,8 @@ function routes(runtime: HttpHost, ctx: Context, commandReplay: { run<T>(key: st
       executorLoad(store, runtime.executor.activeCount()), runtime.setupProblem ?? runtime.feishuProblem),
     'GET search': ({ query }) => search(views(runtime), query.q ?? '', runtime.sourceLinks),
     'GET sources': () => sourcesStatus(views(runtime), runtime.health, setupState(runtime)),
-    'GET settings': () => settingsView(store, runtime.sources, runtime.health, setupState(runtime), runtime.machine.stateDir),
+    'GET settings': () => settingsView(store, runtime.sources, runtime.health, setupState(runtime), runtime.machine.stateDir,
+      runtime.settingsLiveStatus?.()),
     'POST sources/:id/labels': ({ params }) => runtime.settings.refreshLabels(params.id),
     'GET threads': ({ query }) => {
       const { filter, offset, limit } = ThreadsQuery.parse(query)
@@ -677,6 +692,19 @@ function routes(runtime: HttpHost, ctx: Context, commandReplay: { run<T>(key: st
       const port = runtime.qqControl?.()
       return port === undefined ? { installed: false } as const : consoleNapcatRelogin(await port.napcatRelogin())
     },
+    /* ── #48 D9: QQ private file upload capability probe / enable / disable (owner-bound, redacted) ─────────── */
+    'POST console/qq/file-capability/probe': async () => {
+      if (runtime.probeQqFileCapability === undefined) throw new RouteError(503, 'The QQ file capability API is unavailable')
+      return consoleQqFileCapabilityProbe(await runtime.probeQqFileCapability())
+    },
+    'PUT console/qq/file-capability': async ({ body }) => {
+      const request = QqFileCapabilityRequest.parse(await body())
+      if (runtime.setQqFileCapabilityEnabled === undefined) throw new RouteError(503, 'The QQ file capability API is unavailable')
+      await runtime.setQqFileCapabilityEnabled(request.enabled)
+      const live = runtime.settingsLiveStatus?.()
+      const status = live?.qqFile ?? { enabled: request.enabled, verifiedModes: [] }
+      return consoleQqFileCapability(status)
+    },
     'GET console/memory': async () => {
       const port = runtime.memoryControl?.()
       return port === undefined ? { installed: false } as const : consoleMemoryPage(await port.getControlSnapshot())
@@ -724,6 +752,20 @@ const UNBOUND_ONBOARDING_ROUTES: ReadonlySet<string> = new Set([
 function isUnboundOnboardingRoute(method: string, path: string): boolean {
   return UNBOUND_ONBOARDING_ROUTES.has(`${method.toUpperCase()} ${path}`)
 }
+/**
+ * #46 / #48: the owner-bound management routes added for the Models settings group and the QQ private file
+ * capability card — kept here as the security review manifest. Every route passes `sameOrigin` + `admitOwner` in
+ * the prefix handler; the `/orchestrator/api/console/` family additionally requires a bound management owner (never
+ * part of the pre-binding onboarding whitelist above). All responses stay redacted: no key, env value, endpoint or
+ * host absolute path. `PUT settings/models` / `PUT settings/jev` share the `PUT settings/:block` handler with the
+ * extended `SettingsBlockSchema`; the two QQ routes call the host-only runtime port normalized by views/console.ts.
+ */
+export const MODELS_AND_QQ_FILE_ROUTES: ReadonlySet<string> = new Set([
+  'PUT settings/models',
+  'PUT settings/jev',
+  'POST console/qq/file-capability/probe',
+  'PUT console/qq/file-capability',
+])
 export function registerHttp(ctx: Context, runtime: HttpHost): () => void {
   if (ctx.webServer.host !== '127.0.0.1') throw new Error('Orchestrator management requires a loopback Web server')
   // Bounded replay cache: the same command id re-sent with the same parameters returns the first result; a different
