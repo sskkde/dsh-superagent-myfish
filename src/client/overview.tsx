@@ -1,8 +1,9 @@
-/** Overview page: the four component health cards, the unfinished-onboarding banner, and the operational metrics. */
-import type { ReactNode } from 'react'
+/** Overview page: the four component health cards, the cold-start entry / five-layer audit, and operational metrics. */
+import { useState, type ReactNode } from 'react'
 import type { TagTone } from './controls.tsx'
 import { Button, Icon, Tag } from './controls.tsx'
-import { usePoll, type ConsoleComponentHealth, type Problem } from './api.ts'
+import { usePoll, type ConsoleComponentHealth, type ConsoleOverviewView, type Problem } from './api.ts'
+import { FiveLayerAuditList, OnboardingWizard, auditLayerLabel } from './onboarding-wizard.tsx'
 import { useAction, usePanel, usePanelData } from './provider.tsx'
 import { setupPage, type Route } from './route.ts'
 import { TicketLine } from './rows.tsx'
@@ -34,6 +35,45 @@ function HealthCard({ health }: { health: ConsoleComponentHealth }) {
     <p className="dt-hint">{health.detail}</p>
     {!health.installed && <Hint>{t('console.notInstalled')}</Hint>}
   </article>
+}
+
+/** Bound-state five-layer audit card with one-click alignment and (unless statically locked) unbind. */
+function FiveLayerSection({ view, onAligned, onUnbound }: {
+  view: ConsoleOverviewView; onAligned: () => Promise<unknown>; onUnbound: () => void
+}) {
+  const { t, call, notify } = usePanel()
+  const align = useAction(async () => {
+    const result = await call('POST console/onboarding/align')
+    if (!result.ok) { notify(t('overview.auditFailed', { code: result.code ?? 'UNKNOWN' })); return }
+    notify(result.applied.length
+      ? t('overview.auditAligned', { layers: result.applied.map(layer =>
+        auditLayerLabel(t, layer as ConsoleOverviewView['fiveLayerAudit'][number]['layer'])).join(t('listSeparator')) })
+      : t('overview.auditNoChanges'))
+    await onAligned()
+  })
+  const locked = view.binding.locked || view.binding.source === 'static_yaml'
+  const unbind = async () => {
+    const result = await call('POST console/onboarding/unbind')
+    if (!result.ok) { notify(t('overview.auditUnbindFailed', { code: result.code })); return }
+    notify(t('overview.auditUnbound'))
+    await onAligned()
+    onUnbound()
+  }
+  const canFix = view.fiveLayerAudit.some(item => item.status === 'missing' && item.autoFixable)
+  return <section className="dt-section" aria-label={t('overview.auditTitle')}>
+    <h2 className="dt-section-title"><span className="dt-section-name">{t('overview.auditTitle')}</span>
+      <Tag tone="outline">{t(`overview.ownerSource.${view.binding.source}` as DshSuperagentKey)}</Tag></h2>
+    <p className="dt-hint">{t('overview.auditHint')}</p>
+    <FiveLayerAuditList items={view.fiveLayerAudit} />
+    <div className="dt-row-buttons">
+      {canFix && <Button variant="primary" size="sm" icon={<Icon name="refresh" size={14} />} disabled={align.busy}
+        onClick={() => { void align.run() }}>{t('overview.auditAlign')}</Button>}
+      {locked
+        ? <Tag tone="outline">{t('overview.auditLocked')}</Tag>
+        : <ConfirmButton variant="outline" icon="refresh" label={t('overview.auditUnbind')} title={t('overview.auditUnbind')}
+          message={t('overview.auditUnbindConfirm')} onConfirm={unbind} />}
+    </div>
+  </section>
 }
 
 function ProblemLine({ problem, onChanged }: { problem: Problem; onChanged: () => Promise<void> }) {
@@ -91,11 +131,23 @@ export function OverviewPage() {
   const { setup } = usePanelData()
   const consolePoll = usePoll(() => call('GET console/overview'), [call])
   const operationalPoll = usePoll(() => call('GET overview'), [call])
+  const [wizardOpen, setWizardOpen] = useState(false)
   const consoleView = consolePoll.data
   const data = operationalPoll.data
   if (!consoleView && !data) {
     const failure = consolePoll.error ?? operationalPoll.error
     return <LoadState error={failure} loading={failure === undefined} />
+  }
+  // Older hosts/overview snapshots may omit the T06 binding block; treat them as bound-legacy, never crash.
+  const binding = consoleView?.binding
+  const audit = consoleView?.fiveLayerAudit
+  const unbound = binding?.source === 'unbound'
+  if (wizardOpen && consoleView) {
+    return <div className="dt-form">
+      {consolePoll.error && <p className="dt-error" role="status">{consolePoll.error.message}</p>}
+      <OnboardingWizard onBound={async () => { await consolePoll.reload(); await operationalPoll.reload() }}
+        onFinished={() => { setWizardOpen(false); void consolePoll.reload(); void operationalPoll.reload() }} />
+    </div>
   }
   const missing = consoleView ? consoleView.onboarding.missingFields.map(key => t(`profile.field.${key}` as DshSuperagentKey)) : []
   const stat = (label: string, value: ReactNode, route?: Route) => <span className="dt-stat">
@@ -107,8 +159,20 @@ export function OverviewPage() {
     onClick={() => navigate(route)}>{t('details')}</button>
   return <div className="dt-form">
     {consolePoll.error && <p className="dt-error" role="status">{consolePoll.error.message}</p>}
-    {operationalPoll.error && <p className="dt-error" role="status">{operationalPoll.error.message}</p>}
-    {consoleView && consoleView.onboarding.visible && !consoleView.onboarding.completed && <section className="dt-card"
+    {operationalPoll.error && !unbound && <p className="dt-error" role="status">{operationalPoll.error.message}</p>}
+    {consoleView && unbound && <section className="dt-card" aria-label={t('wizard.unboundTitle')}>
+      <div className="dt-card-head"><div className="dt-row-main"><div className="dt-row-title">
+        <span className="dt-card-title">{t('wizard.unboundTitle')}</span>
+      </div></div><Icon name="user" /></div>
+      <p className="dt-hint">{t('wizard.unboundHint')}</p>
+      <div className="dt-row-buttons">
+        <Button variant="primary" size="sm" icon={<Icon name="chevron-right" size={14} />}
+          onClick={() => setWizardOpen(true)}>{t('wizard.open')}</Button>
+      </div>
+    </section>}
+    {consoleView && binding !== undefined && Array.isArray(audit) && !unbound && <FiveLayerSection view={consoleView} onAligned={consolePoll.reload}
+      onUnbound={() => setWizardOpen(true)} />}
+    {consoleView && !unbound && consoleView.onboarding.visible && !consoleView.onboarding.completed && <section className="dt-card"
       aria-label={t('overview.onboardingTitle')}>
       <div className="dt-card-head"><div className="dt-row-main"><div className="dt-row-title">
         <span className="dt-card-title">{t('overview.onboardingTitle')}</span>

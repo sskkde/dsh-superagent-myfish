@@ -126,6 +126,22 @@ function WizardCard({ page }: { page: ProfilePage }) {
   </Card>
 }
 
+/**
+ * Reusable #21 base-profile block for the cold-start wizard's third step. It polls the same
+ * `GET myfish/profile` document the profile tab uses, so edits are shared with the QQ private chat.
+ */
+export function ProfileEditorPanel({ onChanged }: { onChanged?: () => Promise<unknown> | void } = {}) {
+  const { t, call } = usePanel()
+  const profile = usePoll(() => call('GET myfish/profile'), [call])
+  if (profile.error) return <LoadState error={profile.error} loading={false} />
+  if (!profile.data) return <p className="dt-hint">{t('loading')}</p>
+  return <>
+    {profile.data.profile.status !== 'completed' && <WizardCard page={profile.data} />}
+    <ProfileSummary page={profile.data} />
+    <ProfileEditor page={profile.data} onChanged={async () => { await profile.reload(); await onChanged?.() }} />
+  </>
+}
+
 function StatusCard({ data }: { data: StatusPage }) {
   const { t } = usePanel()
   const status = data.status

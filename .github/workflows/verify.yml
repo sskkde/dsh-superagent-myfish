@@ -157,7 +157,14 @@ jobs:
             tests/console-routes-and-ui.spec.ts \
             tests/dialogue-turn-control.spec.ts \
             tests/myfish-canonical-sent-multi.spec.ts \
-            tests/dialogue-tool-loop.spec.ts
+            tests/dialogue-tool-loop.spec.ts \
+            tests/local-project-creation.spec.ts \
+            tests/channel-binding-and-pairing.spec.ts \
+            tests/workspace-ledger.spec.ts \
+            tests/http-onboarding-and-workspaces.spec.ts \
+            tests/channel-binding-runtime.spec.ts \
+            tests/brain-autonomous-workspaces.spec.ts \
+            tests/onboarding-wizard-and-workspaces-ui.spec.ts
 
       - name: Build
         run: pnpm build
