@@ -7179,10 +7179,15 @@ export class Runtime extends Service implements SourceHost {
                 ...(callback.title === undefined ? {} : { title: sanitizeProgressText(callback.title, 120) }),
             }
             const prompt = `${RESULT_DELIVERY_INSTRUCTION}${audience === 'group' ? '群聊结果限制 1–2 条短气泡。' : '私聊结果限制 1–3 条短气泡。'} 可以保留关键数据与来源链接。\n${JSON.stringify(payload)}`
+            // R1 §7.2: a ticket-bound Outbox intent must cite its trusted Assignment ref; the Outbox refuses a
+            // ticketId-only intent at submit. A result delivery is bound to the reporting ticket, so cite it here.
+            const ticket = this.store.tickets.get(callback.ticketId)
+            const execution = ticket === undefined ? undefined : executionRefOf(ticket)
             const dialogueJob: DialogueJob = {
                 trigger: job.trigger, logicalSessionId: logical, scope: job.scope, audience,
                 generation: this.sessionGeneration(logical), prompt, receiptId, kind: 'reply',
-                channel: callback.channel, ticketId: callback.ticketId,
+                channel: callback.channel,
+                ...(execution === undefined ? {} : { ticketId: callback.ticketId, execution }),
                 // D7: if the Dialogue turn fails or ends empty, the fallback bubble is the faithful result text itself
                 // (never a generic "could not reply" line that would drop the result the user asked for).
                 fallbackText: safeText,
