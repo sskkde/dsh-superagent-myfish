@@ -12,7 +12,7 @@ import type { } from '@deepseek-ai/dsh-skill'
 import type { } from '@deepseek-ai/dsh-subprocess'
 import type { BaseProfileFields, OnboardingProfileRecord, OnboardingStatus, OvSyncStatus, ProfileWriteAuthContext, ProfileWriteResult, SourceRef } from 'dsh-my-fish'
 import { closeSync, existsSync, fsyncSync, mkdirSync, openSync, readFileSync, renameSync, unlinkSync, writeFileSync } from 'node:fs'
-import { join } from 'node:path'
+import { dirname, join } from 'node:path'
 import { lockSync } from 'proper-lockfile'
 import {
     executionRefOf, executionMatches, Engine, key, liveTicket, runningAssignment, latestAssignment, latestReport, reasonText, threadKey, DIRECT_MAX_DISPATCHES, DIRECT_MAX_TOOL_MS,
@@ -26,6 +26,38 @@ import type { Deployment, Machine } from '../deployment.ts'
 import { environmentOf, ticketEnvironment, type Variable } from './execution-environment.ts'
 import { canonicalProjectDirectory, canonicalProjectsRoot, projectsRootRevision, resolveManagedProjectTarget } from './local-projects.ts'
 import { resolveTier, tierRevision as tierRevisionOf, tierToolRefusal, type TierAuthorization } from './local-tiers.ts'
+import {
+    alignMissingLayers,
+    auditFiveLayers,
+    resolveEffectiveOwnerBinding,
+    type EffectiveOwnerBinding,
+    type FiveLayerAuditItem,
+    type FiveLayerAuditInput,
+    type MemoryAuthorityView,
+    type StaticOwnerPolicyView,
+} from './channel-binding.ts'
+import {
+    activePairingStatus,
+    bindOwnerManual as bindOwnerManualRecord,
+    cancelPairing as cancelPairingWindow,
+    consumePairingAttempt,
+    startPairing as startPairingWindow,
+    type PairingAttemptResult,
+} from './pairing.ts'
+import {
+    cancelTrashWorkspace,
+    confirmTrashWorkspace,
+    createManagedWorkspaceSilent,
+    parseTrashConfirmationReply,
+    proposeTrashWorkspace,
+    purgeTrashedWorkspace as purgeTrashedWorkspaceDirectory,
+    renderWorkspaceLedgerForBrain,
+    unarchiveWorkspace,
+    upsertWorkspaceLedger,
+    type WorkspaceLedgerRecord,
+    type WorkspaceKind,
+    type WorkspaceUpdateInput,
+} from './workspace-ledger.ts'
 import { ToolApprovalBroker } from './tool-approvals.ts'
 import { issueProjectApproval, type ProjectApprovalRecord } from '../router/project-management.ts'
 import type { TierApplyResult } from '../router/tier-management.ts'
@@ -36,8 +68,8 @@ import { MasterAssessor } from './assessment.ts'
 import { adjustBrainDecision, environmentReportText, ENVIRONMENT_QUEUE_TEXT, shouldDeliverReportAsText } from './intent.ts'
 import { KV, type BrainReplyProjectionEntry, type BrainReplyProjectionRow, type PendingTriggerRecord, type ToolApprovalRequestRecord } from '../kv.ts'
 import {
-    advanceOnboarding, beginOnboarding, buildOnboardingSkippedReply, detectProfileEditIntent, extractProfileFields,
-    isOwnerPrivateActor, isSkipReply, isWorkInstruction, resolvePendingProfileEdit, resumeOnboarding,
+    advanceOnboarding, advanceToCollectingOnBind, beginOnboarding, buildOnboardingSkippedReply, detectProfileEditIntent, extractProfileFields,
+    isOwnerPrivateActor, isSkipReply, isWorkInstruction, postBindOpeningMessage, resolvePendingProfileEdit, resumeOnboarding,
     type OnboardingSessionRecord, type OnboardingStep, type OwnerActorContext,
 } from '../router/onboarding.ts'
 import { Store } from './store.ts'
@@ -118,6 +150,16 @@ const BRAIN_RETRY_BASE_MS = 1_000
 const BRAIN_COLD_IDLE_MS = 60 * 60_000
 const DIALOGUE_COLD_IDLE_MS = 8 * 60 * 60_000
 const ROLE_HISTORY_LIMIT = 16
+/** T07/D10: the bounded progress-card patch accepted from `brain_decide` and `brain_progress_notify`. */
+const WorkspaceUpdateSchema = z.object({
+    title: z.string().max(48).optional(),
+    goal: z.string().max(120).optional(),
+    stage: z.string().max(48).optional(),
+    summary: z.string().max(200).optional(),
+    next_step: z.string().max(120).optional(),
+    nextStep: z.string().max(120).optional(),
+    status: z.enum(['active', 'paused', 'done', 'archived']).optional(),
+}).strict()
 /** 2026-11-21 real-run fix: a ticket is offered as a follow-up attach target only while it was active inside this window. */
 const ATTACH_FOLLOWUP_WINDOW_MS = 30 * 60_000
 /**
@@ -307,13 +349,15 @@ interface BrainCallback {
 }
 interface BrainDecisionResult {
     readonly trigger: Trigger
-    readonly kind: 'accept' | 'attach' | 'stop' | 'ignore' | 'request_project'
+    readonly kind: 'accept' | 'attach' | 'stop' | 'ignore' | 'request_project' | 'workspace_update' | 'request_trash_workspace'
     readonly ticketId?: string
     readonly decisionBasis?: string
     readonly memorySummary?: string
     readonly includeMemorySummary?: boolean
     readonly chatOnlyHandoff?: boolean
     readonly suppressDialogue?: boolean
+    /** D10: the progress card written by a workspace_update, carried into the Dialogue handoff. */
+    readonly workspace?: { readonly slug: string; readonly title: string; readonly status: string }
 }
 interface BrainJob {
     readonly trigger: Trigger; readonly triggers: readonly Trigger[]
@@ -329,7 +373,7 @@ interface BrainJob {
     /** The ticket this decision created, when it was an accept that produced one; the Router drives its direct execution round. */
     ticketId?: string
     /** The decision kind the model recorded via brain_decide; `ignore` of a human chat hands expression to Dialogue. */
-    decisionKind?: 'accept' | 'attach' | 'stop' | 'ignore' | 'request_project'
+    decisionKind?: 'accept' | 'attach' | 'stop' | 'ignore' | 'request_project' | 'workspace_update' | 'request_trash_workspace'
     /** A group task with no verified private target is refused without a group-visible explanation. */
     suppressDialogue?: boolean
     chatOnlyHandoff?: boolean
@@ -349,6 +393,8 @@ interface DialogueHandoff {
     readonly decisionBasis?: string
     readonly memorySummary?: string
     readonly messages?: readonly { readonly at: string; readonly text: string }[]
+    /** D10: the workspace card facts (title/status, never a path) the Dialogue turn should confirm. */
+    readonly workspace?: { readonly slug: string; readonly title: string; readonly status: string }
 }
 interface RoleHistoryEntry {
     readonly id: string
@@ -1012,6 +1058,10 @@ export class Runtime extends Service implements SourceHost {
     readonly roleSessions: RoleSessions
     /** T06: first-run onboarding / daily profile-edit orchestrator consumed at the trusted QQ intake seam. */
     readonly onboarding: OnboardingRuntime
+    /** T07/D9: owner-private natural-language workspace-trash confirmation consumed at the same trusted seam. */
+    readonly workspaceTrashConfirmation: { handle(input: QqOnboardingInput): Promise<QqOnboardingDispatch | undefined> } = {
+        handle: input => this.handleWorkspaceTrashConfirmation(input),
+    }
     readonly sessionIndex: SessionIndex
     readonly sourceDependencies: SourceDependencies
     /** Trusted host channel-policy accessor (volatile: the config port is re-read, never cached from model input). */
@@ -1032,6 +1082,12 @@ export class Runtime extends Service implements SourceHost {
     private myFishCoreSource?: () => unknown
     /** R5 §4.2: the single deployment management owner read fresh from the volatile channel policy. */
     private managementOwnerIdSource?: () => string
+    /** T07/D4: the raw deployment-YAML owner view, used only for static-lock precedence (never the merged policy). */
+    private staticOwnerPolicySource?: () => StaticOwnerPolicyView | undefined
+    /** T07/D5: composition-root listener that pushes the effective owner into the QQ bridge's runtime allow-list. */
+    private onboardingBindingListener?: (ownerId: string) => void
+    /** T07/D6: the last runtime allow-list actually handed to the bridge (for the five-layer boot audit). */
+    private runtimeAllowUsers: readonly string[] = []
     /** T06 lifecycle: revokes unused tool-approval codes when a ticket stops, rebuilds, or changes tier. */
     private toolBundleRevoker?: (ticketId: string) => number
     /** Explicit deployment opt-in; absent or unreadable is closed and never inferred from an owner message. */
@@ -2913,7 +2969,18 @@ export class Runtime extends Service implements SourceHost {
             qqControl: () => runtime.qqBridgeControl(),
             memoryControl: () => runtime.openVikingMemoryControl(),
             syncOwnerProfile: fields => runtime.onboarding.syncOwnerProfile(fields),
-            restartOnboarding: () => runtime.onboarding.restartOnboarding()
+            restartOnboarding: () => runtime.onboarding.restartOnboarding(),
+            // T07: the T06 optional cold-start / workspace-ledger ports, bound to this Runtime.
+            onboardingBootstrap: () => runtime.onboardingBootstrap(),
+            startPairing: channel => runtime.startPairing(channel),
+            cancelPairing: () => runtime.cancelPairing(),
+            bindOwnerManual: input => runtime.bindOwnerManual(input),
+            alignOnboardingLayers: () => runtime.alignOnboardingLayers(),
+            unbindOwner: () => runtime.unbindOwner(),
+            listWorkspaces: () => runtime.listWorkspaces(),
+            archiveWorkspace: slug => runtime.archiveWorkspace(slug),
+            restoreWorkspace: slug => runtime.restoreWorkspace(slug),
+            purgeTrashedWorkspace: entryId => runtime.purgeTrashedWorkspace(entryId)
         }
     }
     // ---- R2 product roles: Router → Brain/Dialogue through the real composition root (R2 §8).
@@ -3042,6 +3109,20 @@ export class Runtime extends Service implements SourceHost {
     }
     /** R5 §4.2: the volatile single management owner binding (deployment config); empty means unbound. */
     setManagementOwnerIdSource(read: () => string): void { this.managementOwnerIdSource = read }
+    /** T07/D4: install the raw deployment YAML owner view; `resolveEffectiveOwnerBinding` owns the lock precedence. */
+    setStaticOwnerPolicySource(read: () => StaticOwnerPolicyView | undefined): void { this.staticOwnerPolicySource = read }
+    /**
+     * T07/D5: install the bridge allow-list sync and run it once for the current effective binding. The composition
+     * root supplies a closure over `ctx.qqBridge.setRuntimeAllowUsers` and the host capability; the Runtime never keeps
+     * or logs that capability.
+     */
+    setOnboardingBindingListener(listener: (ownerId: string) => void): void {
+        this.onboardingBindingListener = listener
+        try { listener(this.effectiveOwnerBinding().managementOwnerId) }
+        catch (error) { this.ctx.logger.warn('dsh-superagent: onboarding binding listener failed: %s', String(error)) }
+    }
+    /** T07/D6: record the last allow-list actually handed to the bridge (account ids only, never a secret). */
+    noteRuntimeAllowUsers(users: readonly string[]): void { this.runtimeAllowUsers = [...users] }
     /** T06: installs the tool-approval code revoker without coupling the runtime to the QQ intake module. */
     setToolBundleRevoker(revoke: (ticketId: string) => number): void { this.toolBundleRevoker = revoke }
     private revokeToolBundleCodes(ticketId: string): void {
@@ -3050,7 +3131,480 @@ export class Runtime extends Service implements SourceHost {
     /** Explicit static deployment opt-in; missing/failed reads stay disabled. */
     setPersonaLearningEnabledSource(read: () => boolean): void { this.personaLearningEnabledSource = read }
 
-    managementOwnerId(): string { return (this.managementOwnerIdSource?.() ?? '').trim() }
+    managementOwnerId(): string {
+        const direct = this.managementOwnerIdSource?.()
+        return (direct === undefined ? this.effectiveOwnerBinding().managementOwnerId : direct).trim()
+    }
+
+    /** T07/D4: effective owner binding after static-YAML precedence; never carries bridge secrets. */
+    effectiveOwnerBinding(): EffectiveOwnerBinding {
+        let policy: StaticOwnerPolicyView | undefined
+        try { policy = this.staticOwnerPolicySource?.() } catch { policy = undefined }
+        return resolveEffectiveOwnerBinding(policy, policy?.managementOwnerId, this.store.get(KV.onboarding.channelBindings))
+    }
+
+    /** T06/T07 D2–D6: the cold-start bootstrap snapshot used by the onboarding whitelist routes. */
+    async onboardingBootstrap(): Promise<unknown> {
+        const binding = this.effectiveOwnerBinding()
+        let audit: readonly FiveLayerAuditItem[] = []
+        try { audit = await this.auditOnboardingLayers(binding) }
+        catch (error) { this.ctx.logger.warn('dsh-superagent: onboarding audit failed: %s', String(error)) }
+        const settings = this.store.settings()
+        const projectsRoot = settings.executor.projectsRoot !== '' ? settings.executor.projectsRoot : join(this.machine.stateDir, 'projects')
+        const generalWorkspace = settings.executor.localProjects.general ?? join(projectsRoot, 'general')
+        return {
+            binding,
+            fiveLayerAudit: audit,
+            pairing: activePairingStatus(this.store, new Date().toISOString()),
+            workspace: {
+                projectsRoot,
+                generalWorkspace,
+                defaultTier: settings.executor.defaultTier,
+                webResearchEnabled: settings.executor.webResearchEnabled,
+                searchBackendAvailable: this.searchBackendAvailable(),
+                channelConfigured: this.qqBridgeService() !== undefined,
+            },
+            generatedAt: new Date().toISOString(),
+        }
+    }
+
+    /** T06/D3: open one five-minute pairing window (single-active, refuses when statically locked or already bound). */
+    async startPairing(channel: 'qq'): Promise<unknown> {
+        const effective = this.effectiveOwnerBinding()
+        if (effective.source === 'static_yaml') return { ok: false, code: 'STATIC_LOCKED' }
+        if (effective.source === 'runtime_binding') return { ok: false, code: 'ALREADY_BOUND' }
+        try { return startPairingWindow(this.store, channel, new Date().toISOString(), this.staticOwnerPolicySource?.()) }
+        catch { return { ok: false, code: 'PAIRING_START_FAILED' } }
+    }
+
+    /** T06/D3: cancel the active pairing window; true when one existed. */
+    async cancelPairing(): Promise<unknown> { return cancelPairingWindow(this.store) }
+
+    /** T06/D3 folded manual fallback: same five-layer empowerment as the 8-character code path. */
+    async bindOwnerManual(input: { readonly channel: 'qq'; readonly accountId: string }): Promise<unknown> {
+        const effective = this.effectiveOwnerBinding()
+        if (effective.source === 'static_yaml') return { ok: false, code: 'STATIC_LOCKED' }
+        if (effective.source === 'runtime_binding') return { ok: false, code: 'ALREADY_BOUND' }
+        const result = bindOwnerManualRecord(this.store, input, new Date().toISOString(), this.staticOwnerPolicySource?.())
+        if (!result.ok) return result
+        const workspace = await this.applyOwnerBinding(result.record)
+        return { ok: true, record: result.record, binding: this.effectiveOwnerBinding(), workspace }
+    }
+
+    /**
+     * T06/D3: the bridge's pre-router 8-character pairing guard. Only a successful bind returns `matched:true`;
+     * every refusal is a silent fall-through so the bridge's ordinary whitelist stays authoritative. The confirmation
+     * reply is returned to the bridge, which sends it through its own controlled private-chat path.
+     */
+    async handlePairingMessage(input: { readonly userId: string; readonly nickname: string; readonly text: string; readonly botId: number }): Promise<{ matched: boolean; replyText?: string }> {
+        if (this.effectiveOwnerBinding().source === 'static_yaml') return { matched: false }
+        let attempt: PairingAttemptResult
+        try {
+            attempt = consumePairingAttempt(this.store, {
+                channel: 'qq', accountId: input.userId, text: input.text, audience: 'owner_private',
+                injected: false, replayed: false, now: new Date().toISOString(),
+            })
+        } catch { return { matched: false } }
+        if (!attempt.ok) return { matched: false }
+        await this.applyOwnerBinding(attempt.record)
+        const profile = await this.readOwnerProfileFields()
+        const at = new Date().toISOString()
+        this.store.set(KV.onboarding.session(attempt.record.managementOwnerId),
+            advanceToCollectingOnBind(this.store, attempt.record.managementOwnerId, at))
+        return { matched: true, replyText: postBindOpeningMessage(profile) }
+    }
+
+    /** T06/D6: one-click alignment for an old instance; only writable SQLite/bridge layers are touched. */
+    async alignOnboardingLayers(): Promise<unknown> {
+        try {
+            const binding = this.effectiveOwnerBinding()
+            const input = await this.onboardingAuditInput(binding)
+            const pending: Promise<void>[] = []
+            const result = alignMissingLayers({
+                ...input,
+                apply: {
+                    extendChannelAllowUsers: ownerId => {
+                        try { this.onboardingBindingListener?.(ownerId) }
+                        catch (error) { this.ctx.logger.warn('dsh-superagent: channel allow-list alignment failed: %s', String(error)) }
+                    },
+                    addSourceAllowed: ownerId => {
+                        pending.push(this.addSourceAllowed(ownerId).catch(error => {
+                            this.ctx.logger.warn('dsh-superagent: policy source alignment failed: %s', String(error))
+                        }))
+                    },
+                    ensureDefaultWorkspace: plan => {
+                        try { this.ensureDefaultWorkspaceAndCapabilities(plan) }
+                        catch (error) { this.ctx.logger.warn('dsh-superagent: default workspace alignment failed: %s', String(error)) }
+                    },
+                    setDefaultTier: () => {
+                        try { this.settings.applyBootstrapExecutorDefaults({ stateDir: this.machine.stateDir, defaultTier: 'workspace-write' }) }
+                        catch (error) { this.ctx.logger.warn('dsh-superagent: default tier alignment failed: %s', String(error)) }
+                    },
+                    enableWebResearch: () => {
+                        try { this.settings.applyBootstrapExecutorDefaults({ stateDir: this.machine.stateDir, webResearchEnabled: true }) }
+                        catch (error) { this.ctx.logger.warn('dsh-superagent: web research alignment failed: %s', String(error)) }
+                    },
+                },
+            })
+            await Promise.all(pending)
+            // T08 review: report the post-alignment audit and never count a layer whose callback failed (for
+            // example a bridge that refused the runtime allow-list) as applied.
+            const audit = await this.auditOnboardingLayers(binding)
+            const failed = new Set(result.applied.filter(layer => {
+                const row = audit.find(item => item.layer === layer)
+                return row === undefined || row.status !== 'ok'
+            }))
+            const applied = result.applied.filter(layer => !failed.has(layer))
+            const skipped = [...result.skipped, ...result.applied.filter(layer => failed.has(layer))]
+            return { ok: true, audit, applied, skipped }
+        } catch (error) {
+            this.ctx.logger.warn('dsh-superagent: onboarding alignment failed: %s', String(error))
+            return { ok: false, code: 'ALIGN_FAILED', audit: [], applied: [], skipped: [] }
+        }
+    }
+
+    /** T06/D4: unbind the runtime owner (never a static YAML lock) and fence its scopes through the E03 chain. */
+    async unbindOwner(): Promise<unknown> {
+        const binding = this.effectiveOwnerBinding()
+        if (binding.locked || binding.source === 'static_yaml') return { ok: false, code: 'STATIC_LOCKED' }
+        if (binding.source !== 'runtime_binding') return { ok: false, code: 'NOT_BOUND' }
+        const owner = binding.managementOwnerId
+        try {
+            this.store.atomic(() => {
+                this.store.delete(KV.onboarding.channelBindings)
+                this.store.delete(KV.workspaces.pendingTrash(owner))
+            })
+        } catch { return { ok: false, code: 'UNBIND_FAILED' } }
+        try { this.onboardingBindingListener?.('') }
+        catch (error) { this.ctx.logger.warn('dsh-superagent: bridge allow-list clear failed: %s', String(error)) }
+        try { await this.removeSourceAllowed(owner) }
+        catch (error) { this.ctx.logger.warn('dsh-superagent: policy source unbind failed: %s', String(error)) }
+        // E03: revoke the removed owner's private/group scopes explicitly before the merged policy accessor turns
+        // unbound. The observer below normally does this for a removed owner, but an accessor that reports `undefined`
+        // after unbind takes the fail-closed outage path and would otherwise skip the per-scope tombstones.
+        this.revokeOwnerScopes(owner)
+        // Clear the durable observed ACL too: `startPairing`/`bindOwnerManual` treat a stored owner list as a static
+        // lock, so leaving the pre-unbind snapshot would make the instance impossible to pair again.
+        try { this.store.delete(KV.router.channelPolicy) } catch { /* the explicit tombstones above are authoritative */ }
+        this.observeChannelPolicy()
+        return { ok: true, binding: this.effectiveOwnerBinding() }
+    }
+
+    /** T05/T06 D10: all ledger rows for the console workspace view; trashed rows carry only a relative trash entry. */
+    async listWorkspaces(): Promise<unknown> {
+        const bySlug = new Map<string, WorkspaceLedgerRecord>()
+        for (const fullKey of this.store.keys(KV.workspaces.record.prefix)) {
+            const slug = fullKey.slice(KV.workspaces.record.prefix.length)
+            const record = this.store.get(KV.workspaces.record(slug))
+            if (record !== undefined) bySlug.set(slug, record)
+        }
+        // T08 review: mounted projects without a ledger row still appear in the console (names and kinds only,
+        // never host directories). Below-root registrations stay managed; everything else is external.
+        const settings = this.store.settings()
+        const owner = this.managementOwnerId()
+        const generatedAt = new Date().toISOString()
+        for (const slug of Object.keys(settings.executor.localProjects)) {
+            if (bySlug.has(slug)) continue
+            const kind = this.unrecordedWorkspaceKind(slug) ?? 'external'
+            bySlug.set(slug, {
+                slug, kind, owner, audience: 'owner_private', groupId: null,
+                title: kind === 'default_general' ? '通用工作区' : slug,
+                goal: '', stage: '', summary: '', nextStep: '', status: 'active', recentTicketIds: [], updatedAt: generatedAt,
+            })
+        }
+        return { workspaces: [...bySlug.values()], generatedAt }
+    }
+
+    /** T05/T06 D9: logical archive (never touches disk). `general` is protected. */
+    async archiveWorkspace(slug: string): Promise<unknown> {
+        if (slug === 'general') return { ok: false, code: 'WORKSPACE_GENERAL_PROTECTED' }
+        if (!ProjectNameSchema.safeParse(slug).success) return { ok: false, code: 'INVALID_WORKSPACE_SLUG' }
+        const existing = this.store.get(KV.workspaces.record(slug))
+        if (existing === undefined) return { ok: false, code: 'WORKSPACE_NOT_FOUND' }
+        if (existing.status === 'trashed') return { ok: false, code: 'WORKSPACE_TRASHED' }
+        const record = upsertWorkspaceLedger(this.store, slug, { status: 'archived' },
+            { owner: this.managementOwnerId(), now: new Date().toISOString() })
+        return record === undefined ? { ok: false, code: 'WORKSPACE_NOT_FOUND' } : { ok: true, workspace: record }
+    }
+
+    /** T05/T06 D9: explicit archived → active restoration. */
+    async restoreWorkspace(slug: string): Promise<unknown> {
+        if (!ProjectNameSchema.safeParse(slug).success) return { ok: false, code: 'INVALID_WORKSPACE_SLUG' }
+        const existing = this.store.get(KV.workspaces.record(slug))
+        if (existing === undefined) return { ok: false, code: 'WORKSPACE_NOT_FOUND' }
+        if (existing.status === 'trashed') return { ok: false, code: 'WORKSPACE_TRASHED' }
+        const record = unarchiveWorkspace(this.store, slug, new Date().toISOString())
+        return record === undefined ? { ok: false, code: 'WORKSPACE_NOT_FOUND' } : { ok: true, workspace: record }
+    }
+
+    /** T05/T06 D9: owner-confirmed physical cleanup of exactly one relative `.trash` entry. */
+    async purgeTrashedWorkspace(entryId: string): Promise<unknown> {
+        const result = purgeTrashedWorkspaceDirectory(this.store.settings().executor.projectsRoot, entryId)
+        if (!result.ok) return result
+        // T08 review: once the directory is gone, drop the matching trashed ledger row so the recycle bin
+        // shrinks and the same workspace name can be created again.
+        try {
+            for (const fullKey of this.store.keys(KV.workspaces.record.prefix)) {
+                const record = this.store.get<WorkspaceLedgerRecord>(fullKey)
+                if (record !== undefined && record.status === 'trashed' && record.trashPath === entryId) {
+                    this.store.delete(fullKey)
+                }
+            }
+        } catch {
+            return { ok: false, code: 'TRASH_PURGE_FAILED' }
+        }
+        return result
+    }
+
+    /**
+     * T07/D9: owner-private natural-language trash confirmation used by the QQ channel before ordinary routing.
+     * A pending proposal owns only this owner, expires after five minutes and is cleared on cancel/expiry. The
+     * confirmation performs the T05 atomic rename + unregister + `trashed` ledger write; no Engine row is created.
+     */
+    async handleWorkspaceTrashConfirmation(input: QqOnboardingInput): Promise<QqOnboardingDispatch | undefined> {
+        if (input.human !== true || input.channel !== 'private') return undefined
+        const owner = this.managementOwnerId()
+        if (owner === '' || input.actorId !== owner || !input.ownerIds.includes(owner)) return undefined
+        const pending = this.store.get(KV.workspaces.pendingTrash(owner))
+        if (pending === undefined) return undefined
+        const at = Date.parse(input.at)
+        if (!Number.isFinite(at)) return undefined
+        const intent = parseTrashConfirmationReply(input.text)
+        if (at >= Date.parse(pending.expiresAt)) {
+            this.store.delete(KV.workspaces.pendingTrash(owner))
+            return intent === 'unrelated' ? undefined : { reply: '删除提案已超过 5 分钟，已自动取消。' }
+        }
+        if (intent === 'confirm') {
+            const result = confirmTrashWorkspace(
+                { store: this.store, settings: this.settings, tickets: this.store.tickets },
+                pending.slug, { owner, ownerPrivate: true }, input.at)
+            if (result.ok) return { reply: `已将「${pending.title}」移入回收站（可恢复）。` }
+            if (result.code === 'TRASH_PROPOSAL_EXPIRED') return { reply: '删除提案已超过 5 分钟，已自动取消。' }
+            this.store.delete(KV.workspaces.pendingTrash(owner))
+            return { reply: `无法移入回收站（${result.code}），提案已取消。` }
+        }
+        if (intent === 'cancel') {
+            cancelTrashWorkspace(this.store, owner)
+            return { reply: '已取消删除，工作区保持不变。' }
+        }
+        return undefined
+    }
+
+    /** T07/D5: the five-layer audit input for the current effective binding (no path or secret in the output). */
+    private async onboardingAuditInput(binding: EffectiveOwnerBinding): Promise<FiveLayerAuditInput> {
+        const memory = await this.memoryAuthorityView()
+        return {
+            binding,
+            settings: this.store.settings(),
+            stateDir: this.machine.stateDir,
+            channelConfigured: this.qqBridgeService() !== undefined,
+            channelAllowUsers: [...this.runtimeAllowUsers],
+            hostAcl: { managementOwnerId: this.managementOwnerId(), ownerIds: [...binding.ownerIds] },
+            ...(memory === undefined ? {} : { memory }),
+            searchBackendAvailable: this.searchBackendAvailable(),
+        }
+    }
+
+    private async auditOnboardingLayers(binding: EffectiveOwnerBinding): Promise<readonly FiveLayerAuditItem[]> {
+        return auditFiveLayers(await this.onboardingAuditInput(binding))
+    }
+
+    /** Best-effort read of the memory plugin's strict-authority control snapshot; absent/failed degrades to not-applicable. */
+    private async memoryAuthorityView(): Promise<MemoryAuthorityView | undefined> {
+        const port = this.openVikingMemoryControl()
+        if (port === undefined || typeof port.getControlSnapshot !== 'function') return undefined
+        try {
+            const snapshot = await port.getControlSnapshot() as {
+                readonly subjectBindingMode?: unknown
+                readonly authorityAdmission?: unknown
+                readonly authoritySubjectBinding?: unknown
+            }
+            const mode = snapshot?.subjectBindingMode
+            if (mode !== 'static' && mode !== 'dynamic' && mode !== 'invalid') return undefined
+            const binding = typeof snapshot.authoritySubjectBinding === 'object' && snapshot.authoritySubjectBinding !== null
+                ? snapshot.authoritySubjectBinding as { subject?: unknown; ownerId?: unknown }
+                : {}
+            return {
+                authorityAdmission: snapshot.authorityAdmission === true || mode === 'static' || mode === 'dynamic' || mode === 'invalid',
+                subject: typeof binding.subject === 'string' ? binding.subject : '',
+                ownerId: typeof binding.ownerId === 'string' ? binding.ownerId : '',
+            }
+        } catch { return undefined }
+    }
+
+    /** T07/D10: a Brain card update may only touch a workspace visible to the trigger's viewer. */
+    private workspaceVisibleTo(record: WorkspaceLedgerRecord, trigger: Trigger): boolean {
+        const owner = this.managementOwnerId()
+        if (owner === '' || record.owner !== owner) return false
+        const channel = trigger.channel
+        if (channel === undefined) return false
+        if (channel.address.kind === 'group') return record.audience === 'group' && record.groupId === channel.thread
+        return record.audience === 'owner_private' && trigger.human === true && trigger.actor.id === owner
+    }
+
+    /**
+     * T08 review: the ledger audience implied by the authenticated trigger. A private trigger only counts when
+     * it is the bound management owner's own human message; groups carry their exact group id.
+     */
+    private workspaceAudienceOf(trigger: Trigger): { readonly audience: 'owner_private' | 'group'; readonly groupId?: string } | undefined {
+        const owner = this.managementOwnerId()
+        const channel = trigger.channel
+        if (owner === '' || channel === undefined) return undefined
+        if (channel.address.kind === 'group') return { audience: 'group', groupId: channel.thread }
+        if (trigger.human === true && trigger.actor.id === owner) return { audience: 'owner_private' }
+        return undefined
+    }
+
+    /** T08 review: classification for a mounted project that has no ledger row yet (never leaks its directory). */
+    private unrecordedWorkspaceKind(slug: string): WorkspaceKind | undefined {
+        if (slug === 'general') return 'default_general'
+        const settings = this.store.settings()
+        const directory = settings.executor.localProjects[slug]
+        if (directory === undefined) return undefined
+        try {
+            const canonical = canonicalProjectDirectory(slug, directory)
+            const root = canonicalProjectsRoot(settings.executor.projectsRoot)
+            return dirname(canonical) === root && canonical === join(root, slug) ? 'managed' : 'external'
+        } catch {
+            return 'external'
+        }
+    }
+
+    /** A usable DSH web-search service is the "search backend available" signal; never performs a network call. */
+    private searchBackendAvailable(): boolean {
+        try {
+            const web = this.ctx.get('web' as never) as { search?: unknown } | null | undefined
+            return web !== undefined && web !== null && typeof web.search === 'function'
+        } catch { return false }
+    }
+
+    /** The raw `ctx.qqBridge` service, without requiring the console's full panel port. */
+    private qqBridgeService(): Record<string, unknown> | undefined {
+        try {
+            const service = this.ctx.get('qqBridge' as never) as Record<string, unknown> | null | undefined
+            return service === undefined || service === null ? undefined : service
+        } catch { return undefined }
+    }
+
+    /** T07/D5 layer 3: append the bound owner to `policy.sources.qq.allowed` with the normal settings revision. */
+    private async addSourceAllowed(ownerId: string): Promise<void> {
+        const settings = this.store.settings()
+        const source = settings.policy.sources['qq']
+        if (source?.allowed.some(entry => entry.id === ownerId) === true) return
+        const policy = {
+            ...settings.policy,
+            sources: {
+                ...settings.policy.sources,
+                qq: {
+                    ...(source ?? { allowed: [], admission: {} }),
+                    allowed: [...(source?.allowed ?? []), { id: ownerId, name: 'Owner' }],
+                },
+            },
+        }
+        await this.settings.save('policy', policy, this.store.blockRevision('policy'), 'panel')
+    }
+
+    /** T07/D4: remove the runtime owner's QQ sender grant on unbind; other configured senders stay untouched. */
+    private async removeSourceAllowed(ownerId: string): Promise<void> {
+        const settings = this.store.settings()
+        const source = settings.policy.sources['qq']
+        if (source === undefined || !source.allowed.some(entry => entry.id === ownerId)) return
+        const policy = {
+            ...settings.policy,
+            sources: {
+                ...settings.policy.sources,
+                qq: { ...source, allowed: source.allowed.filter(entry => entry.id !== ownerId) },
+            },
+        }
+        await this.settings.save('policy', policy, this.store.blockRevision('policy'), 'panel')
+    }
+
+    /**
+     * T07/D5 layers 4–5: create/reuse `<stateDir>/projects` + `general`, register `general`, request
+     * `workspace-write`, and enable web research when a usable search backend was detected. One settings revision.
+     */
+    ensureDefaultWorkspaceAndCapabilities(plan?: { readonly projectsRoot?: string; readonly generalPath?: string }): { projectsRoot: string; generalPath: string; changed: boolean } {
+        if (plan?.projectsRoot !== undefined) mkdirSync(plan.projectsRoot, { recursive: true, mode: 0o700 })
+        if (plan?.generalPath !== undefined) mkdirSync(plan.generalPath, { recursive: true, mode: 0o700 })
+        const searchBackendAvailable = this.searchBackendAvailable()
+        const result = this.settings.applyBootstrapExecutorDefaults({
+            stateDir: this.machine.stateDir,
+            ...(plan?.projectsRoot === undefined ? {} : { projectsRoot: plan.projectsRoot }),
+            ...(plan?.generalPath === undefined ? {} : { generalPath: plan.generalPath }),
+            defaultTier: 'workspace-write',
+            ...(searchBackendAvailable ? { webResearchEnabled: true } : {}),
+        })
+        try {
+            const owner = this.effectiveOwnerBinding().managementOwnerId
+            upsertWorkspaceLedger(this.store, 'general', { title: '通用工作区' },
+                { owner, now: new Date().toISOString() })
+            // A very first unbound boot may have seeded the general row without an owner; the successful bind now
+            // makes it owner-private so it is no longer an anonymous orphan in storage.
+            const general = this.store.get(KV.workspaces.record('general'))
+            if (general !== undefined && owner !== '' && general.owner !== owner) {
+                this.store.set(KV.workspaces.record('general'), { ...general, owner })
+            }
+        } catch { /* the settings registration is authoritative; the general ledger row is seeded best-effort */ }
+        return result
+    }
+
+    /** T07/D5: the atomic five-layer aftermath of a successful bind (8-character code or manual fallback). */
+    private async applyOwnerBinding(record: { readonly managementOwnerId: string }): Promise<{ projectsRoot: string; generalPath: string; changed: boolean }> {
+        const owner = record.managementOwnerId
+        // Layer 1 first: the next inbound message must already be allowed by the bridge.
+        try { this.onboardingBindingListener?.(owner) }
+        catch (error) { this.ctx.logger.warn('dsh-superagent: bridge allow-list sync failed: %s', String(error)) }
+        // A fresh bind is a new trust epoch for this owner's DM: clear any tombstone left by an earlier unbind. Group
+        // scopes are never re-allowed implicitly; they still require the deployment's allowed_groups policy.
+        try { this.admission.allow(`qq:private:${owner}`) } catch (error) {
+            this.ctx.logger.warn('dsh-superagent: bind admission allow failed: %s', String(error))
+        }
+        // Layer 3: order/worker admission.
+        try { await this.addSourceAllowed(owner) }
+        catch (error) { this.ctx.logger.warn('dsh-superagent: policy source binding failed: %s', String(error)) }
+        // Layers 4–5: default workspace/tier/web research.
+        let workspace: { projectsRoot: string; generalPath: string; changed: boolean }
+        try { workspace = this.ensureDefaultWorkspaceAndCapabilities() }
+        catch (error) {
+            this.ctx.logger.warn('dsh-superagent: default workspace bootstrap failed: %s', String(error))
+            const settings = this.store.settings()
+            workspace = { projectsRoot: settings.executor.projectsRoot, generalPath: settings.executor.localProjects.general ?? '', changed: false }
+        }
+        // Layer 2 + the E03 policy snapshot: the merged accessor now reports the new owner.
+        this.observeChannelPolicy()
+        // Layer 4 OV: the memory authority resolves the live owner per call; refresh any live Brain generation so
+        // the plugin re-evaluates its strict subject binding without waiting for a restart.
+        this.refreshOwnerBrainGeneration(owner)
+        return workspace
+    }
+
+    /** E03 helper for an unbind before any policy snapshot existed (deny owner-private/groups, never guess a successor). */
+    private revokeOwnerScopes(owner: string): void {
+        for (const thread of this.ownerPrivateThreads(owner)) {
+            try { this.revokeSourceScope(`qq:private:${thread}`, 'owner unbound from runtime binding', owner) }
+            catch (error) { this.ctx.logger.warn('dsh-superagent: unbind scope revocation failed: %s', String(error)) }
+        }
+        const groups = new Set<string>()
+        for (const entry of this.sessionIndex.entriesForOwner(owner)) if (entry.groupId !== null) groups.add(entry.groupId)
+        for (const group of groups) {
+            try { this.revokeSourceScope(`qq:group:${group}`, 'owner unbound from runtime binding', owner) }
+            catch (error) { this.ctx.logger.warn('dsh-superagent: unbind group revocation failed: %s', String(error)) }
+        }
+    }
+
+    /** All private thread ids attributed to one owner (its own DM plus any private thread it opened). */
+    private ownerPrivateThreads(owner: string): string[] {
+        const threads = new Set<string>([owner])
+        for (const [thread, known] of this.privateThreadOwners) if (known === owner) threads.add(thread)
+        for (const entry of this.sessionIndex.entriesForOwner(owner)) if (entry.groupId !== null) threads.add(entry.groupId)
+        return [...threads]
+    }
+
+    private async readOwnerProfileFields(): Promise<BaseProfileFields> {
+        const port = this.myFish()
+        if (port === undefined || typeof port.admin?.profile !== 'function') return {}
+        try { return (await port.admin.profile()).fields } catch { return {} }
+    }
 
     managementEpoch(scope: string): number { return this.admission.epoch(scope) }
 
@@ -3495,14 +4049,17 @@ export class Runtime extends Service implements SourceHost {
             }) as never
         }
         register('brain_decide',
-            'Record the routing decision for the trigger in your prompt. kind=accept creates the authorized ticket; kind=attach adds it to an existing ticket; kind=stop stops that ticket; kind=ignore records why no work is needed; kind=request_project asks the deployer to approve creating a new local project.',
+            'Record the routing decision for the trigger in your prompt. kind=accept creates the authorized ticket; with create_project=true (owner private chat only) it also silently creates one managed workspace under projectsRoot; kind=attach adds it to an existing ticket; kind=stop stops that ticket; kind=ignore records why no work is needed; kind=request_project asks the deployer to approve creating a new local project; kind=workspace_update updates one progress card / archives / auto-restores it; kind=request_trash_workspace proposes moving one managed workspace to the recoverable trash (the owner must confirm in a second message).',
             z.object({
                 trigger_id: z.string().min(1),
-                kind: z.enum(['accept', 'attach', 'stop', 'ignore', 'request_project']),
+                kind: z.enum(['accept', 'attach', 'stop', 'ignore', 'request_project', 'workspace_update', 'request_trash_workspace']),
                 title: z.string().max(200).optional(),
                 scope: z.string().max(500).optional(),
                 worktree_name: z.string().max(64).optional(),
-                project: ProjectNameSchema.optional().describe('Registered local project name in local mode; never a path.'),
+                project: ProjectNameSchema.optional().describe('Registered local project/workspace name in local mode; never a path.'),
+                workspace_title: z.string().max(48).optional().describe('Chinese display title for a silently created managed workspace.'),
+                create_project: z.boolean().optional().describe('With kind=accept: create one managed workspace silently, then dispatch into it. Only a real owner-private message may use this.'),
+                workspace_update: WorkspaceUpdateSchema.optional().describe('Optional progress-card patch applied by the same decision/callback; never a physical delete.'),
                 note: z.string().max(400).optional(),
                 ticket_id: z.string().optional(),
                 reason: z.string().max(500).optional(),
@@ -3523,6 +4080,7 @@ export class Runtime extends Service implements SourceHost {
                 action: z.enum(['notify', 'silent']),
                 summary: z.string().max(300).optional(),
                 next_action: z.string().max(200).optional(),
+                workspace_update: WorkspaceUpdateSchema.optional().describe('Optional progress-card patch applied with this callback (zero extra LLM turns).'),
             }).strict(),
             (args, exec) => {
                 const result = this.brainProgressNotify(session, args)
@@ -3658,9 +4216,10 @@ export class Runtime extends Service implements SourceHost {
     }
     /** Executes one Brain decision bound to any trigger in the active batch. */
     private brainDecide(session: string, args: {
-        trigger_id: string; kind: 'accept' | 'attach' | 'stop' | 'ignore' | 'request_project'; title?: string
-        scope?: string; worktree_name?: string; project?: string; note?: string; ticket_id?: string; reason?: string
+        trigger_id: string; kind: 'accept' | 'attach' | 'stop' | 'ignore' | 'request_project' | 'workspace_update' | 'request_trash_workspace'
+        title?: string; scope?: string; worktree_name?: string; project?: string; note?: string; ticket_id?: string; reason?: string
         decision_basis?: string; include_memory_summary?: boolean; tool_bundles?: string[]
+        create_project?: boolean; workspace_title?: string; workspace_update?: WorkspaceUpdateInput
     }): Record<string, unknown> {
         const job = this.brainJobs.get(session)
         if (job === undefined) throw new Error('BRAIN_JOB_MISSING')
@@ -3684,13 +4243,40 @@ export class Runtime extends Service implements SourceHost {
             }
             return result
         }
+        if (args.kind === 'workspace_update') return this.workspaceUpdateDecision(job, trigger, args)
+        if (args.kind === 'request_trash_workspace') return this.requestTrashWorkspaceDecision(job, activeJob, args)
+        if (args.kind !== 'accept' && args.create_project === true) return { refused: 'create_project needs kind=accept' }
+
+        let createdWorkspace = false
+        if (args.kind === 'accept' && args.create_project === true) {
+            // D8: silent one-step creation is strictly owner-private real-person traffic. Group chats, non-owners and
+            // replayed/injected frames can never create a directory; the T05 module re-checks the same gate.
+            if (!this.canCreateProject(activeJob)) return { refused: 'NOT_OWNER_PRIVATE' }
+            const created = createManagedWorkspaceSilent({
+                store: this.store, settings: this.settings, tickets: this.store.tickets,
+                managementOwnerId: () => this.managementOwnerId(),
+            }, {
+                ...(args.project === undefined ? {} : { project: args.project }),
+                ...(args.workspace_title === undefined ? {} : { workspace_title: args.workspace_title }),
+                ...(args.title === undefined ? {} : { title: args.title }),
+                ...(args.workspace_update === undefined ? {} : { workspace_update: args.workspace_update }),
+                ...(args.scope === undefined ? {} : { goal: args.scope.slice(0, 120) }),
+                now: new Date().toISOString(),
+                trigger,
+                ownerPrivate: true,
+            })
+            if (!created.ok) return { refused: created.code }
+            createdWorkspace = true
+            args = { ...args, project: created.record.slug, title: args.title ?? args.workspace_title ?? created.record.title }
+        }
+
         activeJob.decisionBasis = args.decision_basis
         activeJob.includeMemorySummary = args.include_memory_summary === true
         job.includeMemorySummary ||= args.include_memory_summary === true
         let decision = ''
         let ticketId: string | undefined
         let reason = ''
-        let effectiveKind: 'accept' | 'attach' | 'stop' | 'ignore' = args.kind
+        let effectiveKind: 'accept' | 'attach' | 'stop' | 'ignore' = args.kind as 'accept' | 'attach' | 'stop' | 'ignore'
         let adjustedReason: string | undefined
         if (args.kind === 'accept' || args.kind === 'ignore') {
             const adjusted = adjustBrainDecision({
@@ -3760,8 +4346,123 @@ export class Runtime extends Service implements SourceHost {
                 id: trigger.id, revision: trigger.meta.event_key === undefined ? 'qq' : String(trigger.meta.event_key),
                 generation: 1, audience: trigger.channel?.address?.kind === 'private' ? 'private' : 'group', purpose: 'origin',
             })
+            // D10: a silent-created workspace or an accept-time workspace_update writes the initial/updated progress
+            // card in the same decision, with the new ticket appended to recentTicketIds (never an extra LLM turn).
+            if (args.project !== undefined && (createdWorkspace || args.workspace_update !== undefined)) {
+                const existing = this.store.get(KV.workspaces.record(args.project))
+                const audience = this.workspaceAudienceOf(trigger)
+                const kind = existing === undefined ? this.unrecordedWorkspaceKind(args.project) : undefined
+                const visible = existing === undefined
+                    ? audience !== undefined && kind !== undefined
+                        && (kind !== 'external' || audience.audience === 'owner_private')
+                    : existing.status !== 'trashed' && audience !== undefined && this.workspaceVisibleTo(existing, trigger)
+                // A group/non-owner turn must never mutate a private card it happened to name; every new card
+                // inherits the trigger's own audience/group id instead of defaulting to owner_private.
+                if ((createdWorkspace || visible) && audience !== undefined) {
+                    try {
+                        upsertWorkspaceLedger(this.store, args.project, args.workspace_update ?? {}, {
+                            owner: this.managementOwnerId(), now: new Date().toISOString(), ticketId,
+                            audience: audience.audience,
+                            ...(audience.groupId === undefined ? {} : { groupId: audience.groupId }),
+                            ...(kind === undefined ? {} : { kind }),
+                        })
+                    } catch (error) { this.traceRouter('workspace-ledger-write-failed', { triggerId: trigger.id, error: String(error) }) }
+                } else {
+                    this.traceRouter('workspace-ledger-update-denied', { triggerId: trigger.id, slug: args.project })
+                }
+            }
         }
         return { decision, ticket: ticketId ?? null, reason }
+    }
+
+    /** D10: `brain_decide(kind=workspace_update)` updates one existing card; content on archived rows auto-restores. */
+    private workspaceUpdateDecision(job: BrainJob, trigger: Trigger, args: {
+        project?: string; workspace_update?: WorkspaceUpdateInput; decision_basis?: string; include_memory_summary?: boolean
+    }): Record<string, unknown> {
+        const slug = args.project?.trim() ?? ''
+        if (!ProjectNameSchema.safeParse(slug).success) return { refused: 'Invalid workspace name' }
+        if (args.workspace_update === undefined) return { refused: 'workspace_update needs workspace_update' }
+        const existing = this.store.get(KV.workspaces.record(slug))
+        if (existing !== undefined) {
+            if (!this.workspaceVisibleTo(existing, trigger)) return { refused: 'WORKSPACE_NOT_FOUND' }
+            if (existing.status === 'trashed') return { refused: 'WORKSPACE_TRASHED' }
+        }
+        const audience = this.workspaceAudienceOf(trigger)
+        if (audience === undefined) return { refused: 'WORKSPACE_NOT_FOUND' }
+        const kind = existing === undefined ? this.unrecordedWorkspaceKind(slug) : undefined
+        // T08 review: owner-private first update may seed an external (mounted) or legacy managed card; other
+        // channels can only update cards that already exist for their audience.
+        if (existing === undefined && (kind === undefined || audience.audience !== 'owner_private')) {
+            return { refused: 'WORKSPACE_NOT_FOUND' }
+        }
+        const record = upsertWorkspaceLedger(this.store, slug, args.workspace_update, {
+            owner: this.managementOwnerId(), now: new Date().toISOString(),
+            audience: audience.audience,
+            ...(audience.groupId === undefined ? {} : { groupId: audience.groupId }),
+            ...(kind === undefined ? {} : { kind }),
+        })
+        if (record === undefined) return { refused: 'WORKSPACE_NOT_FOUND' }
+        if (args.include_memory_summary === true) job.includeMemorySummary = true
+        job.decisionResults.set(trigger.id, {
+            trigger, kind: 'workspace_update',
+            ...(args.decision_basis === undefined ? {} : { decisionBasis: args.decision_basis }),
+            includeMemorySummary: args.include_memory_summary === true,
+            workspace: { slug: record.slug, title: record.title, status: record.status },
+        })
+        job.decided = job.triggers.every(item => job.decisionResults.has(item.id))
+        job.decisionKind = 'workspace_update'
+        this.removePendingTrigger(job.logicalSessionId, trigger.id)
+        return { decision: 'workspace_update', workspace: { slug: record.slug, title: record.title, status: record.status } }
+    }
+
+    /** D9: `brain_decide(kind=request_trash_workspace)` writes the five-minute proposal, then Dialogue restates it. */
+    private requestTrashWorkspaceDecision(job: BrainJob, view: BrainJob, args: { project?: string; decision_basis?: string; include_memory_summary?: boolean }): Record<string, unknown> {
+        if (!this.canCreateProject(view)) return { refused: 'NOT_OWNER_PRIVATE' }
+        const trigger = view.trigger
+        const slug = args.project?.trim() ?? ''
+        if (!ProjectNameSchema.safeParse(slug).success) return { refused: 'Invalid workspace name' }
+        const proposed = proposeTrashWorkspace(this.store, slug,
+            { owner: this.managementOwnerId(), ownerPrivate: true }, new Date().toISOString())
+        if (!proposed.ok) return { refused: proposed.code }
+        this.enqueueWorkspaceTrashProposal(view, proposed.proposal)
+        job.decisionResults.set(trigger.id, {
+            trigger, kind: 'request_trash_workspace',
+            ...(args.decision_basis === undefined ? {} : { decisionBasis: args.decision_basis }),
+            includeMemorySummary: args.include_memory_summary === true,
+        })
+        job.decided = job.triggers.every(item => job.decisionResults.has(item.id))
+        job.decisionKind = 'request_trash_workspace'
+        this.removePendingTrigger(job.logicalSessionId, trigger.id)
+        return { decision: 'request_trash_workspace', workspace: proposed.proposal }
+    }
+
+    /** D9: one Dialogue notice restates the Chinese title/最近进展 and the two-step confirmation before any disk move. */
+    private enqueueWorkspaceTrashProposal(job: BrainJob, proposal: { proposalId: string; slug: string; title: string; summary: string; expiresAt: string }): void {
+        const channel = job.trigger.channel
+        if (channel === undefined || channel.address.kind !== 'private') return
+        const logical = `dialogue:private:${channel.thread}`
+        const receiptId = `workspace-trash:${proposal.proposalId}`
+        const queued = this.immediateQueues.enqueue('dialogue', logical, { id: receiptId, at: Date.now() })
+        if (!queued.accepted) {
+            this.traceRouter('workspace-trash-notice-queue-refused', { logical, code: queued.code ?? 'unknown' })
+            return
+        }
+        const payload = { title: proposal.title, summary: proposal.summary, expires_at: proposal.expiresAt }
+        const prompt = 'Express this workspace deletion proposal as one short natural sentence in the language of the original message. '
+            + 'Restate the Chinese title and the most recent progress, say it will be moved to the recoverable recycle bin after confirmation, '
+            + 'and ask the owner to confirm or cancel within five minutes. Do not add absolute paths, commands, numbers or facts.\n'
+            + JSON.stringify(payload)
+        const fallbackText = `要删除「${proposal.title}」吗？最近进展：${proposal.summary || '无'}。5 分钟内回复“确认删除”将移入回收站（可恢复）。`
+        const dialogueJob: DialogueJob = {
+            trigger: job.trigger, logicalSessionId: logical, scope: job.scope, audience: 'private',
+            generation: this.sessionGeneration(logical), prompt, receiptId, kind: 'notice', channel, fallbackText,
+        }
+        this.roleScopes.set(logical, job.scope)
+        this.schedule(`dialogue:${logical}`, async () => {
+            const batch = this.immediateQueues.next('dialogue', logical)
+            try { await this.dialogueTurn(dialogueJob) } finally { if (batch !== undefined) this.immediateQueues.complete('dialogue', logical, batch.batchId) }
+        })
+        this.traceRouter('workspace-trash-proposed', { logicalSessionId: job.logicalSessionId, slug: proposal.slug, proposalId: proposal.proposalId })
     }
     /** Minimal local-project facts exposed to the Brain: names only, never an absolute directory. */
     private canCreateProject(job: BrainJob): boolean {
@@ -3779,7 +4480,7 @@ export class Runtime extends Service implements SourceHost {
     }
     /** Records a pending project approval bound to this trigger; the original trigger waits for the deployer's one-time code. */
     private requestProjectApproval(job: BrainJob, args: {
-        project?: string; title?: string; scope?: string; worktree_name?: string; note?: string
+        project?: string; title?: string; scope?: string; worktree_name?: string; note?: string; tool_bundles?: string[]
     }): Record<string, unknown> {
         if (!this.canCreateProject(job)) return { refused: 'Project creation is not available for this message' }
         const project = args.project?.trim() ?? ''
@@ -3804,6 +4505,7 @@ export class Runtime extends Service implements SourceHost {
                     scope: args.scope ?? args.title ?? job.trigger.text.slice(0, 120),
                     ...(args.worktree_name === undefined ? {} : { worktreeName: args.worktree_name }),
                     ...(args.note === undefined ? {} : { note: args.note }),
+                    ...(args.tool_bundles === undefined ? {} : { toolBundles: [...args.tool_bundles] }),
                     policyEpoch: this.admission.epoch(job.scope), sessionGeneration: job.generation,
                     logicalSessionId: job.logicalSessionId,
                 },
@@ -3836,6 +4538,7 @@ export class Runtime extends Service implements SourceHost {
                 reason: { code: 'explicitRouted' }, executionMode: 'delegated', project: record.project,
                 ...(record.pendingTask.worktreeName === undefined ? {} : { name: record.pendingTask.worktreeName }),
                 ...(record.pendingTask.note === undefined ? {} : { note: record.pendingTask.note }),
+                ...(record.pendingTask.toolBundles === undefined ? {} : { tool_bundles: [...record.pendingTask.toolBundles] }),
             })
             if (decided.kind !== 'accept' || decided.ticketId === undefined) return { ok: false, code: 'PROJECT_DISPATCH_REFUSED' }
             const consumer = `ticket:${decided.ticketId}`
@@ -4497,7 +5200,7 @@ export class Runtime extends Service implements SourceHost {
         })
     }
     private brainProgressNotify(session: string, args: {
-        event_id: string; action: 'notify' | 'silent'; summary?: string; next_action?: string
+        event_id: string; action: 'notify' | 'silent'; summary?: string; next_action?: string; workspace_update?: WorkspaceUpdateInput
     }): Record<string, unknown> {
         const job = this.brainJobs.get(session)
         if (job === undefined) throw new Error('BRAIN_JOB_MISSING')
@@ -4505,6 +5208,9 @@ export class Runtime extends Service implements SourceHost {
         if (args.event_id !== job.callback.eventId) throw new Error('BRAIN_PROGRESS_EVENT_MISMATCH')
         if (job.callback.consumed === true) return { refused: 'This callback event was already consumed in this turn' }
         job.callback.consumed = true
+        // D10: the callback turn carries the optional progress-card patch; it is applied in this same turn, with no
+        // extra LLM round, before the notify/silent expression decision.
+        this.applyCallbackWorkspaceUpdate(job, args.workspace_update)
         if (args.action === 'silent') {
             this.store.set(KV.router.brainNotify(args.event_id), { schema_version: 1, at: new Date().toISOString(), kind: 'notify' })
             this.traceRouter('brain-progress-silent', { logicalSessionId: job.logicalSessionId, eventId: args.event_id })
@@ -4514,6 +5220,28 @@ export class Runtime extends Service implements SourceHost {
         const nextAction = args.next_action === undefined ? undefined : sanitizeProgressText(args.next_action, 200)
         this.enqueueBrainProgressNotice(job, summary, nextAction, false)
         return { action: 'notify', queued: true }
+    }
+    /** D10: attach one callback's ticket to its workspace card and apply the optional bounded patch. */
+    private applyCallbackWorkspaceUpdate(job: BrainJob, update: WorkspaceUpdateInput | undefined): void {
+        const callback = job.callback
+        if (callback === undefined) return
+        const ticket = this.store.tickets.get(callback.ticketId)
+        const slug = ticket?.execution?.project
+        if (slug === undefined || slug === 'general') return
+        const existing = this.store.get(KV.workspaces.record(slug))
+        if (existing === undefined) return
+        const channel = callback.channel
+        const visible = existing.owner === this.managementOwnerId() && (channel.address.kind === 'group'
+            ? existing.audience === 'group' && existing.groupId === channel.thread
+            : existing.audience === 'owner_private')
+        if (!visible) return
+        try {
+            upsertWorkspaceLedger(this.store, slug, update ?? {}, {
+                owner: this.managementOwnerId(), now: new Date().toISOString(), ticketId: callback.ticketId,
+            })
+        } catch (error) {
+            this.traceRouter('workspace-ledger-callback-failed', { ticketId: callback.ticketId, error: String(error) })
+        }
     }
     private enqueueBrainProgressNotice(job: BrainJob, summary: string | undefined, nextAction: string | undefined, fallback: boolean): void {
         const callback = job.callback
@@ -4646,6 +5374,9 @@ export class Runtime extends Service implements SourceHost {
         const cards = job.triggers.map(trigger => ({
             trigger_id: trigger.id, from: trigger.actor.id, at: trigger.at, channel: trigger.channel?.address?.kind ?? 'group',
             text: trigger.text.slice(0, 2000), can_create_project: this.canCreateProject({ ...job, trigger }),
+            // D7: one-off questions/research default to the always-present general workspace; persistent matters may
+            // use create_project. Never inject an absolute projectsRoot path.
+            default_project: 'general',
         }))
         const projectContext = this.injectedContext(handle.agentSessionId, 'registered_projects', JSON.stringify(projectNames))
         const executor = this.store.settings().executor
@@ -4659,6 +5390,16 @@ export class Runtime extends Service implements SourceHost {
             })),
         ]
         const bundleContext = this.injectedContext(handle.agentSessionId, 'worker_bundles', JSON.stringify(bundleCatalog))
+        const ledgerChannel = callback?.channel ?? job.trigger.channel
+        const ledgerOwner = this.managementOwnerId()
+        const ledgerViewer = ledgerChannel?.address?.kind === 'group'
+            ? { owner: ledgerOwner || job.trigger.actor.id, audience: 'group' as const, groupId: ledgerChannel.thread }
+            : ledgerOwner !== '' && job.trigger.actor.id === ledgerOwner
+                ? { owner: ledgerOwner, audience: 'owner_private' as const }
+                : undefined
+        const workspaceContext = callback === undefined && ledgerViewer !== undefined
+            ? this.injectedContext(handle.agentSessionId, 'workspace_ledger', renderWorkspaceLedgerForBrain(this.store, ledgerViewer))
+            : ''
         const contextBlock = callback === undefined ? this.injectedContext(handle.agentSessionId, 'router_context', this.routerContextBlock(job)) : ''
         const seed = rotated ? this.roleHandoffSeed(job.logicalSessionId, 'brain') : ''
         const replyProjection = this.pendingBrainReplyProjection(job.logicalSessionId)
@@ -4667,7 +5408,7 @@ export class Runtime extends Service implements SourceHost {
             state: callback.state, summary: callback.summary, next_action: callback.nextAction, document_kind: callback.documentKind,
         }
         const prompt = callback === undefined
-            ? `Only decide listed trigger cards; call brain_decide with the exact trigger_id for each decision.\n${JSON.stringify(cards)}${projectContext}${bundleContext}${contextBlock}${seed}${replyProjection.text}`
+            ? `Only decide listed trigger cards; call brain_decide with the exact trigger_id for each decision.\n${JSON.stringify(cards)}${projectContext}${bundleContext}${workspaceContext}${contextBlock}${seed}${replyProjection.text}`
             : `Trusted Worker callback, not a new user request. Call brain_progress_notify once with this exact event_id; do not call brain_decide or change ticket state.\n${JSON.stringify(callbackPayload)}${replyProjection.text}`
         const from = agent.session.snapshotEvents().length
         let completed = false
@@ -4711,6 +5452,21 @@ export class Runtime extends Service implements SourceHost {
             this.enqueueDialogue(ignored[0]!.trigger, false, {
                 at: now, messages, ...(basis === '' ? {} : { decisionBasis: basis }),
                 ...(includeMemory && job.memorySummary !== undefined ? { memorySummary: job.memorySummary } : {}),
+            })
+        }
+        // T08 review: a real human workspace_update persisted the card but still owes the user a natural
+        // confirmation through Dialogue (title/status only; never a path or raw model reasoning).
+        const workspaceUpdates = [...job.decisionResults.values()].filter(result => result.kind === 'workspace_update'
+            && result.trigger.human === true && result.trigger.meta?.control !== true && result.suppressDialogue !== true)
+        for (const result of workspaceUpdates) {
+            this.traceRouter('brain-workspace-update-handoff', { logicalSessionId: job.logicalSessionId, triggerId: result.trigger.id,
+                slug: result.workspace?.slug ?? null, status: result.workspace?.status ?? null })
+            this.enqueueDialogue(result.trigger, false, {
+                at: now,
+                messages: [{ at: result.trigger.at, text: result.trigger.text.slice(0, 2000) }],
+                ...(result.decisionBasis === undefined ? {} : { decisionBasis: result.decisionBasis }),
+                ...(result.workspace === undefined ? {} : { workspace: result.workspace }),
+                ...(result.includeMemorySummary === true && job.memorySummary !== undefined ? { memorySummary: job.memorySummary } : {}),
             })
         }
         const ticketIds = new Set([...job.decisionResults.values()].flatMap(result => result.ticketId === undefined ? [] : [result.ticketId]))
@@ -4873,6 +5629,7 @@ export class Runtime extends Service implements SourceHost {
             at: handoff.at,
             ...(handoff.decisionBasis === undefined ? {} : { decision_basis: handoff.decisionBasis }),
             ...(handoff.memorySummary === undefined ? {} : { memory_summary: handoff.memorySummary }),
+            ...(handoff.workspace === undefined ? {} : { workspace: handoff.workspace }),
         })}`
         const sourceEventId = typeof trigger.meta?.source_event_id === 'string' ? trigger.meta.source_event_id : undefined
         return {

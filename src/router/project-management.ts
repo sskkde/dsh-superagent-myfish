@@ -18,6 +18,8 @@ export interface ProjectPendingTask {
   policyEpoch: number
   sessionGeneration: number
   logicalSessionId: string
+  /** Worker capability bundles requested with the original `request_project` decision; absent on legacy records. */
+  toolBundles?: readonly string[]
 }
 
 export interface ProjectApprovalRecord {

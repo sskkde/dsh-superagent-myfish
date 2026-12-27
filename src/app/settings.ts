@@ -1,7 +1,7 @@
 /** Block-scoped settings validation, optimistic concurrency saves, processing pause control, and source policy synchronization. */
 import type { Context } from '@deepseek-ai/cordis'
-import { realpathSync, statSync } from 'node:fs'
-import { dirname } from 'node:path'
+import { mkdirSync, realpathSync, statSync } from 'node:fs'
+import { dirname, isAbsolute, join } from 'node:path'
 import { z } from 'zod'
 import { UserError, type EngineForSettings } from '../core/index.ts'
 import { DialogueConfigSchema, EvalConfigSchema, ExecutorConfigSchema, PolicyConfigSchema, ProjectNameSchema, SettingsSchema, policyEffects, policyVersion } from '../policy.ts'
@@ -83,6 +83,27 @@ export interface SettingsHost {
   readonly setup: Pick<Setup, 'configured' | 'checkAccounts' | 'blockCommands' | 'restart'>
   /** Triggers an immediate pass so work newly allowed by a settings save runs right away. */
   requestPass(): void
+}
+
+/** Cold-start defaults applied atomically by `applyBootstrapExecutorDefaults` (D5). */
+export interface BootstrapExecutorDefaults {
+  /** Preferred projects root when no valid root is configured yet. */
+  readonly projectsRoot?: string
+  /** Preferred `general` directory; defaults to `<projectsRoot>/general`. */
+  readonly generalPath?: string
+  /** Request the deployment-wide `workspace-write` default tier. */
+  readonly defaultTier?: 'workspace-write'
+  /** Enable network research when the caller has verified a search backend is available. */
+  readonly webResearchEnabled?: boolean
+  /** Used to derive `<stateDir>/projects` when no projects root is configured. */
+  readonly stateDir?: string
+}
+
+/** Outcome of `applyBootstrapExecutorDefaults`; `changed` says whether a settings revision was written. */
+export interface BootstrapExecutorDefaultsResult {
+  readonly projectsRoot: string
+  readonly generalPath: string
+  readonly changed: boolean
 }
 
 /**
@@ -238,6 +259,72 @@ export class Settings {
         localProjects: { ...settings.executor.localProjects, [project]: directory } } },
       { source: 'system', block: 'executor', policyVersion: policyVersion(settings), policyChanged: false, notified: [] })
       return { project, directory }
+    })
+  }
+  /**
+   * Removes one managed project registration inside a single store transaction. The non-empty `trashRef`
+   * proves this call came from the trash flow; `general` and directories that are not exactly
+   * `<projectsRoot>/<project>` (such as external mounts) are refused. The directory itself is untouched.
+   */
+  unregisterManagedProject(project: string, trashRef: string): { project: string; directory: string } {
+    if (trashRef.trim() === '') throw new UserError('projectApprovalRequired')
+    ProjectNameSchema.parse(project)
+    if (project === 'general') throw new UserError('localProjectUnavailable', { project, directory: trashRef })
+    return this.host.store.atomic(() => {
+      const settings = this.host.store.settings()
+      if (settings.executor.projectsRoot === '') throw new UserError('localProjectsDisabled')
+      const root = canonicalProjectsRoot(settings.executor.projectsRoot)
+      const directory = settings.executor.localProjects[project]
+      if (directory === undefined) throw new UserError('localProjectUnknown', { project })
+      if (dirname(directory) !== root || directory !== join(root, project)) {
+        throw new UserError('localProjectUnavailable', { project, directory })
+      }
+      const localProjects = Object.fromEntries(Object.entries(settings.executor.localProjects).filter(([name]) => name !== project))
+      this.host.store.saveSettings({ ...settings, executor: { ...settings.executor, localProjects } },
+        { source: 'system', block: 'executor', policyVersion: policyVersion(settings), policyChanged: false, notified: [] })
+      return { project, directory }
+    })
+  }
+  /** Resolve and create the bootstrap projects root, then canonicalize it. */
+  private bootstrapProjectsRoot(defaults: BootstrapExecutorDefaults): string {
+    const explicit = defaults.projectsRoot?.trim() ?? ''
+    const stateDir = defaults.stateDir?.trim() ?? ''
+    const candidate = explicit !== '' ? explicit : stateDir !== '' ? join(stateDir, 'projects') : ''
+    if (candidate === '' || !isAbsolute(candidate)) throw new UserError('localProjectsRootUnavailable', { directory: candidate })
+    mkdirSync(candidate, { recursive: true, mode: 0o700 })
+    return canonicalProjectsRoot(candidate)
+  }
+  /**
+   * Atomically fills the cold-start executor defaults (D5): keep a valid projects root or create
+   * `<stateDir>/projects`, append `general` without overwriting an existing mapping, and opt into
+   * `workspace-write` plus web research when the caller asks. One transaction, at most one revision.
+   */
+  applyBootstrapExecutorDefaults(defaults: BootstrapExecutorDefaults = {}): BootstrapExecutorDefaultsResult {
+    return this.host.store.atomic(() => {
+      const current = this.host.store.settings()
+      let root: string
+      const existing = current.executor.projectsRoot.trim()
+      if (existing !== '') {
+        try { root = canonicalProjectsRoot(existing) } catch { root = this.bootstrapProjectsRoot(defaults) }
+      } else root = this.bootstrapProjectsRoot(defaults)
+      const localProjects = { ...current.executor.localProjects }
+      let generalPath: string
+      if (localProjects.general === undefined) {
+        const candidate = defaults.generalPath?.trim() || join(root, 'general')
+        if (!isAbsolute(candidate)) throw new UserError('localProjectsRootUnavailable', { directory: candidate })
+        mkdirSync(candidate, { recursive: true, mode: 0o700 })
+        generalPath = realpathSync(candidate)
+        if (dirname(generalPath) !== root) throw new UserError('localProjectUnavailable', { project: 'general', directory: generalPath })
+        localProjects.general = generalPath
+      } else generalPath = localProjects.general
+      const defaultTier = defaults.defaultTier === 'workspace-write' ? 'workspace-write' as const : current.executor.defaultTier
+      const webResearchEnabled = current.executor.webResearchEnabled || defaults.webResearchEnabled === true
+      const next = { ...current, executor: { ...current.executor, projectsRoot: root, localProjects, defaultTier, webResearchEnabled } }
+      const changed = JSON.stringify(next) !== JSON.stringify(current)
+      if (changed) {
+        this.host.store.saveSettings(next, { source: 'system', block: 'executor', policyVersion: policyVersion(current), policyChanged: false, notified: [] })
+      }
+      return { projectsRoot: root, generalPath, changed }
     })
   }
   /**

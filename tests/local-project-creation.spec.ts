@@ -88,7 +88,8 @@ function qqGroup(eventId: string, text: string): Trigger {
 }
 
 const deliveries = () => host!.deliveries.mock.calls.map(([call]) => call)
-const promptOf = (sessionId: string) => deliveries().filter(call => call.sessionId === sessionId && call.text.includes('A message reached the Router')).at(-1)?.text ?? ''
+const promptOf = (sessionId: string) => deliveries().filter(call => call.sessionId === sessionId
+  && (call.text.includes('Only decide listed trigger cards') || call.text.includes('A message reached the Router'))).at(-1)?.text ?? ''
 
 async function startBrain(h: Host, trigger: Trigger): Promise<string> {
   h.runtime.receive(trigger)
@@ -142,7 +143,7 @@ describe('managed project creation: positive loop', () => {
     const trigger = qqPrivate('create-1', '请新建一个应用项目')
     const brain = await startBrain(h, trigger)
     const prompt = promptOf(brain)
-    expect(prompt).toContain('"registered_projects":[]')
+    expect(prompt).toContain('registered_projects: []')
     expect(prompt).toContain('"can_create_project":true')
     expect(prompt).not.toContain(root)
     const decided = await h.runTool(brain, 'brain_decide', { trigger_id: trigger.id, kind: 'request_project',
