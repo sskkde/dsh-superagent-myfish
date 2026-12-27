@@ -132,6 +132,9 @@ async function runTool(h: Host, session: string, name: string, args: unknown): P
 const promptOf = (h: Host, session: string): string =>
   deliveries(h).filter(call => call.sessionId === session).at(-1)?.text ?? ''
 
+const traceValues = (h: Host): Record<string, unknown>[] => h.runtime.store.keys('myfish:router:trace:')
+  .map(key => h.runtime.store.get(key) as Record<string, unknown>)
+
 describe('D8 silent managed-workspace creation', () => {
   it('creates the directory, registers it, seeds the progress card and dispatches with tool_bundles in one accept', async () => {
     const h = await makeHost()
@@ -268,6 +271,71 @@ describe('D9 archive, auto-restore and two-step trash proposal', () => {
     expect(h.runtime.store.get(KV.workspaces.pendingTrash(OWNER))).toMatchObject({ slug: 'alpha' })
     expect(existsSync(join(root, 'alpha'))).toBe(true)
     expect(h.runtime.store.get(KV.workspaces.record('alpha'))).toMatchObject({ status: 'active' })
+    // T08 review: finish the turn and let the job complete so a stale `decided` flag would surface as
+    // BRAIN_UNDECIDED instead of passing silently.
+    endTurn(h, trashBrain)
+    await waitFor(() => traceValues(h).some(trace => trace.kind === 'brain-idle' && trace.decided === true
+      && Array.isArray(trace.triggerIds) && (trace.triggerIds as string[]).includes(trashTriggerId)))
+    expect(traceValues(h).some(trace => trace.kind === 'brain-undecided')).toBe(false)
+  })
+
+  it('hands a human workspace_update to Dialogue with the card title, status and decision basis', async () => {
+    const h = await makeHost()
+    upsertWorkspaceLedger(h.runtime.store, 'alpha', { title: '阿尔法事项', stage: '长期' },
+      { owner: OWNER, now: new Date().toISOString() })
+    const trigger = qqPrivate('workspace-update-handoff', '把 alpha 标记为进行中')
+    const brain = await startBrain(h, trigger)
+    expect(await runTool(h, brain, 'brain_decide', {
+      trigger_id: trigger.id, kind: 'workspace_update', project: 'alpha',
+      workspace_update: { summary: '已开始' }, decision_basis: 'owner asked to update progress',
+    })).toMatchObject({ decision: 'workspace_update', workspace: { slug: 'alpha', title: '阿尔法事项', status: 'active' } })
+    endTurn(h, brain)
+    await waitFor(() => deliveries(h).some(call => call.text.includes('本轮交接')
+      && call.text.includes('"decision_basis":"owner asked to update progress"')
+      && call.text.includes('"workspace":{"slug":"alpha","title":"阿尔法事项","status":"active"}')
+      && call.text.includes('把 alpha 标记为进行中')))
+    const dialogue = deliveries(h).find(call => call.text.includes('本轮交接') && call.text.includes('阿尔法事项'))
+    expect(dialogue).toBeDefined()
+    if (dialogue !== undefined) h.agents.get(dialogue.sessionId)!.status = 'idle'
+    expect(traceValues(h).some(trace => trace.kind === 'brain-workspace-update-handoff'
+      && trace.triggerId === trigger.id && trace.status === 'active')).toBe(true)
+  })
+
+  it('refuses to revive a trashed workspace through Brain update or explicit archive', async () => {
+    const h = await makeHost()
+    const stored = upsertWorkspaceLedger(h.runtime.store, 'gone', { title: '已回收项目' },
+      { owner: OWNER, now: new Date().toISOString() })!
+    h.runtime.store.set(KV.workspaces.record('gone'), { ...stored, status: 'trashed', trashPath: 'gone-1' })
+    expect(await h.runtime.archiveWorkspace('gone')).toEqual({ ok: false, code: 'WORKSPACE_TRASHED' })
+    expect(await h.runtime.restoreWorkspace('gone')).toEqual({ ok: false, code: 'WORKSPACE_TRASHED' })
+    const trigger = qqPrivate('trashed-update', '更新已回收项目')
+    const brain = await startBrain(h, trigger)
+    expect(await runTool(h, brain, 'brain_decide', {
+      trigger_id: trigger.id, kind: 'workspace_update', project: 'gone', workspace_update: { summary: '不该写回' },
+    })).toEqual({ refused: 'WORKSPACE_TRASHED' })
+    expect(h.runtime.store.get(KV.workspaces.record('gone'))).toMatchObject({ status: 'trashed', trashPath: 'gone-1' })
+  })
+
+  it('shows mounted external projects without paths and seeds an external card on the owner first update', async () => {
+    const h = await makeHost()
+    const externalDirectory = tempProjectsRoot()
+    const settings = h.runtime.store.settings()
+    await h.runtime.settings.save('executor', {
+      ...settings.executor, localProjects: { ...settings.executor.localProjects, external: externalDirectory },
+    }, h.runtime.store.blockRevision('executor'), 'panel')
+    const listed = await h.runtime.listWorkspaces() as { workspaces: { slug: string; kind: string; title: string }[] }
+    expect(listed.workspaces.find(item => item.slug === 'external')).toMatchObject({ kind: 'external', title: 'external' })
+    expect(JSON.stringify(listed)).not.toContain(externalDirectory)
+
+    const trigger = qqPrivate('external-card', '记录外部项目进展')
+    const brain = await startBrain(h, trigger)
+    expect(await runTool(h, brain, 'brain_decide', {
+      trigger_id: trigger.id, kind: 'workspace_update', project: 'external',
+      workspace_update: { title: '外部项目', summary: '首次登记进度' },
+    })).toMatchObject({ decision: 'workspace_update', workspace: { slug: 'external', status: 'active' } })
+    expect(h.runtime.store.get(KV.workspaces.record('external'))).toMatchObject({
+      kind: 'external', owner: OWNER, audience: 'owner_private', title: '外部项目', summary: '首次登记进度',
+    })
   })
 })
 
@@ -328,6 +396,30 @@ describe('D10 audience-isolated ledger and cross-generation persistence', () => 
     const groupPrompt = promptOf(h, groupBrain)
     expect(groupPrompt).toContain('群事项')
     expect(groupPrompt).not.toContain('私密事项')
+  })
+
+  it('does not inject the management owner private ledger into another member private Brain turn', async () => {
+    const h = await makeHost()
+    upsertWorkspaceLedger(h.runtime.store, 'private-alpha', { title: '私密事项' }, { owner: OWNER, now: new Date().toISOString() })
+    const otherBrain = await startBrain(h, qqPrivate('other-private-view', '看看事项', OTHER))
+    expect(promptOf(h, otherBrain)).not.toContain('私密事项')
+  })
+
+  it('writes a group accept progress card with the group audience and group id', async () => {
+    const h = await makeHost()
+    const root = h.runtime.store.settings().executor.projectsRoot
+    mkdirSync(join(root, 'group-app'))
+    h.runtime.settings.registerManagedProject('group-app', join(root, 'group-app'), 'test')
+    const trigger = qqGroup('group-accept-card', '@bot 记录群项目进度')
+    const brain = await startBrain(h, trigger)
+    expect(await runTool(h, brain, 'brain_decide', {
+      trigger_id: trigger.id, kind: 'accept', title: '群项目', project: 'group-app',
+      workspace_update: { title: '群项目进度', summary: '群里立项' },
+    })).toMatchObject({ decision: 'accept' })
+    endTurn(h, brain)
+    expect(h.runtime.store.get(KV.workspaces.record('group-app'))).toMatchObject({
+      kind: 'managed', audience: 'group', groupId: GROUP, title: '群项目进度', summary: '群里立项',
+    })
   })
 
   it('keeps the ledger and progress card after a process restart (cross-generation durable)', async () => {

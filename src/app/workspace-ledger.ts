@@ -387,6 +387,9 @@ export function upsertWorkspaceLedger(
   if (at === undefined) return undefined
   const updatedAt = new Date(at).toISOString()
   const existing = ledgerRecordOf(store, slug)
+  // T08 review: a trashed workspace was unregistered and lives only under `.trash`; a regular progress update
+  // must never revive it as active/archived (only the dedicated trash/purge flows may touch that state).
+  if (existing?.status === 'trashed') return undefined
   if (existing === undefined) {
     // `general` is seeded on demand; other kinds require an explicit owner from their registration path.
     if (slug !== 'general' && meta.owner === undefined) return undefined
@@ -468,7 +471,8 @@ export function renderWorkspaceLedgerForBrain(store: WorkspaceLedgerStore, viewe
     .sort((left, right) => right.updatedAt.localeCompare(left.updatedAt) || left.slug.localeCompare(right.slug))
     .slice(0, WORKSPACE_LEDGER_RENDER_LIMIT)
   return rows.map(record => {
-    const parts = [`- ${sanitizeLedgerText(record.title || record.slug, 48)}`]
+    const title = sanitizeLedgerText(record.title || record.slug, 48)
+    const parts = [title === record.slug ? `- ${title}` : `- ${title} (${record.slug})`]
     if (record.stage !== '') parts.push(`阶段: ${sanitizeLedgerText(record.stage, 48)}`)
     if (record.summary !== '') parts.push(`进展: ${sanitizeLedgerText(record.summary, 200)}`)
     if (record.nextStep !== '') parts.push(`下一步: ${sanitizeLedgerText(record.nextStep, 120)}`)

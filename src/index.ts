@@ -243,10 +243,11 @@ export async function apply(ctx: Context, config: DeploymentConfig): Promise<voi
       // invoked immediately with the current owner (empty on an unbound instance) and again on every bind/unbind.
       runtime.setOnboardingBindingListener(ownerId => {
         const users = ownerId.trim() === '' ? [] : [ownerId.trim()]
-        runtime.noteRuntimeAllowUsers(users)
         if (typeof bridge?.setRuntimeAllowUsers !== 'function') return
         const result = bridge.setRuntimeAllowUsers(users, { capability: currentCapability() })
-        if (result !== undefined && typeof result === 'object' && result.ok === false) {
+        if (result !== undefined && typeof result === 'object' && result.ok === true) {
+          runtime.noteRuntimeAllowUsers(users)
+        } else if (result !== undefined && typeof result === 'object' && result.ok === false) {
           ctx.logger.warn('dsh-superagent: qq bridge refused the runtime owner allow-list: %s', String(result.code ?? 'unknown'))
         }
       })

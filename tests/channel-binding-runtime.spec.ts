@@ -13,7 +13,7 @@ import { join } from 'node:path'
 import { KV } from '../src/kv.ts'
 import { SettingsSchema } from '../src/policy.ts'
 import type { RuntimeOwnerBindingRecord } from '../src/app/channel-binding.ts'
-import { proposeTrashWorkspace, upsertWorkspaceLedger } from '../src/app/workspace-ledger.ts'
+import { createManagedWorkspaceSilent, proposeTrashWorkspace, upsertWorkspaceLedger } from '../src/app/workspace-ledger.ts'
 import { createQqChannelHost } from '../src/channel/qq-channel.ts'
 import type { Trigger } from '../src/core/index.ts'
 import { startRuntime, type Host } from './fixtures/host.ts'
@@ -250,6 +250,56 @@ describe('runtime unbind and static lock', () => {
   })
 })
 
+describe('five-layer audit bridge acceptance', () => {
+  it('reports channel_whitelist missing when the allow-list sync is refused and ok after an accepted sync', async () => {
+    const h = await boot()
+    h.ctx.reflect.provide('qqBridge', {})
+    h.runtime.setOnboardingBindingListener(() => { throw new Error('HOST_CAPABILITY_REQUIRED') })
+    expect(await h.runtime.bindOwnerManual({ channel: 'qq', accountId: OWNER })).toMatchObject({ ok: true })
+    const refused = await h.runtime.onboardingBootstrap() as { fiveLayerAudit: { layer: string; status: string }[] }
+    expect(refused.fiveLayerAudit.find(item => item.layer === 'channel_whitelist'))
+      .toMatchObject({ status: 'missing', autoFixable: true })
+
+    const accepted: string[][] = []
+    const bridge = { setRuntimeAllowUsers: vi.fn((users: string[]) => ({ ok: true as const, count: users.length })) }
+    h.runtime.setOnboardingBindingListener(ownerId => {
+      const users = ownerId.trim() === '' ? [] : [ownerId.trim()]
+      if (bridge.setRuntimeAllowUsers(users).ok === true) {
+        accepted.push(users)
+        h.runtime.noteRuntimeAllowUsers(users)
+      }
+    })
+    const ok = await h.runtime.onboardingBootstrap() as { fiveLayerAudit: { layer: string; status: string }[] }
+    expect(ok.fiveLayerAudit.find(item => item.layer === 'channel_whitelist')).toMatchObject({ status: 'ok', autoFixable: false })
+    expect(accepted.at(-1)).toEqual([OWNER])
+  })
+
+  it('returns the post-alignment audit and keeps a refused channel layer out of applied', async () => {
+    const h = await boot()
+    h.runtime.store.set(KV.onboarding.channelBindings, bindingRecord())
+    h.ctx.reflect.provide('qqBridge', {})
+    h.runtime.setOnboardingBindingListener(() => { throw new Error('HOST_CAPABILITY_REQUIRED') })
+    const root = mkdtempSync(join(tmpdir(), 'myfish-align-refuse-'))
+    roots.push(root)
+    const current = h.runtime.store.settings()
+    await h.runtime.settings.save('executor', { ...current.executor, projectsRoot: root, localProjects: {} },
+      h.runtime.store.blockRevision('executor'), 'panel')
+    const aligned = await h.runtime.alignOnboardingLayers() as {
+      ok: boolean
+      applied: string[]
+      skipped: string[]
+      audit: { layer: string; status: string }[]
+    }
+    expect(aligned.ok).toBe(true)
+    expect(aligned.applied).not.toContain('channel_whitelist')
+    expect(aligned.skipped).toContain('channel_whitelist')
+    expect(aligned.applied).toEqual(expect.arrayContaining(['source_allowed', 'workspace_ready']))
+    expect(aligned.audit.find(item => item.layer === 'channel_whitelist')).toMatchObject({ status: 'missing' })
+    expect(aligned.audit.find(item => item.layer === 'source_allowed')).toMatchObject({ status: 'ok' })
+    expect(aligned.audit.find(item => item.layer === 'workspace_ready')).toMatchObject({ status: 'ok' })
+  })
+})
+
 describe('two-step natural-language workspace trash', () => {
   function channelHarness(h: Host) {
     const sends: { conversation_id: string; text: string; client_msg_id: string }[] = []
@@ -295,6 +345,22 @@ describe('two-step natural-language workspace trash', () => {
     expect(existsSync(join(projectsRoot, 'alpha'))).toBe(false)
     expect(existsSync(join(projectsRoot, '.trash'))).toBe(true)
     expect(h.runtime.store.get(KV.workspaces.pendingTrash(OWNER))).toBeUndefined()
+
+    const trashed = h.runtime.store.get(KV.workspaces.record('alpha'))!
+    expect(trashed.trashPath).toBeDefined()
+    const purged = await h.runtime.purgeTrashedWorkspace(trashed.trashPath!) as { ok: boolean; entryId: string }
+    expect(purged).toMatchObject({ ok: true, entryId: trashed.trashPath })
+    expect(h.runtime.store.get(KV.workspaces.record('alpha'))).toBeUndefined()
+    const listed = await h.runtime.listWorkspaces() as { workspaces: { slug: string }[] }
+    expect(listed.workspaces.some(item => item.slug === 'alpha')).toBe(false)
+    const rebuilt = createManagedWorkspaceSilent({
+      store: h.runtime.store, settings: h.runtime.settings, managementOwnerId: () => OWNER,
+    }, {
+      project: 'alpha', title: '重建阿尔法', now: new Date().toISOString(),
+      viewer: { owner: OWNER, audience: 'owner_private' },
+    })
+    expect(rebuilt.ok).toBe(true)
+    if (rebuilt.ok) expect(existsSync(rebuilt.directory)).toBe(true)
   })
 
   it('never consumes a trash confirmation from a group message', async () => {

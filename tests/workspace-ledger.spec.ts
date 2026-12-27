@@ -227,6 +227,14 @@ describe('workspace ledger upsert and rendering', () => {
     expect(upsertWorkspaceLedger(store, 'alpha', { summary: '继续推进' }, { now: at(4) })!.status).toBe('active')
   })
 
+  it('never revives a trashed record through a normal update or explicit archive', () => {
+    const store = new MemoryStore()
+    putRecord(store, ledgerRecord('gone', { status: 'trashed', trashPath: 'gone-1' }))
+    expect(upsertWorkspaceLedger(store, 'gone', { summary: '不该复活' }, { now: at(1) })).toBeUndefined()
+    expect(upsertWorkspaceLedger(store, 'gone', { status: 'archived' }, { now: at(2) })).toBeUndefined()
+    expect(store.get(KV.workspaces.record('gone'))).toMatchObject({ status: 'trashed', trashPath: 'gone-1' })
+  })
+
   it('isolates private from group audiences and from other owners', () => {
     const store = new MemoryStore()
     putRecord(store, ledgerRecord('private-item', { title: '私聊事项' }))
@@ -261,6 +269,16 @@ describe('workspace ledger upsert and rendering', () => {
     expect(rendered).not.toContain('已回收')
     expect(rendered).not.toContain(root)
     expect(rendered).not.toContain('/secret')
+    expect(rendered).toContain('- 长事项 (long)｜')
+  })
+
+  it('adds the slug to a row only when the display title differs from it', () => {
+    const store = new MemoryStore()
+    putRecord(store, ledgerRecord('alpha', { title: '阿尔法事项', updatedAt: at(2) }))
+    putRecord(store, ledgerRecord('beta', { title: 'beta', updatedAt: at(1) }))
+    const lines = renderWorkspaceLedgerForBrain(store, { owner: OWNER, audience: 'owner_private' }).split('\n')
+    expect(lines[0]).toBe('- 阿尔法事项 (alpha)')
+    expect(lines[1]).toBe('- beta')
   })
 })
 

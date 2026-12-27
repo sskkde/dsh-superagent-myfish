@@ -12,7 +12,7 @@ import type { } from '@deepseek-ai/dsh-skill'
 import type { } from '@deepseek-ai/dsh-subprocess'
 import type { BaseProfileFields, OnboardingProfileRecord, OnboardingStatus, OvSyncStatus, ProfileWriteAuthContext, ProfileWriteResult, SourceRef } from 'dsh-my-fish'
 import { closeSync, existsSync, fsyncSync, mkdirSync, openSync, readFileSync, renameSync, unlinkSync, writeFileSync } from 'node:fs'
-import { join } from 'node:path'
+import { dirname, join } from 'node:path'
 import { lockSync } from 'proper-lockfile'
 import {
     executionRefOf, executionMatches, Engine, key, liveTicket, runningAssignment, latestAssignment, latestReport, reasonText, threadKey, DIRECT_MAX_DISPATCHES, DIRECT_MAX_TOOL_MS,
@@ -55,6 +55,7 @@ import {
     unarchiveWorkspace,
     upsertWorkspaceLedger,
     type WorkspaceLedgerRecord,
+    type WorkspaceKind,
     type WorkspaceUpdateInput,
 } from './workspace-ledger.ts'
 import { ToolApprovalBroker } from './tool-approvals.ts'
@@ -355,6 +356,8 @@ interface BrainDecisionResult {
     readonly includeMemorySummary?: boolean
     readonly chatOnlyHandoff?: boolean
     readonly suppressDialogue?: boolean
+    /** D10: the progress card written by a workspace_update, carried into the Dialogue handoff. */
+    readonly workspace?: { readonly slug: string; readonly title: string; readonly status: string }
 }
 interface BrainJob {
     readonly trigger: Trigger; readonly triggers: readonly Trigger[]
@@ -390,6 +393,8 @@ interface DialogueHandoff {
     readonly decisionBasis?: string
     readonly memorySummary?: string
     readonly messages?: readonly { readonly at: string; readonly text: string }[]
+    /** D10: the workspace card facts (title/status, never a path) the Dialogue turn should confirm. */
+    readonly workspace?: { readonly slug: string; readonly title: string; readonly status: string }
 }
 interface RoleHistoryEntry {
     readonly id: string
@@ -3219,7 +3224,6 @@ export class Runtime extends Service implements SourceHost {
                 ...input,
                 apply: {
                     extendChannelAllowUsers: ownerId => {
-                        this.runtimeAllowUsers = [...new Set([...this.runtimeAllowUsers, ownerId])]
                         try { this.onboardingBindingListener?.(ownerId) }
                         catch (error) { this.ctx.logger.warn('dsh-superagent: channel allow-list alignment failed: %s', String(error)) }
                     },
@@ -3243,7 +3247,16 @@ export class Runtime extends Service implements SourceHost {
                 },
             })
             await Promise.all(pending)
-            return { ok: true, ...result }
+            // T08 review: report the post-alignment audit and never count a layer whose callback failed (for
+            // example a bridge that refused the runtime allow-list) as applied.
+            const audit = await this.auditOnboardingLayers(binding)
+            const failed = new Set(result.applied.filter(layer => {
+                const row = audit.find(item => item.layer === layer)
+                return row === undefined || row.status !== 'ok'
+            }))
+            const applied = result.applied.filter(layer => !failed.has(layer))
+            const skipped = [...result.skipped, ...result.applied.filter(layer => failed.has(layer))]
+            return { ok: true, audit, applied, skipped }
         } catch (error) {
             this.ctx.logger.warn('dsh-superagent: onboarding alignment failed: %s', String(error))
             return { ok: false, code: 'ALIGN_FAILED', audit: [], applied: [], skipped: [] }
@@ -3262,7 +3275,6 @@ export class Runtime extends Service implements SourceHost {
                 this.store.delete(KV.workspaces.pendingTrash(owner))
             })
         } catch { return { ok: false, code: 'UNBIND_FAILED' } }
-        this.runtimeAllowUsers = []
         try { this.onboardingBindingListener?.('') }
         catch (error) { this.ctx.logger.warn('dsh-superagent: bridge allow-list clear failed: %s', String(error)) }
         try { await this.removeSourceAllowed(owner) }
@@ -3280,12 +3292,27 @@ export class Runtime extends Service implements SourceHost {
 
     /** T05/T06 D10: all ledger rows for the console workspace view; trashed rows carry only a relative trash entry. */
     async listWorkspaces(): Promise<unknown> {
-        const workspaces = this.store.keys(KV.workspaces.record.prefix).flatMap(fullKey => {
+        const bySlug = new Map<string, WorkspaceLedgerRecord>()
+        for (const fullKey of this.store.keys(KV.workspaces.record.prefix)) {
             const slug = fullKey.slice(KV.workspaces.record.prefix.length)
             const record = this.store.get(KV.workspaces.record(slug))
-            return record === undefined ? [] : [record]
-        })
-        return { workspaces, generatedAt: new Date().toISOString() }
+            if (record !== undefined) bySlug.set(slug, record)
+        }
+        // T08 review: mounted projects without a ledger row still appear in the console (names and kinds only,
+        // never host directories). Below-root registrations stay managed; everything else is external.
+        const settings = this.store.settings()
+        const owner = this.managementOwnerId()
+        const generatedAt = new Date().toISOString()
+        for (const slug of Object.keys(settings.executor.localProjects)) {
+            if (bySlug.has(slug)) continue
+            const kind = this.unrecordedWorkspaceKind(slug) ?? 'external'
+            bySlug.set(slug, {
+                slug, kind, owner, audience: 'owner_private', groupId: null,
+                title: kind === 'default_general' ? '通用工作区' : slug,
+                goal: '', stage: '', summary: '', nextStep: '', status: 'active', recentTicketIds: [], updatedAt: generatedAt,
+            })
+        }
+        return { workspaces: [...bySlug.values()], generatedAt }
     }
 
     /** T05/T06 D9: logical archive (never touches disk). `general` is protected. */
@@ -3294,6 +3321,7 @@ export class Runtime extends Service implements SourceHost {
         if (!ProjectNameSchema.safeParse(slug).success) return { ok: false, code: 'INVALID_WORKSPACE_SLUG' }
         const existing = this.store.get(KV.workspaces.record(slug))
         if (existing === undefined) return { ok: false, code: 'WORKSPACE_NOT_FOUND' }
+        if (existing.status === 'trashed') return { ok: false, code: 'WORKSPACE_TRASHED' }
         const record = upsertWorkspaceLedger(this.store, slug, { status: 'archived' },
             { owner: this.managementOwnerId(), now: new Date().toISOString() })
         return record === undefined ? { ok: false, code: 'WORKSPACE_NOT_FOUND' } : { ok: true, workspace: record }
@@ -3302,13 +3330,30 @@ export class Runtime extends Service implements SourceHost {
     /** T05/T06 D9: explicit archived → active restoration. */
     async restoreWorkspace(slug: string): Promise<unknown> {
         if (!ProjectNameSchema.safeParse(slug).success) return { ok: false, code: 'INVALID_WORKSPACE_SLUG' }
+        const existing = this.store.get(KV.workspaces.record(slug))
+        if (existing === undefined) return { ok: false, code: 'WORKSPACE_NOT_FOUND' }
+        if (existing.status === 'trashed') return { ok: false, code: 'WORKSPACE_TRASHED' }
         const record = unarchiveWorkspace(this.store, slug, new Date().toISOString())
         return record === undefined ? { ok: false, code: 'WORKSPACE_NOT_FOUND' } : { ok: true, workspace: record }
     }
 
     /** T05/T06 D9: owner-confirmed physical cleanup of exactly one relative `.trash` entry. */
     async purgeTrashedWorkspace(entryId: string): Promise<unknown> {
-        return purgeTrashedWorkspaceDirectory(this.store.settings().executor.projectsRoot, entryId)
+        const result = purgeTrashedWorkspaceDirectory(this.store.settings().executor.projectsRoot, entryId)
+        if (!result.ok) return result
+        // T08 review: once the directory is gone, drop the matching trashed ledger row so the recycle bin
+        // shrinks and the same workspace name can be created again.
+        try {
+            for (const fullKey of this.store.keys(KV.workspaces.record.prefix)) {
+                const record = this.store.get<WorkspaceLedgerRecord>(fullKey)
+                if (record !== undefined && record.status === 'trashed' && record.trashPath === entryId) {
+                    this.store.delete(fullKey)
+                }
+            }
+        } catch {
+            return { ok: false, code: 'TRASH_PURGE_FAILED' }
+        }
+        return result
     }
 
     /**
@@ -3397,6 +3442,34 @@ export class Runtime extends Service implements SourceHost {
         return record.audience === 'owner_private' && trigger.human === true && trigger.actor.id === owner
     }
 
+    /**
+     * T08 review: the ledger audience implied by the authenticated trigger. A private trigger only counts when
+     * it is the bound management owner's own human message; groups carry their exact group id.
+     */
+    private workspaceAudienceOf(trigger: Trigger): { readonly audience: 'owner_private' | 'group'; readonly groupId?: string } | undefined {
+        const owner = this.managementOwnerId()
+        const channel = trigger.channel
+        if (owner === '' || channel === undefined) return undefined
+        if (channel.address.kind === 'group') return { audience: 'group', groupId: channel.thread }
+        if (trigger.human === true && trigger.actor.id === owner) return { audience: 'owner_private' }
+        return undefined
+    }
+
+    /** T08 review: classification for a mounted project that has no ledger row yet (never leaks its directory). */
+    private unrecordedWorkspaceKind(slug: string): WorkspaceKind | undefined {
+        if (slug === 'general') return 'default_general'
+        const settings = this.store.settings()
+        const directory = settings.executor.localProjects[slug]
+        if (directory === undefined) return undefined
+        try {
+            const canonical = canonicalProjectDirectory(slug, directory)
+            const root = canonicalProjectsRoot(settings.executor.projectsRoot)
+            return dirname(canonical) === root && canonical === join(root, slug) ? 'managed' : 'external'
+        } catch {
+            return 'external'
+        }
+    }
+
     /** A usable DSH web-search service is the "search backend available" signal; never performs a network call. */
     private searchBackendAvailable(): boolean {
         try {
@@ -3481,7 +3554,6 @@ export class Runtime extends Service implements SourceHost {
         // Layer 1 first: the next inbound message must already be allowed by the bridge.
         try { this.onboardingBindingListener?.(owner) }
         catch (error) { this.ctx.logger.warn('dsh-superagent: bridge allow-list sync failed: %s', String(error)) }
-        this.runtimeAllowUsers = [owner]
         // A fresh bind is a new trust epoch for this owner's DM: clear any tombstone left by an earlier unbind. Group
         // scopes are never re-allowed implicitly; they still require the deployment's allowed_groups policy.
         try { this.admission.allow(`qq:private:${owner}`) } catch (error) {
@@ -4172,7 +4244,7 @@ export class Runtime extends Service implements SourceHost {
             return result
         }
         if (args.kind === 'workspace_update') return this.workspaceUpdateDecision(job, trigger, args)
-        if (args.kind === 'request_trash_workspace') return this.requestTrashWorkspaceDecision(activeJob, args)
+        if (args.kind === 'request_trash_workspace') return this.requestTrashWorkspaceDecision(job, activeJob, args)
         if (args.kind !== 'accept' && args.create_project === true) return { refused: 'create_project needs kind=accept' }
 
         let createdWorkspace = false
@@ -4278,11 +4350,21 @@ export class Runtime extends Service implements SourceHost {
             // card in the same decision, with the new ticket appended to recentTicketIds (never an extra LLM turn).
             if (args.project !== undefined && (createdWorkspace || args.workspace_update !== undefined)) {
                 const existing = this.store.get(KV.workspaces.record(args.project))
-                // A group/non-owner turn must never mutate a private card it happened to name.
-                if (createdWorkspace || existing === undefined || this.workspaceVisibleTo(existing, trigger)) {
+                const audience = this.workspaceAudienceOf(trigger)
+                const kind = existing === undefined ? this.unrecordedWorkspaceKind(args.project) : undefined
+                const visible = existing === undefined
+                    ? audience !== undefined && kind !== undefined
+                        && (kind !== 'external' || audience.audience === 'owner_private')
+                    : existing.status !== 'trashed' && audience !== undefined && this.workspaceVisibleTo(existing, trigger)
+                // A group/non-owner turn must never mutate a private card it happened to name; every new card
+                // inherits the trigger's own audience/group id instead of defaulting to owner_private.
+                if ((createdWorkspace || visible) && audience !== undefined) {
                     try {
                         upsertWorkspaceLedger(this.store, args.project, args.workspace_update ?? {}, {
                             owner: this.managementOwnerId(), now: new Date().toISOString(), ticketId,
+                            audience: audience.audience,
+                            ...(audience.groupId === undefined ? {} : { groupId: audience.groupId }),
+                            ...(kind === undefined ? {} : { kind }),
                         })
                     } catch (error) { this.traceRouter('workspace-ledger-write-failed', { triggerId: trigger.id, error: String(error) }) }
                 } else {
@@ -4301,39 +4383,56 @@ export class Runtime extends Service implements SourceHost {
         if (!ProjectNameSchema.safeParse(slug).success) return { refused: 'Invalid workspace name' }
         if (args.workspace_update === undefined) return { refused: 'workspace_update needs workspace_update' }
         const existing = this.store.get(KV.workspaces.record(slug))
-        if (existing === undefined || !this.workspaceVisibleTo(existing, trigger)) return { refused: 'WORKSPACE_NOT_FOUND' }
+        if (existing !== undefined) {
+            if (!this.workspaceVisibleTo(existing, trigger)) return { refused: 'WORKSPACE_NOT_FOUND' }
+            if (existing.status === 'trashed') return { refused: 'WORKSPACE_TRASHED' }
+        }
+        const audience = this.workspaceAudienceOf(trigger)
+        if (audience === undefined) return { refused: 'WORKSPACE_NOT_FOUND' }
+        const kind = existing === undefined ? this.unrecordedWorkspaceKind(slug) : undefined
+        // T08 review: owner-private first update may seed an external (mounted) or legacy managed card; other
+        // channels can only update cards that already exist for their audience.
+        if (existing === undefined && (kind === undefined || audience.audience !== 'owner_private')) {
+            return { refused: 'WORKSPACE_NOT_FOUND' }
+        }
         const record = upsertWorkspaceLedger(this.store, slug, args.workspace_update, {
             owner: this.managementOwnerId(), now: new Date().toISOString(),
+            audience: audience.audience,
+            ...(audience.groupId === undefined ? {} : { groupId: audience.groupId }),
+            ...(kind === undefined ? {} : { kind }),
         })
         if (record === undefined) return { refused: 'WORKSPACE_NOT_FOUND' }
+        if (args.include_memory_summary === true) job.includeMemorySummary = true
         job.decisionResults.set(trigger.id, {
             trigger, kind: 'workspace_update',
             ...(args.decision_basis === undefined ? {} : { decisionBasis: args.decision_basis }),
             includeMemorySummary: args.include_memory_summary === true,
+            workspace: { slug: record.slug, title: record.title, status: record.status },
         })
         job.decided = job.triggers.every(item => job.decisionResults.has(item.id))
         job.decisionKind = 'workspace_update'
         this.removePendingTrigger(job.logicalSessionId, trigger.id)
-        return { decision: 'workspace_update', workspace: { slug: record.slug, status: record.status } }
+        return { decision: 'workspace_update', workspace: { slug: record.slug, title: record.title, status: record.status } }
     }
 
     /** D9: `brain_decide(kind=request_trash_workspace)` writes the five-minute proposal, then Dialogue restates it. */
-    private requestTrashWorkspaceDecision(job: BrainJob, args: { project?: string; decision_basis?: string; include_memory_summary?: boolean }): Record<string, unknown> {
-        if (!this.canCreateProject(job)) return { refused: 'NOT_OWNER_PRIVATE' }
+    private requestTrashWorkspaceDecision(job: BrainJob, view: BrainJob, args: { project?: string; decision_basis?: string; include_memory_summary?: boolean }): Record<string, unknown> {
+        if (!this.canCreateProject(view)) return { refused: 'NOT_OWNER_PRIVATE' }
+        const trigger = view.trigger
         const slug = args.project?.trim() ?? ''
         if (!ProjectNameSchema.safeParse(slug).success) return { refused: 'Invalid workspace name' }
         const proposed = proposeTrashWorkspace(this.store, slug,
             { owner: this.managementOwnerId(), ownerPrivate: true }, new Date().toISOString())
         if (!proposed.ok) return { refused: proposed.code }
-        this.enqueueWorkspaceTrashProposal(job, proposed.proposal)
-        job.decisionResults.set(job.trigger.id, {
-            trigger: job.trigger, kind: 'request_trash_workspace',
+        this.enqueueWorkspaceTrashProposal(view, proposed.proposal)
+        job.decisionResults.set(trigger.id, {
+            trigger, kind: 'request_trash_workspace',
             ...(args.decision_basis === undefined ? {} : { decisionBasis: args.decision_basis }),
             includeMemorySummary: args.include_memory_summary === true,
         })
         job.decided = job.triggers.every(item => job.decisionResults.has(item.id))
         job.decisionKind = 'request_trash_workspace'
-        this.removePendingTrigger(job.logicalSessionId, job.trigger.id)
+        this.removePendingTrigger(job.logicalSessionId, trigger.id)
         return { decision: 'request_trash_workspace', workspace: proposed.proposal }
     }
 
@@ -5292,10 +5391,13 @@ export class Runtime extends Service implements SourceHost {
         ]
         const bundleContext = this.injectedContext(handle.agentSessionId, 'worker_bundles', JSON.stringify(bundleCatalog))
         const ledgerChannel = callback?.channel ?? job.trigger.channel
+        const ledgerOwner = this.managementOwnerId()
         const ledgerViewer = ledgerChannel?.address?.kind === 'group'
-            ? { owner: this.managementOwnerId() || job.trigger.actor.id, audience: 'group' as const, groupId: ledgerChannel.thread }
-            : { owner: this.managementOwnerId() || job.trigger.actor.id, audience: 'owner_private' as const }
-        const workspaceContext = callback === undefined
+            ? { owner: ledgerOwner || job.trigger.actor.id, audience: 'group' as const, groupId: ledgerChannel.thread }
+            : ledgerOwner !== '' && job.trigger.actor.id === ledgerOwner
+                ? { owner: ledgerOwner, audience: 'owner_private' as const }
+                : undefined
+        const workspaceContext = callback === undefined && ledgerViewer !== undefined
             ? this.injectedContext(handle.agentSessionId, 'workspace_ledger', renderWorkspaceLedgerForBrain(this.store, ledgerViewer))
             : ''
         const contextBlock = callback === undefined ? this.injectedContext(handle.agentSessionId, 'router_context', this.routerContextBlock(job)) : ''
@@ -5350,6 +5452,21 @@ export class Runtime extends Service implements SourceHost {
             this.enqueueDialogue(ignored[0]!.trigger, false, {
                 at: now, messages, ...(basis === '' ? {} : { decisionBasis: basis }),
                 ...(includeMemory && job.memorySummary !== undefined ? { memorySummary: job.memorySummary } : {}),
+            })
+        }
+        // T08 review: a real human workspace_update persisted the card but still owes the user a natural
+        // confirmation through Dialogue (title/status only; never a path or raw model reasoning).
+        const workspaceUpdates = [...job.decisionResults.values()].filter(result => result.kind === 'workspace_update'
+            && result.trigger.human === true && result.trigger.meta?.control !== true && result.suppressDialogue !== true)
+        for (const result of workspaceUpdates) {
+            this.traceRouter('brain-workspace-update-handoff', { logicalSessionId: job.logicalSessionId, triggerId: result.trigger.id,
+                slug: result.workspace?.slug ?? null, status: result.workspace?.status ?? null })
+            this.enqueueDialogue(result.trigger, false, {
+                at: now,
+                messages: [{ at: result.trigger.at, text: result.trigger.text.slice(0, 2000) }],
+                ...(result.decisionBasis === undefined ? {} : { decisionBasis: result.decisionBasis }),
+                ...(result.workspace === undefined ? {} : { workspace: result.workspace }),
+                ...(result.includeMemorySummary === true && job.memorySummary !== undefined ? { memorySummary: job.memorySummary } : {}),
             })
         }
         const ticketIds = new Set([...job.decisionResults.values()].flatMap(result => result.ticketId === undefined ? [] : [result.ticketId]))
@@ -5512,6 +5629,7 @@ export class Runtime extends Service implements SourceHost {
             at: handoff.at,
             ...(handoff.decisionBasis === undefined ? {} : { decision_basis: handoff.decisionBasis }),
             ...(handoff.memorySummary === undefined ? {} : { memory_summary: handoff.memorySummary }),
+            ...(handoff.workspace === undefined ? {} : { workspace: handoff.workspace }),
         })}`
         const sourceEventId = typeof trigger.meta?.source_event_id === 'string' ? trigger.meta.source_event_id : undefined
         return {
