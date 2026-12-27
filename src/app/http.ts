@@ -708,10 +708,19 @@ function routes(runtime: HttpHost, ctx: Context, commandReplay: { run<T>(key: st
     'PUT console/qq/file-capability': async ({ body }) => {
       const request = QqFileCapabilityRequest.parse(await body())
       if (runtime.setQqFileCapabilityEnabled === undefined) throw new RouteError(503, 'The QQ file capability API is unavailable')
-      await runtime.setQqFileCapabilityEnabled(request.enabled)
+      const result = (await runtime.setQqFileCapabilityEnabled(request.enabled)) as
+        { ok?: unknown; enabled?: unknown; code?: unknown } | undefined
       const live = runtime.settingsLiveStatus?.()
-      const status = live?.qqFile ?? { enabled: request.enabled, verifiedModes: [] }
-      return consoleQqFileCapability(status)
+      // Never echo the requested flag as state: only the live capability record proves what is enabled.
+      const status = live?.qqFile ?? { enabled: false, verifiedModes: [] }
+      // A refused enable/disable returns a redacted reason code only (never an error text, path or credential).
+      const ok = result?.ok === true
+      const enabled = result?.enabled === true
+      const failed = !ok || (request.enabled ? !enabled : enabled)
+      if (!failed) return consoleQqFileCapability(status)
+      const rawCode = result?.code
+      const code = typeof rawCode === 'string' ? rawCode.replace(/[^A-Za-z0-9_]/g, '').slice(0, 48) : ''
+      return consoleQqFileCapability({ ...status, warning: code || 'FILE_CAPABILITY_UNAVAILABLE' })
     },
     'GET console/memory': async () => {
       const port = runtime.memoryControl?.()

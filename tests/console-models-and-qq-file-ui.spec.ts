@@ -170,6 +170,36 @@ it('saves models/jev blocks through PUT settings/:block and returns redacted QQ 
   expect(setQqFileCapabilityEnabled).toHaveBeenCalledTimes(1)
 })
 
+it('returns a redacted warning when the QQ file capability toggle fails and never echoes the requested flag', async () => {
+  const base = {
+    store: { settings: () => SettingsSchema.parse({}), blockRevision: () => 3, tickets: { get: () => undefined, open: () => [] } },
+    settings: { save: async () => ({ revision: 4, restarting: false }) },
+    sources: { instances: () => [], environments: () => [], declarations: () => [] },
+    health: {}, configured: () => false, machine: { stateDir: '/tmp/state' },
+    settingsLiveStatus: () => LIVE_STATUS,
+  }
+  const failingCall = serve({ ...base, setQqFileCapabilityEnabled: vi.fn(async () => ({ ok: false, enabled: false, code: 'BRIDGE_OFFLINE' })) })
+  const failed = await failingCall('PUT', 'console/qq/file-capability', { enabled: true })
+  expect(failed.status).toBe(200)
+  expect(failed.body).toEqual({ enabled: false, verifiedModes: [], warning: 'BRIDGE_OFFLINE' })
+
+  // A failed enable with only a generic code still surfaces a warning; no error text, path or credential.
+  const genericCall = serve({ ...base, setQqFileCapabilityEnabled: vi.fn(async () => ({ ok: false, enabled: false })) })
+  const generic = await genericCall('PUT', 'console/qq/file-capability', { enabled: true })
+  expect(generic.body).toEqual({ enabled: false, verifiedModes: [], warning: 'FILE_CAPABILITY_UNAVAILABLE' })
+
+  // A disable that did not take effect is a failure too, not a silent success.
+  const disableCall = serve({ ...base, setQqFileCapabilityEnabled: vi.fn(async () => ({ ok: true, enabled: true })) })
+  const disableFailed = await disableCall('PUT', 'console/qq/file-capability', { enabled: false })
+  expect(disableFailed.body).toEqual({ enabled: false, verifiedModes: [], warning: 'FILE_CAPABILITY_UNAVAILABLE' })
+
+  // Without a live status the response never echoes `request.enabled` as state, even when the runtime reports success.
+  const noLiveCall = serve({ ...base, settingsLiveStatus: undefined,
+    setQqFileCapabilityEnabled: vi.fn(async () => ({ ok: true, enabled: true })) })
+  const noLive = await noLiveCall('PUT', 'console/qq/file-capability', { enabled: true })
+  expect(noLive.body).toEqual({ enabled: false, verifiedModes: [] })
+})
+
 it('gates the new routes on same-origin, admitOwner and the management owner binding', async () => {
   const { runtime, probeQqFileCapability, setQqFileCapabilityEnabled } = rpcRuntime()
   for (const route of NEW_ROUTES) {
@@ -351,7 +381,10 @@ it('renders the Models page with read-only DSH default, five cards, source badge
     if (path === 'console/overview') return jsonResponse({ components: [], onboarding: { status: 'completed', visible: false,
       completed: true, profileRevision: 'r1', missingFields: [] }, generatedAt: '2026-12-27T00:00:00.000Z' })
     if (path === 'policy/history') return jsonResponse({ current: 1, policyVersion: 'p1', items: [] })
-    if (path === 'models') return jsonResponse({ default: { provider: 'host', model: 'default' }, groups: [] })
+    if (path === 'models') return jsonResponse({ default: { provider: 'host', model: 'default' }, groups: [
+      { id: 'brain-provider', name: 'Brain Provider', models: [{ id: 'brain-model', name: 'Brain Model',
+        reasoning: { efforts: [{ id: 'high', name: 'High' }] } }] },
+    ] })
     return jsonResponse({ error: 'unexpected' }, 404)
   })
   const { container, root, render } = mountApp(translator(zh))
@@ -372,6 +405,17 @@ it('renders the Models page with read-only DSH default, five cards, source badge
   // Jev shows the variable NAME and configured state — never a secret value.
   expect(text).toContain('JEV_API_KEY')
   expect(text).toContain(zh['models.jevEnvConfigured'].replace('{name}', 'JEV_API_KEY'))
+  // The Brain role card offers catalog-backed datalist suggestions for provider, model and reasoning effort.
+  const brainSection = [...container.querySelectorAll<HTMLElement>('.dt-section')]
+    .find(item => item.textContent?.includes(zh['models.role.brain']))!
+  const lists = [...brainSection.querySelectorAll('datalist')]
+  expect(lists.map(list => [...list.querySelectorAll('option')].map(option => option.value)))
+    .toEqual([['brain-provider'], ['brain-model'], ['high']])
+  expect([...brainSection.querySelectorAll<HTMLInputElement>('input')].map(input => input.getAttribute('list')))
+    .toEqual(lists.map(list => list.id))
+  // Inherited Jev enablement reflects the live configured state (the fixture inherits: enabled === null).
+  const jevSwitch = container.querySelector<HTMLButtonElement>(`button[role="switch"][aria-label="${zh['models.jevEnabled']}"]`)!
+  expect(jevSwitch.getAttribute('aria-checked')).toBe('true')
   // The settings tab shell lists the models group in the navigation.
   expect([...container.querySelectorAll<HTMLElement>('.dt-settings-link')].map(link => link.textContent))
     .toEqual(SETTINGS_GROUPS.map(group => zh[`settingsGroup.${group}` as DshSuperagentKey]))
@@ -435,6 +479,33 @@ it('renders the QQ file capability card with default-off state, probe, byte limi
   await vi.waitFor(() => expect(calls.some(call => call.path === 'console/qq/file-capability' && call.method === 'PUT')).toBe(true))
   expect(calls.find(call => call.path === 'console/qq/file-capability' && call.method === 'PUT')?.body).toEqual({ enabled: false })
   expect(requests.length).toBeGreaterThan(0)
+  await act(async () => { root.unmount() })
+})
+
+it('shows the redacted failure code when the QQ file capability toggle is refused', async () => {
+  const t = translator(zh)
+  installFetch((path) => {
+    if (path === 'state') return jsonResponse({ masterId: 'master', setup: undefined, load: { running: 0, queued: 0, maxWorkers: 1 },
+      paused: false })
+    if (path === 'console/qq/file-capability') return jsonResponse({ enabled: false, verifiedModes: [], warning: 'BRIDGE_OFFLINE' })
+    return jsonResponse({ error: 'unexpected' }, 404)
+  })
+  const onChanged = vi.fn(async () => {})
+  const container = document.createElement('div')
+  document.body.append(container)
+  const root = createRoot(container)
+  await act(async () => {
+    root.render(createElement(PanelProvider, { t, children: createElement(QqFileCapabilityCard,
+      { capability: { enabled: false, verifiedModes: [] }, onChanged }) }))
+  })
+  await settle(); await settle()
+  const enable = [...container.querySelectorAll('button')].find(button => button.textContent === zh['qq.fileEnable'])!
+  expect(enable).toBeTruthy()
+  await act(async () => { enable.click() })
+  await settle(); await settle()
+  await vi.waitFor(() => expect(document.body.textContent)
+    .toContain(zh['qq.fileProbeFailed'].replace('{code}', 'BRIDGE_OFFLINE')))
+  expect(onChanged).toHaveBeenCalled()
   await act(async () => { root.unmount() })
 })
 

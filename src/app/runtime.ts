@@ -85,8 +85,8 @@ import { pullEndNotices } from '../sources/github-pull.ts'
 import { HealthBoard } from '../infra/health.ts'
 import { Outbox } from './outbox.ts'
 import { QQ_SOURCE, type QqBridgeFileResult, type QqOnboardingDispatch, type QqOnboardingInput, type QqOnboardingIntake } from '../channel/qq-channel.ts'
-import { Artifacts } from './artifacts.ts'
-import { consumeMyFishFileApproval, createMyFishFileGate, hasB5FileSupplementMarker, MYFISH_FILE_MAX_BYTES, myFishFileManifestExecutionCode, myFishFileOriginScopeCode, requestMyFishFileApproval } from './myfish-file-gate.ts'
+import { Artifacts, inlineBase64WireBytes } from './artifacts.ts'
+import { consumeMyFishFileApproval, createMyFishFileGate, hasB5FileSupplementMarker, MYFISH_FILE_MAX_BYTES, MYFISH_FILE_REGULAR_MAX_BYTES, myFishFileManifestExecutionCode, myFishFileOriginScopeCode, requestMyFishFileApproval } from './myfish-file-gate.ts'
 import { createRound2TextReservation, hasRound2TextBudgetMarker } from './myfish-round2-text-budget.ts'
 import { bindB6ActionTicket, claimB6ActionEvent, createB6ActionTextReservation, type B6ActionGrant, type B6ActionOwnerAuthority } from './myfish-b6-action-budget.ts'
 import type { B6ModelBudget } from './myfish-b6-model-budget.ts'
@@ -1463,7 +1463,11 @@ export class Runtime extends Service implements SourceHost {
                         const endedHere = store.tickets.get(event.data.ticketId)
                         // #47 D6: a failed/automatic end must not enqueue a `status_only` placeholder seal.
                         const failedEnd = endedHere?.ended?.outcome === 'failed' || event.data.automatic === true
-                        if (endedHere !== undefined && !failedEnd && !endedHere.assignments.some(item => item.report?.document !== undefined)) {
+                        // #48 D7: a short result already delivered as text (`myfish:text-delivery:<ticket>`) never gets a
+                        // mechanical `status_only` placeholder seal — the text delivery is the whole result.
+                        const textDelivered = store.get(`myfish:text-delivery:${event.data.ticketId}`) !== undefined
+                        if (endedHere !== undefined && !failedEnd && !textDelivered
+                            && !endedHere.assignments.some(item => item.report?.document !== undefined)) {
                             runtime.effects.enqueue('artifact_publish', `artifact-status:${event.data.ticketId}`,
                                 { ticketId: event.data.ticketId, mode: 'status_only', reason: event.data.outcome })
                         }
@@ -1592,7 +1596,8 @@ export class Runtime extends Service implements SourceHost {
                 shadow: () => this.jevMode() !== 'bypass',
                 questionRevision: 'jev-q-v1',
                 policyEpoch: () => this.admission.epoch(MYFISH_POLICY_SCOPE),
-                deadlineMs: this.effectiveJevConfig().deadlineMs ?? JEV_DEADLINE_MS_DEFAULT,
+                // #46 D3: read the deadline on every classify so a saved runtime override takes effect on the next call.
+                deadlineMs: () => this.effectiveJevConfig().deadlineMs ?? JEV_DEADLINE_MS_DEFAULT,
             }
             this.jevDynamicEnabled = true
             this.jevAdapter = createJevAdapter(this.jevOptions)
@@ -3974,7 +3979,7 @@ export class Runtime extends Service implements SourceHost {
         const requested = config.enabled === true || mode !== 'off' || (config.endpoint ?? '') !== ''
         let warning: string | undefined
         if (problem !== undefined) warning = problem
-        else if (requested && !envConfigured && (apiKeyEnv.trim() !== '' || configured)) {
+        else if (requested && !envConfigured) {
             warning = apiKeyEnv.trim() === '' ? 'Jev 未配置 apiKeyEnv，旁路已停用并回退 Brain' : `缺少环境变量 ${apiKeyEnv}：Jev 旁路已停用并回退 Brain`
         }
         return { configured, mode, provider, apiKeyEnv, envConfigured, ...(warning === undefined ? {} : { warning }) }
@@ -4076,7 +4081,9 @@ export class Runtime extends Service implements SourceHost {
         return {
             enabled: true, verifiedModes: [...record.staging_modes],
             ...(record.verified_max_file_bytes === undefined ? {} : { maxFileBytes: record.verified_max_file_bytes }),
-            ...(record.verified_max_wire_bytes === undefined ? {} : { maxInlineBytes: record.verified_max_wire_bytes }),
+            // #48 D9: the outward `maxInlineBytes` is the raw decoded limit, not the base64 wire size.
+            ...(record.verified_max_inline_bytes !== undefined ? { maxInlineBytes: record.verified_max_inline_bytes }
+                : record.verified_max_wire_bytes === undefined ? {} : { maxInlineBytes: record.verified_max_wire_bytes }),
             ...(record.verified_at === undefined ? {} : { verifiedAt: record.verified_at }),
         }
     }
@@ -4109,9 +4116,14 @@ export class Runtime extends Service implements SourceHost {
             text_enabled: true,
             file_enabled: true,
             staging_modes: usableModes as ('local_path' | 'shared_path' | 'inline_base64')[],
-            ...(result.maxInlineBytes === undefined ? {} : { verified_max_wire_bytes: result.maxInlineBytes }),
+            // #48 D9: the bridge reports the raw decoded inline limit; the Outbox gate compares base64 wire bytes, so the
+            // record binds BOTH the raw limit (for the redacted status view) and its wire expansion.
+            ...(result.maxInlineBytes === undefined ? {} : {
+                verified_max_wire_bytes: inlineBase64WireBytes(result.maxInlineBytes),
+                verified_max_inline_bytes: result.maxInlineBytes,
+            }),
             ...(result.maxFileBytes === undefined ? {} : { verified_max_file_bytes: result.maxFileBytes }),
-            allowed_mime: ['.md'],
+            allowed_mime: ['.md', '.zip'],
             evidence_refs: ['host-capability-probe'],
             verified_at: new Date().toISOString(),
             config_revision: 1,
@@ -5472,6 +5484,17 @@ export class Runtime extends Service implements SourceHost {
                 const report = assignment.report
                 const attention = ticket.attention !== undefined
                 const state = attention ? 'human_action' : String(event.data.state ?? report?.state ?? '')
+                // #48 D7/D8: a ready result is closed by the ONE delivery path. A report with a sealed document is handled
+                // by the `artifact_publish` effect → `onArtifactPublished`; a summary-only short result is handed to the
+                // controlled `result_delivery` callback here directly. Neither sends the legacy `report:` progress notice.
+                if (state === 'ready') {
+                    if (event.data.hasDocument === true) return
+                    const deliveryText = resolveReportDeliveryText(report)
+                    if (report !== undefined && report.state === 'ready' && isShortTaskResult(deliveryText)) {
+                        this.deliverShortResult(ticket, channel, origin, assignment, report, deliveryText)
+                        return
+                    }
+                }
                 if (!attention && state !== 'ready' && state !== 'blocked' && state !== 'failed') return
                 const eventId = `report:${ticket.id}:${assignment.id}:${String(report?.revision ?? report?.at ?? assignment.endedAt ?? assignment.startedAt ?? '')}`
                 // #47 D6: the raw failure summary is classified to a fixed de-identified category; the raw text never leaves.
@@ -5796,7 +5819,12 @@ export class Runtime extends Service implements SourceHost {
         if (completed) this.markBrainReplyProjection(job.logicalSessionId, replyProjection.receiptIds)
         this.traceRouter('brain-idle', { logicalSessionId: job.logicalSessionId, triggerIds: job.triggers.map(trigger => trigger.id), decided: job.decided })
         if (callback !== undefined) {
-            if (callback.consumed !== true) this.enqueueBrainProgressNotice(job, undefined, undefined, true, 'brain-callback-fallback')
+            if (callback.consumed !== true) {
+                // #48 D7: a Brain turn that ends without consuming a result_delivery callback must not replace the result
+                // with the generic progress fallback; relay the result text to Dialogue through the result-delivery fallback.
+                if (callback.resultDeliveryText !== undefined) this.enqueueResultDeliveryFallback(job, callback, job.trigger)
+                else this.enqueueBrainProgressNotice(job, undefined, undefined, true, 'brain-callback-fallback')
+            }
             this.touchRoleActivity(job.logicalSessionId)
             this.traceRouter('brain-callback-done', { logicalSessionId: job.logicalSessionId, eventId: callback.eventId, consumed: callback.consumed === true })
             return
@@ -6990,6 +7018,30 @@ export class Runtime extends Service implements SourceHost {
         })
     }
     /**
+     * #48 D7/D8: the ONE short-result text delivery path, shared by the ready-report wake and the sealed publication seam.
+     * It records the per-ticket text-delivery marker (suppressing the terminal file notice and any `status_only` seal),
+     * traces the intent, and in local mode hands the text to the controlled `result_delivery` callback; a repository
+     * backend runtime keeps its historical direct Outbox text send so a short result still reaches the owner.
+     */
+    private deliverShortResult(ticket: Ticket, channel: ChannelRef, origin: Trigger | undefined,
+        assignment: Ticket['assignments'][number] | undefined, report: NonNullable<Ticket['assignments'][number]['report']>,
+        deliveryText: string): void {
+        const textIntentId = key('text-delivery', ticket.id, report.at ?? '', String(report.revision ?? ''))
+        this.store.set(`myfish:text-delivery:${ticket.id}`, { intentId: textIntentId, at: report.at ?? new Date().toISOString() })
+        this.traceRouter('task-text-delivery', { ticketId: ticket.id, intentId: textIntentId, chars: deliveryText.length })
+        // Brain callbacks exist only in the local deployment backend (see `wakeBrainForEvent`); a repository-backend
+        // runtime keeps its historical direct Outbox text send so a short result still reaches the owner.
+        const localDeployment = this.configured() && this.setup.deployment.mode === 'local'
+        if (localDeployment) { this.enqueueResultDelivery(ticket, channel, origin, assignment, deliveryText); return }
+        const reportArtifacts = report.document?.artifacts ?? []
+        if (shouldDeliverReportAsText({ channelKind: channel.address.kind, reportBody: deliveryText, artifactCount: reportArtifacts.length })) {
+            this.outbox.send({
+                id: textIntentId, channel, text: deliveryText, kind: 'notice', ticketId: ticket.id,
+                ...(assignment === undefined ? {} : { execution: { ticketId: ticket.id, assignmentId: assignment.id, ownerEpoch: ticket.assignments.length } })
+            })
+        }
+    }
+    /**
      * A sealed document is published: record the unique artifact intent on the ONE Outbox (idempotent by delivery key) and
      * enqueue the Dialogue role's closed task notice. The notice carries only the neutral filename — never the body.
      */
@@ -7050,22 +7102,11 @@ export class Runtime extends Service implements SourceHost {
         // its own group). A private ticket result and every long document/attachment still go only to the owner's DM.
         // It is checked BEFORE the status-only guard so a summary-only ready report (whose ledger fallback manifest is
         // `status_only`) still delivers its short text instead of silently vanishing.
-        if (shortResult) {
-            const textIntentId = key('text-delivery', ticket.id, report?.at ?? '', String(report?.revision ?? ''))
-            this.store.set(`myfish:text-delivery:${ticket.id}`, { intentId: textIntentId, at: report?.at ?? new Date().toISOString() })
-            this.traceRouter('task-text-delivery', { ticketId: ticket.id, intentId: textIntentId, chars: deliveryText.length })
-            // Brain callbacks exist only in the local deployment backend (see `wakeBrainForEvent`); a repository-backend
-            // runtime keeps its historical direct Outbox text send so a short result still reaches the owner.
-            const localDeployment = this.configured() && this.setup.deployment.mode === 'local'
-            if (localDeployment) { this.enqueueResultDelivery(ticket, channel, origin, assignment, deliveryText); return }
-            if (shouldDeliverReportAsText({ channelKind: channel.address.kind, reportBody: deliveryText, artifactCount: reportArtifacts.length })) {
-                this.outbox.send({
-                    id: textIntentId, channel, text: deliveryText, kind: 'notice', ticketId: ticket.id,
-                    ...(assignment === undefined ? {} : { execution: { ticketId: ticket.id, assignmentId: assignment.id, ownerEpoch: ticket.assignments.length } })
-                })
-            }
+        if (shortResult && report !== undefined) {
             // Any other short result (e.g. a group channel in a repository deployment) has no Brain role to relay it;
-            // the marker above still suppresses the file notice, so it ends as a clean text send rather than an approval.
+            // the marker inside `deliverShortResult` still suppresses the file notice, so it ends as a clean text send
+            // rather than an approval.
+            this.deliverShortResult(ticket, channel, origin, assignment, report, deliveryText)
             return
         }
         // #48 D8: a `status_only` placeholder manifest (a ledger-status fallback or a report document of kind status_only)
@@ -7295,6 +7336,12 @@ export class Runtime extends Service implements SourceHost {
         const manifest = this.store.get(KV.artifacts.manifest(info.manifestId))
         const publication = this.store.get(KV.artifacts.publication(info.manifestId))
         const pkg = this.store.get(KV.artifacts.package(info.manifestId))
+        // #48 D9: the regular path allows the 5 MiB inline cap and `.md`/`.zip` packages; the isolated B5 supplement keeps
+        // its original 64 KiB Markdown-only bound.
+        const b5FilesOnly = this.machine.requireB5FileSupplement === true || hasB5FileSupplementMarker(this.store)
+        const maxBytes = b5FilesOnly ? MYFISH_FILE_MAX_BYTES : MYFISH_FILE_REGULAR_MAX_BYTES
+        const extensionAllowed = pkg !== undefined && (pkg.filename.toLowerCase().endsWith('.md')
+            || (!b5FilesOnly && pkg.filename.toLowerCase().endsWith('.zip')))
         if (ownerId === '' || !this.channelPolicyHealthy || policy === undefined || !policy.owner_ids.includes(ownerId)
             || channel.source !== 'qq' || channel.address.kind !== 'private' || channel.thread !== ownerId
             || channel.address.conversation_id !== ownerId || execution === undefined || myFishFileOriginScopeCode(this.store, ticket.id, policy) !== undefined
@@ -7303,7 +7350,8 @@ export class Runtime extends Service implements SourceHost {
             || myFishFileManifestExecutionCode(this.store, manifest, execution) !== undefined
             || manifest.manifest_sha256 === '' || (manifest.audience !== 'owner_private' && manifest.audience !== 'task_private')
             || pkg.package_artifact_id !== key('artifact-package', info.manifestId) || pkg.bytes !== info.bytes || pkg.sha256 !== info.packageSha256
-            || pkg.filename !== info.filename || pkg.bytes <= 0 || pkg.bytes > MYFISH_FILE_MAX_BYTES || !pkg.filename.toLowerCase().endsWith('.md')) {
+            || pkg.filename !== info.filename || pkg.bytes <= 0 || pkg.bytes > maxBytes
+            || !extensionAllowed) {
             this.traceRouter('file-approval-not-issued', { ticketId: ticket.id, intentId, code: 'FILE_APPROVAL_PRECONDITION_FAILED' })
             return
         }
@@ -7316,6 +7364,7 @@ export class Runtime extends Service implements SourceHost {
         this.store.atomic(() => {
             const issued = requestMyFishFileApproval(this.approvals, {
                 ticketId: ticket.id, execution, recipient: ownerId, manifestDigest: manifest.manifest_sha256, fileDelivery,
+                ...(b5FilesOnly ? { b5Strict: true } : {}),
             })
             if (!issued.ok) {
                 this.traceRouter('file-approval-not-issued', { ticketId: ticket.id, intentId, code: issued.code })

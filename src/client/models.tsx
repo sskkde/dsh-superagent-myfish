@@ -5,13 +5,15 @@
  * `apiKeyEnv` variable NAME and shows a redacted "configured / not detected" status — never a secret value).
  * Worker/Eval share `executor.model` / `eval.model` with the Execution and Eval settings pages via direct links.
  */
+import { useEffect, useId, useState } from 'react'
 import { Button, InfoTip, Input, Switch, Tag } from './controls.tsx'
 import { SaveBar } from './draft.tsx'
 import { usePanel } from './provider.tsx'
 import { ConfigHistory, Field, Fields, useBlockDraft, useSettings } from './settings-kit.tsx'
 import { settingsRoute } from './route.ts'
-import { valueLabel } from './text.ts'
+import { errorText, valueLabel } from './text.ts'
 import { Hint, LabelValue, Section } from './widgets.tsx'
+import type { ApiResponse } from '../app/api.ts'
 import type { SettingsEffectiveModel, SettingsEffectiveModels, SettingsJevStatus, SettingsRuntimeBlocks } from './api.ts'
 
 type RoleModel = { provider: string; model: string; reasoningEffort?: string } | null
@@ -107,29 +109,42 @@ export function RoleModelCard({ role, value, onChange, effective, hint }: {
   role: 'brain' | 'dialogue'; value: RoleModel; onChange: (next: RoleModel) => void
   effective: SettingsEffectiveModel | undefined; hint: string
 }) {
-  const { t } = usePanel()
+  const { t, call } = usePanel()
+  const [catalog, setCatalog] = useState<ApiResponse<'GET models'>>()
+  const [error, setError] = useState<string>()
+  useEffect(() => { call('GET models').then(setCatalog, failure => setError(errorText(failure))) }, [call])
+  const id = useId()
   const current = { provider: value?.provider ?? '', model: value?.model ?? '', effort: value?.reasoningEffort ?? '' }
   const set = (next: Partial<typeof current>) => {
     const { provider, model, effort } = { ...current, ...next }
     onChange(provider.trim() || model.trim() || effort.trim()
       ? { provider: provider.trim(), model: model.trim(), ...(effort.trim() ? { reasoningEffort: effort.trim() } : {}) } : null)
   }
+  const models = catalog?.groups.find(group => group.id === current.provider.trim())?.models ?? []
   return <Section title={t(`models.role.${role}`)} hint={hint}>
     <EffectiveLine effective={effective} />
+    {error && <p className="dt-error">{t('modelCatalogError', { error })}</p>}
     <div className="dt-grid3">
       <Field label={t('modelProvider')}>
-        <Input className="dt-mono" spellCheck={false} value={current.provider} placeholder={t('models.inheritProvider')}
+        <Input list={`${id}-providers`} className="dt-mono" spellCheck={false} value={current.provider} placeholder={t('models.inheritProvider')}
           onChange={event => set({ provider: event.target.value })} />
       </Field>
       <Field label={t('modelName')}>
-        <Input className="dt-mono" spellCheck={false} value={current.model} placeholder={t('models.inheritModel')}
+        <Input list={`${id}-models`} className="dt-mono" spellCheck={false} value={current.model} placeholder={t('models.inheritModel')}
           onChange={event => set({ model: event.target.value })} />
       </Field>
       <Field label={t('modelEffort')}>
-        <Input className="dt-mono" spellCheck={false} value={current.effort} placeholder={t('modelEffortDefault')}
+        <Input list={`${id}-efforts`} className="dt-mono" spellCheck={false} value={current.effort} placeholder={t('modelEffortDefault')}
           onChange={event => set({ effort: event.target.value })} />
       </Field>
     </div>
+    <datalist id={`${id}-providers`}>{catalog?.groups.map(group => <option key={group.id}
+      value={group.id}>{group.name}</option>)}</datalist>
+    <datalist id={`${id}-models`}>{models.map(model => <option key={model.id} value={model.id}>{model.name}</option>)}</datalist>
+    <datalist id={`${id}-efforts`}>
+      {(models.find(model => model.id === current.model.trim())?.reasoning?.efforts ?? []).map(effort => <option key={effort.id}
+        value={effort.id}>{effort.name}</option>)}
+    </datalist>
   </Section>
 }
 
@@ -177,6 +192,7 @@ export function JevBlock({ status }: { status: SettingsJevStatus | undefined }) 
   const value = draft.value
   const edit = (next: Partial<JevDraft>) => draft.edit({ ...value, ...next })
   const text = (field: string, next: string | null) => edit({ [field]: next } as Partial<JevDraft>)
+  const enabledChecked = value.enabled === null ? status?.configured === true : value.enabled
   const enabledInherit = value.enabled === null ? t('models.jevEnabledInherit', { value: status?.configured ? t('yes') : t('no') })
     : value.enabled ? t('yes') : t('no')
   return <form className="dt-form dt-block" onSubmit={event => { void draft.submit(event) }}>
@@ -185,7 +201,7 @@ export function JevBlock({ status }: { status: SettingsJevStatus | undefined }) 
       <JevStatusCard status={status} />
       <div className="dt-switch-row">
         <div className="dt-field-head">{t('models.jevEnabled')}: {enabledInherit}</div>
-        <Switch checked={value.enabled === true} label={t('models.jevEnabled')}
+        <Switch checked={enabledChecked} label={t('models.jevEnabled')}
           onChange={checked => edit({ enabled: checked })} />
         {value.enabled !== null && <Button variant="ghost" size="sm" onClick={() => edit({ enabled: null })}>{t('models.inherit')}</Button>}
       </div>

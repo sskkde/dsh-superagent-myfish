@@ -168,6 +168,9 @@ jobs:
             tests/role-models-settings.spec.ts \
             tests/delivery-and-failure-policy.spec.ts \
             tests/ticket-failed-lifecycle.spec.ts \
+            tests/myfish-file-gate.spec.ts \
+            tests/myfish-b5-budget.spec.ts \
+            tests/r4-jev-adapter.spec.ts \
             tests/outbox-inline-base64.spec.ts \
             tests/runtime-role-models-and-jev.spec.ts \
             tests/runtime-failed-and-result-delivery.spec.ts \

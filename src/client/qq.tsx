@@ -219,7 +219,9 @@ export function QqFileCapabilityCard({ capability, onChanged }: {
     setBusy(true)
     try {
       const result = await call('PUT console/qq/file-capability', { body: { enabled } })
-      notify(t(result.enabled ? 'qq.fileEnabledDone' : 'qq.fileDisabledDone'))
+      const done = enabled ? result.enabled === true : result.enabled !== true
+      if (done) notify(t(result.enabled ? 'qq.fileEnabledDone' : 'qq.fileDisabledDone'))
+      else notify(t('qq.fileProbeFailed', { code: result.warning ?? 'unknown' }))
       await onChanged()
     } catch (failure) { notify(errorText(failure)) } finally { setBusy(false) }
   }

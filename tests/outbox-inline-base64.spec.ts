@@ -4,7 +4,7 @@
  * ref as `contentBase64`), falls back to `local_path` otherwise, and reports a redacted reason code through
  * `onArtifactDeliveryFailed` whenever a file intent is refused by the gate or settles as failed/unknown.
  */
-import { mkdirSync, mkdtempSync, rmSync } from 'node:fs'
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterAll, describe, expect, it } from 'vitest'
@@ -40,13 +40,19 @@ const CAPABILITY = (overrides: Partial<ChannelCapabilitiesV1> = {}): ChannelCapa
   allowed_mime: ['.md', '.zip'], evidence_refs: ['r3-isolated-evidence'], config_revision: 1, ...overrides,
 })
 
-async function rig(options: { capability?: ChannelCapabilitiesV1 | false } = {}): Promise<Rig> {
+async function rig(options: {
+  capability?: ChannelCapabilitiesV1 | false
+  /** Workspace attachment entries sealed into the manifest (they make the package a ZIP). */
+  artifacts?: { relative_name: string; mime: string }[]
+  files?: Record<string, Buffer>
+} = {}): Promise<Rig> {
   const stateDir = mkdtempSync(join(tmpdir(), 'outbox-inline-'))
   dirs.push(stateDir)
   const store = new Store(join(stateDir, 'orchestrator.sqlite'), () => {})
   const effects = new Effects(store, { claim: () => ({ set() {}, release() {}, get: () => ({ state: 'ready' as const, detail: '' }) }) }, () => 1_700_000_000_000)
   const workspace = join(stateDir, 'workspace')
   mkdirSync(workspace, { recursive: true })
+  for (const [name, bytes] of Object.entries(options.files ?? {})) writeFileSync(join(workspace, name), bytes)
   let publishHandler: ((payload: { ticketId: string; assignmentId?: string; mode: 'report' | 'status_only'; reason?: string }) => Promise<void>) | undefined
   const artifactEffects = { enqueue: () => {}, cancel: () => {}, idle: async () => {},
     handle: (_kind: string, run: (payload: never) => Promise<void>) => { publishHandler = run as never } } as unknown as Effects
@@ -62,7 +68,7 @@ async function rig(options: { capability?: ChannelCapabilitiesV1 | false } = {})
     id: TICKET_ID, title: 'inline base64 ticket', decisionId: 'decision-1', channels: [],
     assignments: [{ id: 'assignment-1', state: 'ended', createdAt: new Date(1_700_000_000_000).toISOString(), mode: 'direct',
       report: { state: 'ready', summary: 'done', at: new Date(1_700_000_000_000).toISOString(), revision: 1,
-        document: { kind: 'result', body: BODY, artifacts: [] } } }],
+        document: { kind: 'result', body: BODY, artifacts: options.artifacts ?? [] } } }],
     inputs: [], undelivered: [], createdAt: new Date(1_700_000_000_000).toISOString(), updatedAt: new Date(1_700_000_000_000).toISOString(),
     origin: { triggerId: 'trigger-inline-1', triggerIds: ['trigger-inline-1'] },
     ended: { at: new Date(1_700_000_000_000).toISOString(), by: 'executor', outcome: 'completed' },
@@ -140,6 +146,31 @@ describe('outbox inline_base64 delivery (D9 / #48)', () => {
     expect(staged.mode).toBe('local_path')
     expect(staged.contentBase64).toBeUndefined()
     expect(staged.path).not.toBe('')
+    r.store.close()
+  })
+
+  it('delivers a 4 MiB .zip workspace package through inline_base64 under the verified 5 MiB wire cap', async () => {
+    const r = await rig({
+      capability: CAPABILITY({ staging_modes: ['inline_base64'], verified_max_file_bytes: 10 * 1024 * 1024,
+        verified_max_wire_bytes: inlineBase64WireBytes(INLINE_BASE64_MAX_BYTES), allowed_mime: ['.md', '.zip'] }),
+      artifacts: [{ relative_name: 'bundle.bin', mime: 'application/octet-stream' }],
+      files: { 'bundle.bin': Buffer.alloc(4 * 1024 * 1024, 0x61) },
+    })
+    const intentId = await r.sendArtifactIntent()
+    expect(r.failures).toHaveLength(0)
+    expect(r.artifactSends).toHaveLength(1)
+    const { message, staged } = r.artifactSends[0]!
+    // The real sealed package is a ZIP just above 4 MiB: far beyond the old 64 KiB Markdown-only bound.
+    expect(message.artifact.filename.endsWith('.zip')).toBe(true)
+    expect(message.artifact.bytes).toBeGreaterThan(4 * 1024 * 1024)
+    expect(message.artifact.bytes).toBeLessThanOrEqual(INLINE_BASE64_MAX_BYTES)
+    expect(inlineBase64WireBytes(message.artifact.bytes)).toBeLessThanOrEqual(inlineBase64WireBytes(INLINE_BASE64_MAX_BYTES))
+    expect(staged.mode).toBe('inline_base64')
+    expect(staged.path).toBe('')
+    expect(staged.bytes).toBe(message.artifact.bytes)
+    expect(typeof staged.contentBase64).toBe('string')
+    expect(Buffer.from(staged.contentBase64!, 'base64').length).toBe(staged.bytes)
+    expect(r.store.deliveries.get(intentId)?.state).toBe('sent')
     r.store.close()
   })
 

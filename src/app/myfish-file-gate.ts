@@ -9,10 +9,20 @@ import { acceptApproval } from '../router/decide.ts'
 import { Approvals, MYFISH_FILE_UPLOAD_ACTION, type ApprovalRequest, type FileDeliveryApprovalV1 } from '../router/approval.ts'
 import type { Store } from './store.ts'
 import type { Outbox } from './outbox.ts'
-import type { ArtifactManifestV1 } from './artifacts.ts'
+import { INLINE_BASE64_MAX_BYTES, type ArtifactManifestV1 } from './artifacts.ts'
 
 export const MYFISH_FILE_ATTEMPT_LIMIT = 4
 export const MYFISH_FILE_MAX_BYTES = 65_536
+/** #48 D9: the regular (non-B5) private-file cap is the same raw 5 MiB bound the inline-base64 transport accepts. */
+export const MYFISH_FILE_REGULAR_MAX_BYTES = INLINE_BASE64_MAX_BYTES
+/** Regular sealed packages are a Markdown report or a workspace ZIP attachment package. */
+const MYFISH_FILE_REGULAR_EXTENSIONS = ['.md', '.zip'] as const
+/** The isolated B5 supplement keeps its original Markdown-only bound. */
+const MYFISH_FILE_B5_EXTENSIONS = ['.md'] as const
+function fileExtensionAllowed(filename: string, extensions: readonly string[]): boolean {
+  const lower = filename.toLowerCase()
+  return extensions.some(extension => lower.endsWith(extension))
+}
 export const B5_FILE_SUPPLEMENT_RUN_ID = 'r4r5-20261129T090500Z-7c2d94b1'
 export const B5_FILE_SUPPLEMENT_EXPIRES_AT = '2026-12-02T18:00:00+08:00'
 export const B5_FILE_SUPPLEMENT_CASE_WINDOW_MS = 60 * 60 * 1000
@@ -191,6 +201,8 @@ export interface MyFishFileApprovalInput {
   readonly recipient: string
   readonly manifestDigest: string
   readonly fileDelivery: FileDeliveryApprovalV1
+  /** True only for the isolated B5 supplement run: keeps the 64 KiB Markdown-only bound. */
+  readonly b5Strict?: boolean
 }
 
 export interface MyFishFileGate {
@@ -287,9 +299,12 @@ export function requestMyFishFileApproval(approvals: Approvals, input: MyFishFil
     || file.channel.thread !== input.recipient || file.channel.address.conversation_id !== input.recipient) {
     return { ok: false, code: 'FILE_TARGET_NOT_OWNER_PRIVATE' }
   }
+  const b5Strict = input.b5Strict === true
+  const maxBytes = b5Strict ? MYFISH_FILE_MAX_BYTES : MYFISH_FILE_REGULAR_MAX_BYTES
+  const extensions = b5Strict ? MYFISH_FILE_B5_EXTENSIONS : MYFISH_FILE_REGULAR_EXTENSIONS
   if (file.manifestId === '' || file.manifestRevision < 1 || !Number.isSafeInteger(file.manifestRevision)
-    || file.packageArtifactId === '' || !Number.isSafeInteger(file.bytes) || file.bytes <= 0 || file.bytes > MYFISH_FILE_MAX_BYTES
-    || !/^[0-9a-f]{64}$/u.test(file.packageSha256) || !file.filename.toLowerCase().endsWith('.md') || file.noticeKind !== 'terminal') {
+    || file.packageArtifactId === '' || !Number.isSafeInteger(file.bytes) || file.bytes <= 0 || file.bytes > maxBytes
+    || !/^[0-9a-f]{64}$/u.test(file.packageSha256) || !fileExtensionAllowed(file.filename, extensions) || file.noticeKind !== 'terminal') {
     return { ok: false, code: 'FILE_APPROVAL_ARTIFACT_INVALID' }
   }
   const target = `qq:private:${input.recipient}`
@@ -365,7 +380,7 @@ export function consumeMyFishFileApproval(input: {
     const current = ticket === undefined ? undefined : executionRefOf(ticket)
     if (current === undefined || current.ticketId !== request.ticketId || current.assignmentId !== request.assignmentId
       || current.ownerEpoch !== request.ownerEpoch) return { ok: false, code: 'APPROVAL_REF_STALE' } as const
-    const artifactCode = verifySealedArtifact(store, request, file, currentPolicy)
+    const artifactCode = verifySealedArtifact(store, request, file, currentPolicy, hasB5FileSupplementMarker(store))
     if (artifactCode !== undefined) return { ok: false, code: artifactCode } as const
     if (store.receipts.get(request.id) !== undefined) return { ok: false, code: 'FILE_OUTBOX_INTENT_ALREADY_EXISTS' } as const
     const actualInput: MyFishFileApprovalInput = {
@@ -510,8 +525,13 @@ export function createMyFishFileGate(store: Store, options: {
           const artifact = receipt.artifact
           if (artifact === undefined) return { ok: false, code: 'FILE_INTENT_NOT_ARTIFACT' }
           if (receipt.channel.address?.kind !== 'private') return { ok: false, code: 'FILE_TARGET_NOT_PRIVATE' }
-          if (!artifact.filename.toLowerCase().endsWith('.md')) return { ok: false, code: 'FILE_NOT_MARKDOWN' }
-          if (artifact.bytes <= 0 || artifact.bytes > MYFISH_FILE_MAX_BYTES) return { ok: false, code: 'FILE_OVERSIZE' }
+          const b5Strict = supplementSetup.strict
+          if (!fileExtensionAllowed(artifact.filename, b5Strict ? MYFISH_FILE_B5_EXTENSIONS : MYFISH_FILE_REGULAR_EXTENSIONS)) {
+            return { ok: false, code: 'FILE_NOT_MARKDOWN' }
+          }
+          if (artifact.bytes <= 0 || artifact.bytes > (b5Strict ? MYFISH_FILE_MAX_BYTES : MYFISH_FILE_REGULAR_MAX_BYTES)) {
+            return { ok: false, code: 'FILE_OVERSIZE' }
+          }
           if ((store.deliveries.get(intentId)?.attempts ?? 0) > 0) return { ok: false, code: 'FILE_ATTEMPT_CONSUMED' }
           const storedAttempts = store.get(MYFISH_FILE_ATTEMPTS_KEY)
           const used = typeof storedAttempts === 'number' && Number.isSafeInteger(storedAttempts) && storedAttempts >= 0 ? storedAttempts : 0
@@ -534,7 +554,7 @@ export function createMyFishFileGate(store: Store, options: {
           catch { currentPolicy = null }
           if (currentPolicy === undefined || currentPolicy === null) return { ok: false, code: 'CHANNEL_POLICY_UNAVAILABLE' }
           if (!sameIntent(request, intentId, receipt, ownerId, currentPolicy)) return { ok: false, code: 'FILE_APPROVAL_BINDING_MISMATCH' }
-          const artifactCode = verifySealedArtifact(store, request, request.fileDelivery, currentPolicy)
+          const artifactCode = verifySealedArtifact(store, request, request.fileDelivery, currentPolicy, b5Strict)
           if (artifactCode !== undefined) return { ok: false, code: artifactCode }
           if (supplementSetup.strict) {
             const grant = supplementSetup.grant!
@@ -589,7 +609,8 @@ function sameIntent(request: ApprovalRequest, intentId: string, receipt: {
   })
 }
 
-function verifySealedArtifact(store: Store, request: ApprovalRequest, file: FileDeliveryApprovalV1, currentPolicy: MyFishFilePolicy): string | undefined {
+function verifySealedArtifact(store: Store, request: ApprovalRequest, file: FileDeliveryApprovalV1, currentPolicy: MyFishFilePolicy,
+  b5Strict: boolean): string | undefined {
   const originCode = myFishFileOriginScopeCode(store, request.ticketId, currentPolicy)
   if (originCode !== undefined) return originCode
   const manifest = store.get(KV.artifacts.manifest(file.manifestId))
@@ -603,10 +624,12 @@ function verifySealedArtifact(store: Store, request: ApprovalRequest, file: File
     ticketId: request.ticketId, assignmentId: request.assignmentId, ownerEpoch: request.ownerEpoch,
   })
   if (executionCode !== undefined) return executionCode
+  const maxBytes = b5Strict ? MYFISH_FILE_MAX_BYTES : MYFISH_FILE_REGULAR_MAX_BYTES
+  const extensions = b5Strict ? MYFISH_FILE_B5_EXTENSIONS : MYFISH_FILE_REGULAR_EXTENSIONS
   if (pkg === undefined || pkg.package_artifact_id !== file.packageArtifactId || pkg.sha256 !== file.packageSha256
     || pkg.bytes !== file.bytes || pkg.filename !== file.filename || !Number.isSafeInteger(file.bytes)
-    || file.bytes <= 0 || file.bytes > MYFISH_FILE_MAX_BYTES
-    || !/^[0-9a-f]{64}$/u.test(file.packageSha256) || !file.filename.toLowerCase().endsWith('.md')) return 'FILE_PACKAGE_MISMATCH'
+    || file.bytes <= 0 || file.bytes > maxBytes
+    || !/^[0-9a-f]{64}$/u.test(file.packageSha256) || !fileExtensionAllowed(file.filename, extensions)) return 'FILE_PACKAGE_MISMATCH'
   if (file.intentId !== request.id || file.deliveryKey !== request.id) return 'FILE_DELIVERY_KEY_MISMATCH'
   return undefined
 }

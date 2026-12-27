@@ -5,6 +5,7 @@
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { SettingsSchema } from '../src/policy.ts'
 import { KV } from '../src/kv.ts'
+import { inlineBase64WireBytes } from '../src/app/artifacts.ts'
 import { classifyWorkerFailure, resolveReportDeliveryText } from '../src/app/intent.ts'
 import { startRuntime, type Host } from './fixtures/host.ts'
 
@@ -101,6 +102,37 @@ function readyShortTicket(host: Host, id: string, text: string, opts: { groupOri
   runtime.onArtifactPublished({ ticketId, manifestId: `manifest-short-${id}`, manifestRevision: 1,
     filename: 'report.md', bytes: 128, packageSha256: 'a'.repeat(64) })
   return ticketId
+}
+
+/** A running delegated local ticket (no report yet) for a real `engine.report` round trip. */
+function reportableTicket(host: Host, id: string, opts: { groupOrigin?: boolean } = {}): { ticketId: string; assignmentId: string } {
+  // The artifact port authorizes publication against the current trusted channel policy (fail-closed without it).
+  host.runtime.setChannelPolicySource(() => ({ owner_ids: [OWNER], allowed_groups: [] }))
+  const triggerId = `qq-event-report-${id}`
+  const trigger = {
+    id: triggerId, source: 'qq', threads: [{ source: 'qq', id: OWNER }],
+    actor: { source: 'qq', id: OWNER }, human: true, addressed: 'direct' as const, at: '2026-12-27T00:00:00.000Z', text: '执行任务',
+    channel: opts.groupOrigin
+      ? { source: 'qq', thread: '20001', address: { conversation_id: '20001', kind: 'group' as const } }
+      : { source: 'qq', thread: OWNER, address: { conversation_id: OWNER, kind: 'private' as const } },
+    meta: {},
+  }
+  host.runtime.store.triggers.save(trigger as never)
+  const ticketId = `ticket-report-${id}`
+  const at = '2026-12-27T00:00:00.000Z'
+  const assignmentId = `assignment-${id}`
+  const ticket = {
+    id: ticketId, title: `report ${id}`, decisionId: `decision-${id}`,
+    mandate: { strength: 'explicit' as const, policyVersion: 'p1', basis: { via: 'addressed' as const, addressed: 'direct' as const },
+      actor: { source: 'qq', id: OWNER }, scope: `qq:${opts.groupOrigin ? 'group:20001' : `private:${OWNER}`}` },
+    channels: [trigger.channel], assignments: [{ id: assignmentId, state: 'running' as const, createdAt: at, startedAt: at, mode: 'delegated' as const }],
+    inputs: [], undelivered: [], createdAt: at, updatedAt: at, origin: { triggerId, triggerIds: [triggerId] }, ledgerRevision: 1,
+    taskChannel: QQ_PRIVATE_CHANNEL,
+    execution: { backend: 'local' as const, project: 'general', directory: '/tmp/general', tier: 'read-only' as const,
+      baseTier: 'read-only' as const, tierSource: 'global' as const, tierRevision: 't', projectRevision: 'p', name: 'general', assignment: '' },
+  }
+  host.runtime.store.tickets.save(ticket as never)
+  return { ticketId, assignmentId }
 }
 
 function qqPrivateKind(host: Host, sent: { channel: string; conversation_id: string; text: string; name?: string; mode?: string }[]) {
@@ -238,6 +270,91 @@ describe('short-result natural delivery and status_only zero approval (D7/D8)', 
     expect(traces(host, 'file-approval-not-issued').length).toBe(0)
     expect(host.runtime.store.receipts.list('ticket-short-short-summary').filter(r => r.artifact !== undefined)).toHaveLength(0)
   })
+
+  it('wakes Brain once for a summary-only ready report (no legacy ready notice, no status_only seal)', async () => {
+    const host = await startRuntime(undefined, { local: true })
+    h = host
+    setRoleCore(host)
+    const { ticketId, assignmentId } = reportableTicket(host, 'summary-ready')
+    host.runtime.engine.report({ ticketId, assignmentId, ownerEpoch: 1 }, { state: 'ready', summary: '结论：摘要直达。' })
+    await until(() => host.deliveries.mock.calls.some(([c]) => c.sessionId.startsWith('role-') && c.text.includes('result_text')))
+    const brainCall = host.deliveries.mock.calls.map(([c]) => c).find(c => c.sessionId.startsWith('role-') && c.text.includes('result_text'))!
+    expect(brainCall.text).toContain('"state":"result"')
+    expect(brainCall.text).toContain('result_text')
+    expect(brainCall.text).toContain('结论：摘要直达。')
+    // Only the one result_delivery callback woke Brain; the legacy ready progress notice is gone.
+    expect(traces(host, 'brain-callback-enqueued').filter(t => t.ticketId === ticketId)).toHaveLength(1)
+    const ticketTexts = host.deliveries.mock.calls.map(([c]) => c.text).filter(text => text.includes(ticketId))
+    expect(ticketTexts.some(text => text.includes('任务已产出结果，等待交付') || text.includes('"state":"ready"'))).toBe(false)
+    // No status_only artifact_publish was enqueued or sealed for the already-delivered text result.
+    expect(host.runtime.store.get(`myfish:text-delivery:${ticketId}`)).toBeDefined()
+    expect(traces(host, 'status-only-no-file-approval')).toHaveLength(0)
+    const manifests = host.runtime.store.keys('artifact-manifest:')
+      .map(key => host.runtime.store.get<Record<string, unknown>>(key))
+      .filter(manifest => manifest?.ticket_id === ticketId)
+    expect(manifests).toHaveLength(0)
+    expect(host.runtime.store.receipts.list(ticketId).filter(r => r.artifact !== undefined)).toHaveLength(0)
+  })
+
+  it('wakes Brain once for a short documentBody report through the real artifact_publish path', async () => {
+    const host = await startRuntime(undefined, { local: true })
+    h = host
+    setRoleCore(host)
+    const { ticketId, assignmentId } = reportableTicket(host, 'doc-ready')
+    host.runtime.engine.report({ ticketId, assignmentId, ownerEpoch: 1 },
+      { state: 'ready', summary: 'done', documentBody: '结论：文档短结果。' })
+    await until(() => traces(host, 'task-text-delivery').filter(t => t.ticketId === ticketId).length === 1)
+    await until(() => host.deliveries.mock.calls.some(([c]) => c.sessionId.startsWith('role-') && c.text.includes('result_text')))
+    const brainCall = host.deliveries.mock.calls.map(([c]) => c).find(c => c.sessionId.startsWith('role-') && c.text.includes('result_text'))!
+    expect(brainCall.text).toContain('"state":"result"')
+    expect(brainCall.text).toContain('结论：文档短结果。')
+    expect(traces(host, 'brain-callback-enqueued').filter(t => t.ticketId === ticketId)).toHaveLength(1)
+    expect(traces(host, 'status-only-no-file-approval')).toHaveLength(0)
+    const ticketTexts = host.deliveries.mock.calls.map(([c]) => c.text).filter(text => text.includes(ticketId))
+    expect(ticketTexts.some(text => text.includes('任务已产出结果，等待交付') || text.includes('"state":"ready"'))).toBe(false)
+    expect(host.runtime.store.receipts.list(ticketId).filter(r => r.artifact !== undefined)).toHaveLength(0)
+  })
+
+  it('relays the result text to Dialogue when Brain goes idle without calling brain_progress_notify', async () => {
+    const host = await startRuntime(undefined, { local: true })
+    h = host
+    setRoleCore(host)
+    readyShortTicket(host, 'brain-idle', 'Brain 正常空闲但漏调通知的短结果')
+    await until(() => host.deliveries.mock.calls.some(([c]) => c.sessionId.startsWith('role-') && c.text.includes('result_text')))
+    const brain = host.deliveries.mock.calls.map(([c]) => c).find(c => c.sessionId.startsWith('role-') && c.text.includes('result_text'))!.sessionId
+    // Normal idle without consuming the callback: the result-delivery fallback must keep the result text.
+    host.agents.get(brain)!.status = 'idle'
+    await until(() => host.deliveries.mock.calls.some(([c]) => c.text.includes('本轮是任务结果交付')))
+    const dialogueCall = host.deliveries.mock.calls.map(([c]) => c).find(c => c.text.includes('本轮是任务结果交付'))!
+    expect(dialogueCall.text).toContain('Brain 正常空闲但漏调通知的短结果')
+    expect(dialogueCall.text).toContain('result_text')
+    expect(dialogueCall.text).not.toContain('Express this fixed progress fallback')
+    expect(traces(host, 'brain-callback-fallback')).toHaveLength(0)
+    expect(traces(host, 'result-delivery-fallback').length).toBeGreaterThanOrEqual(1)
+  })
+
+  it('keeps a group-origin short result on the owner-private task channel and never opens a group Dialogue turn', async () => {
+    const host = await startRuntime(undefined, { local: true })
+    h = host
+    setRoleCore(host)
+    const ticketId = readyShortTicket(host, 'group-short', '群任务短结果。', { groupOrigin: true, summaryOnly: true })
+    await until(() => host.deliveries.mock.calls.some(([c]) => c.sessionId.startsWith('role-') && c.text.includes('result_text')))
+    const brainCall = host.deliveries.mock.calls.map(([c]) => c).find(c => c.sessionId.startsWith('role-') && c.text.includes('result_text'))!
+    expect(brainCall.text).toContain('群任务短结果。')
+    // R1-1: the Brain callback logical session is the owner's private DM, never the origin group.
+    const queued = traces(host, 'brain-callback-enqueued').filter(t => t.ticketId === ticketId)
+    expect(queued.some(t => t.logical === `brain:private:${OWNER}`)).toBe(true)
+    expect(queued.some(t => String(t.logical).startsWith('brain:group:'))).toBe(false)
+    const brain = brainCall.sessionId
+    const eventId = `result:${ticketId}:${host.runtime.store.tickets.get(ticketId)!.assignments[0]!.report!.revision}`
+    await host.runTool(brain, 'brain_progress_notify', { event_id: eventId, action: 'notify' })
+    host.agents.get(brain)!.status = 'idle'
+    await until(() => host.deliveries.mock.calls.some(([c]) => c.text.includes('本轮是任务结果交付')))
+    const dialogueCall = host.deliveries.mock.calls.map(([c]) => c).find(c => c.text.includes('本轮是任务结果交付'))!
+    expect(dialogueCall.text).toContain('私聊结果限制 1–3 条短气泡')
+    expect(traces(host, 'dialogue-turn-start').some(t => t.logicalSessionId === `dialogue:private:${OWNER}`)).toBe(true)
+    expect(traces(host, 'dialogue-turn-start').some(t => String(t.logicalSessionId).startsWith('dialogue:group:'))).toBe(false)
+  })
 })
 
 describe('QQ file capability gate and failure receipt (D9/D10)', () => {
@@ -258,6 +375,10 @@ describe('QQ file capability gate and failure receipt (D9/D10)', () => {
     const record = h.runtime.store.get(KV.channel.capability('qq'))!
     expect(record.file_enabled).toBe(true)
     expect(record.staging_modes).toContain('inline_base64')
+    // The bridge's raw decoded inline limit is stored as BOTH the view value and its base64 wire bound.
+    expect(record.verified_max_wire_bytes).toBe(inlineBase64WireBytes(5_242_880))
+    expect(record.verified_max_inline_bytes).toBe(5_242_880)
+    expect(record.allowed_mime).toEqual(expect.arrayContaining(['.md', '.zip']))
     // Disabling revokes file_enabled without deleting the evidence record.
     const disabled = await h.runtime.setQqFileCapabilityEnabled(false)
     expect(disabled).toEqual({ ok: true, enabled: false })

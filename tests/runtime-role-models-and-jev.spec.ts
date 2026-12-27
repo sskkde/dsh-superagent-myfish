@@ -154,4 +154,25 @@ describe('Jev dynamic hot reload (D3)', () => {
     await expect(dynamic.send({}, new AbortController().signal)).rejects.toThrow()
     expect(fetchSpy).not.toHaveBeenCalled()
   })
+
+  it('warns when a Jev route is requested but no apiKeyEnv is configured', async () => {
+    h = await startRuntime()
+    const settings = h.runtime.store.settings()
+    h.runtime.store.saveSettings(SettingsSchema.parse({ ...settings,
+      jev: { enabled: true, provider: 'openai-chat', mode: 'shadow', endpoint: 'https://example.invalid', model: 'small', apiKeyEnv: null } }))
+    const status = h.runtime.jevModelStatus()
+    expect(status.envConfigured).toBe(false)
+    expect(status.configured).toBe(false)
+    expect(status.warning).toBe('Jev 未配置 apiKeyEnv，旁路已停用并回退 Brain')
+  })
+
+  it('reads a saved deadlineMs on the next classify instead of freezing the startup value', async () => {
+    h = await startRuntime()
+    const options = (h.runtime as unknown as { jevOptions: { deadlineMs: number | (() => number) } }).jevOptions
+    expect(typeof options.deadlineMs).toBe('function')
+    expect((options.deadlineMs as () => number)()).toBe(1500)
+    const settings = h.runtime.store.settings()
+    h.runtime.store.saveSettings(SettingsSchema.parse({ ...settings, jev: { ...settings.jev, deadlineMs: 5000 } }))
+    expect((options.deadlineMs as () => number)()).toBe(5000)
+  })
 })

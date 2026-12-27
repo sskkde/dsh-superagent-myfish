@@ -92,6 +92,8 @@ export interface ChannelCapabilitiesV1 {
     file_enabled: boolean
     staging_modes: ('local_path' | 'shared_path' | 'inline_base64')[]
     verified_max_file_bytes?: number
+    /** The verified raw decoded inline limit (the wire limit is `verified_max_wire_bytes`, its base64 expansion). */
+    verified_max_inline_bytes?: number
     verified_max_wire_bytes?: number
     allowed_mime: string[]
     evidence_refs: string[]
