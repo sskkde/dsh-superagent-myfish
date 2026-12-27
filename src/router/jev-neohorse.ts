@@ -1,6 +1,7 @@
 /** TokenRhythm NeoHorse Jev HTTP transport. It only adapts the bounded route/privacy Choice contract. */
 import type { JevRequest, JevTransport } from './jev-port.ts'
 import type { JevDeploymentConfig } from '../deployment.ts'
+import { JEV_API_KEY_ENV_PATTERN } from '../policy.ts'
 
 export const NEOHORSE_JEV_MODEL = 'NeoHorse-Jev-4B'
 const ROUTE_QUESTION_ID = 'route_intent'
@@ -32,15 +33,43 @@ function isRecord(value: unknown): value is Record<string, unknown> {
 }
 
 const ALLOWED_JEV_PATHS = new Set(['/v1/decision', '/v1/systemone'])
+const LOOPBACK_HOSTS = new Set(['127.0.0.1', 'localhost'])
 
-function decisionEndpoint(value: string): string {
+/**
+ * #46 D2: pure endpoint validation shared by the settings save path and the transport factories.
+ * Only `https://` or loopback `http://127.0.0.1` / `http://localhost` are accepted (never credentials, query or fragment).
+ * A bare service root defaults to `/v1/decision`; an exact `/v1/decision` or `/v1/systemone` stays as given.
+ * @throws Error with a generic message (never echoing the endpoint) when the endpoint is invalid.
+ */
+export function jevNeoHorseEndpoint(value: string): string {
+  if (typeof value !== 'string' || value.trim() === '' || value !== value.trim()) throw new Error('Invalid Jev decision endpoint')
   let url: URL
   try { url = new URL(value) } catch { throw new Error('Invalid Jev decision endpoint') }
   if (url.protocol !== 'https:' && url.protocol !== 'http:') throw new Error('Invalid Jev decision endpoint')
   if (url.username || url.password || url.search || url.hash) throw new Error('Invalid Jev decision endpoint')
+  if (url.protocol === 'http:' && !LOOPBACK_HOSTS.has(url.hostname)) {
+    throw new Error('Jev endpoint must be https:// or local http://127.0.0.1 / http://localhost')
+  }
   if (url.pathname === '' || url.pathname === '/') url.pathname = '/v1/decision'
   if (!ALLOWED_JEV_PATHS.has(url.pathname)) throw new Error('Jev endpoint must target /v1/decision or /v1/systemone')
   return url.toString()
+}
+
+/** #46 D2: whether a runtime settings `apiKeyEnv` value is an environment variable name or an empty (inherit) value. */
+export function isValidJevApiKeyEnv(value: string | null | undefined): boolean {
+  return value === null || value === undefined || value === '' || JEV_API_KEY_ENV_PATTERN.test(value)
+}
+
+/**
+ * #46 D2/D3: validate the operational Jev fields of a merged configuration and return a generic, secret-free problem
+ * message (never echoing the endpoint or any environment value), or `undefined` when valid.
+ */
+export function jevNeoHorseConfigProblem(config: JevDeploymentConfig): string | undefined {
+  if (config.apiKeyEnv !== undefined && config.apiKeyEnv !== '' && !JEV_API_KEY_ENV_PATTERN.test(config.apiKeyEnv)) return 'apiKeyEnv must be an environment variable name'
+  if (config.endpoint !== undefined && config.endpoint !== '') {
+    try { jevNeoHorseEndpoint(config.endpoint) } catch (error) { return error instanceof Error ? error.message : 'Invalid Jev decision endpoint' }
+  }
+  return undefined
 }
 
 /**
@@ -55,7 +84,7 @@ export function createJevNeoHorseTransport(options: JevNeoHorseTransportOptions)
     throw new Error('Jev endpoint, model and API key are required')
   }
   if (options.model !== NEOHORSE_JEV_MODEL) throw new Error('Unsupported NeoHorse Jev model')
-  const endpoint = decisionEndpoint(options.endpoint)
+  const endpoint = jevNeoHorseEndpoint(options.endpoint)
   const endpointPath = new URL(endpoint).pathname
   const fetchImpl = options.fetchImpl ?? globalThis.fetch
   if (typeof fetchImpl !== 'function') throw new Error('Fetch is unavailable for NeoHorse Jev transport')
@@ -120,7 +149,8 @@ export function createConfiguredJevNeoHorseTransport(
   env: NodeJS.ProcessEnv = process.env,
 ): JevTransport | undefined {
   if (config.enabled !== true || !config.endpoint?.trim() || !config.model?.trim() || !config.apiKeyEnv?.trim()) return undefined
+  if (!JEV_API_KEY_ENV_PATTERN.test(config.apiKeyEnv)) return undefined
   const apiKey = env[config.apiKeyEnv]
   if (!apiKey?.trim()) return undefined
-  return createJevNeoHorseTransport({ endpoint: config.endpoint, model: config.model, apiKey })
+  try { return createJevNeoHorseTransport({ endpoint: config.endpoint, model: config.model, apiKey }) } catch { return undefined }
 }

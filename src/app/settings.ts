@@ -4,12 +4,14 @@ import { mkdirSync, realpathSync, statSync } from 'node:fs'
 import { dirname, isAbsolute, join } from 'node:path'
 import { z } from 'zod'
 import { UserError, type EngineForSettings } from '../core/index.ts'
-import { DialogueConfigSchema, EvalConfigSchema, ExecutorConfigSchema, PolicyConfigSchema, ProjectNameSchema, SettingsSchema, policyEffects, policyVersion } from '../policy.ts'
+import { DialogueConfigSchema, EvalConfigSchema, ExecutorConfigSchema, JevSettingsSchema, PolicyConfigSchema, ProjectNameSchema, RoleModelsConfigSchema, SettingsSchema, policyEffects, policyVersion } from '../policy.ts'
 import type { Settings as SettingsValue, SettingsBlock, SettingsOrigin, SettingsSave } from '../policy.ts'
 import type { SourceHost } from '../sources/host.ts'
 import type { HealthBoard, HealthEntry } from '../infra/health.ts'
 import type { SourceRegistry } from '../sources/registry.ts'
 import { resolveRoleModel } from './role-models.ts'
+import { jevConfigProblem } from '../router/jev-openai-chat.ts'
+import type { JevDeploymentConfig } from '../deployment.ts'
 import { canonicalLocalProjects, canonicalProjectsRoot } from './local-projects.ts'
 import { changedPaths, settingsNotice } from './notices.ts'
 import type { Sessions } from './sessions.ts'
@@ -23,6 +25,35 @@ import { KV } from '../kv.ts'
  */
 export class SettingsConflict extends Error {}
 const now = (): string => new Date().toISOString()
+/**
+ * #46 D2: validate the runtime Jev override block beyond the field schema — endpoint scheme/path for the provider and
+ * the `apiKeyEnv` variable name. Raised as a ZodError (HTTP 400 `Invalid settings: jev`) and never echoing a secret.
+ */
+const jevSettingsSchema = JevSettingsSchema.superRefine((value, context) => {
+  if (value.endpoint === null || value.endpoint === '' || value.endpoint === undefined) return
+  // A block without its own provider inherits the deployment YAML provider, which is not readable here; accept either
+  // provider's path convention so a partial override never fails on the other provider's path.
+  const providers = value.provider === null ? (['neohorse', 'openai-chat'] as const) : [value.provider]
+  let problem: string | undefined
+  for (const provider of providers) {
+    problem = jevConfigProblem(runtimeConfigFromSettings({ ...value, provider }))
+    if (problem === undefined) break
+  }
+  if (problem !== undefined) context.addIssue({ code: 'custom', path: ['endpoint'], message: problem })
+})
+/** Map the runtime `jev` settings block onto the transport-facing deployment config shape. */
+function runtimeConfigFromSettings(jev: SettingsValue['jev']): JevDeploymentConfig {
+  return {
+    enabled: jev.enabled ?? undefined,
+    provider: jev.provider ?? undefined,
+    mode: jev.mode ?? undefined,
+    endpoint: jev.endpoint ?? undefined,
+    model: jev.model ?? undefined,
+    apiKeyEnv: jev.apiKeyEnv ?? undefined,
+    deadlineMs: jev.deadlineMs ?? undefined,
+    bypassMinConfidence: jev.bypassMinConfidence ?? undefined,
+  }
+}
 /** Executor settings that control shell execution paths, prepare commands, and command shims. */
 const environment = ({ executor }: SettingsValue) => JSON.stringify([executor.directory, executor.projectsRoot, executor.prepare, executor.blockedCommands, executor.localProjects, executor.defaultTier,
   executor.webResearchEnabled, executor.networkDeniedProjects, executor.customBundles])
@@ -33,7 +64,7 @@ interface Block {
   merge(settings: SettingsValue, value: unknown, id: string): SettingsValue
   guard?(current: SettingsValue, candidate: SettingsValue, origin: SettingsOrigin): void
 }
-const BLOCKS: Record<'policy' | 'eval' | 'executor' | 'dialogue' | 'source', Block> = {
+const BLOCKS: Record<'policy' | 'eval' | 'executor' | 'dialogue' | 'models' | 'jev' | 'source', Block> = {
   policy: {
     parse: (value, sources) => {
       const policy = PolicyConfigSchema.parse(value)
@@ -52,6 +83,16 @@ const BLOCKS: Record<'policy' | 'eval' | 'executor' | 'dialogue' | 'source', Blo
   dialogue: {
     parse: value => DialogueConfigSchema.parse(value),
     merge: (settings, value) => ({ ...settings, dialogue: value as SettingsValue['dialogue'] }),
+  },
+  // #46 D1: runtime Brain/Dialogue model overrides; `null` inherits deployment YAML then the DSH default.
+  models: {
+    parse: value => RoleModelsConfigSchema.parse(value),
+    merge: (settings, value) => ({ ...settings, models: value as SettingsValue['models'] }),
+  },
+  // #46 D1/D2: runtime Jev override block; carries only the `apiKeyEnv` variable name, never a secret value.
+  jev: {
+    parse: value => jevSettingsSchema.parse(value),
+    merge: (settings, value) => ({ ...settings, jev: value as SettingsValue['jev'] }),
   },
   source: {
     parse: (value, sources, id) => sources.validate(id, z.object({ enabled: z.boolean(), config: z.unknown() }).parse(value)),
@@ -140,7 +181,7 @@ export class Settings {
   current(): SettingsValue { return this.host.store.settings() }
   /**
    * Returns an overview of all settings blocks with their current block revisions: full values for `pause`, `eval`,
-   * `executor`, and `dialogue`; rule summaries and allowed-sender counts for `policy`; and instance status switches for `sources` (with `read: 'settings/<block>'` paths for full block reads).
+   * `executor`, `dialogue`, `models`, and `jev`; rule summaries and allowed-sender counts for `policy`; and instance status switches for `sources` (with `read: 'settings/<block>'` paths for full block reads).
    */
   view() {
     const { store, sources } = this.host
@@ -151,13 +192,15 @@ export class Settings {
       eval: { revision: revision('eval'), value: settings.eval },
       executor: { revision: revision('executor'), value: settings.executor },
       dialogue: { revision: revision('dialogue'), value: settings.dialogue },
+      models: { revision: revision('models'), value: settings.models },
+      jev: { revision: revision('jev'), value: settings.jev },
       policy: { revision: revision('policy'), rules: rules.map(rule => ({ id: rule.id, name: rule.name, enabled: rule.enabled })),
         allowed: Object.fromEntries(Object.entries(parts).map(([id, part]) => [id, part.allowed.length])), read: 'settings/policy' },
       sources: sources.instances(settings).map(({ id, kind, enabled, installed }) =>
         ({ id, kind, enabled, installed, revision: revision(`source:${id}`), read: `settings/source:${id}` })) }
   }
   /**
-   * Returns one settings block as accepted by `save` (`policy`, `eval`, `executor`, `dialogue`, `pause` holding `{ paused }`, or
+   * Returns one settings block as accepted by `save` (`policy`, `eval`, `executor`, `dialogue`, `models`, `jev`, `pause` holding `{ paused }`, or
    * `source:<id>` holding `{ enabled, config }`) along with its current block revision.
    * @throws UserError (`unknownBlock`) when no such settings block exists.
    */
@@ -165,7 +208,7 @@ export class Settings {
     const { store, sources } = this.host
     const settings = store.settings(), id = block.startsWith('source:') ? block.slice('source:'.length) : undefined
     const instance = id === undefined ? undefined : sources.instances(settings).find(item => item.id === id)
-    const value = block === 'pause' ? { paused: settings.paused } : block === 'policy' || block === 'eval' || block === 'executor' || block === 'dialogue' ? settings[block]
+    const value = block === 'pause' ? { paused: settings.paused } : block === 'policy' || block === 'eval' || block === 'executor' || block === 'dialogue' || block === 'models' || block === 'jev' ? settings[block]
       : instance ? { enabled: instance.enabled, config: instance.config } : undefined
     if (value === undefined) throw new UserError('unknownBlock', { block })
     return { block, revision: store.blockRevision(block as SettingsSave), value }
@@ -196,11 +239,22 @@ export class Settings {
       : parsed
     const current = store.settings()
     const candidate = rules.merge(current, normalized, id)
-    const model = block === 'eval' ? candidate.eval.model : block === 'executor' ? candidate.executor.model : null
-    const previous = block === 'eval' ? current.eval.model : block === 'executor' ? current.executor.model : null
-    if (model && JSON.stringify(model) !== JSON.stringify(previous)) {
-      try { await resolveRoleModel(this.host.context, model) }
-      catch (error) { throw new UserError('modelUnavailable', { block, error: error instanceof Error ? error.message : String(error) }) }
+    if (block === 'models') {
+      // #46 D2: each changed Brain/Dialogue override is resolved through the live provider; `null` inherits.
+      for (const role of ['brain', 'dialogue'] as const) {
+        const model = candidate.models[role], previous = current.models[role]
+        if (model && JSON.stringify(model) !== JSON.stringify(previous)) {
+          try { await resolveRoleModel(this.host.context, model) }
+          catch (error) { throw new UserError('modelUnavailable', { block, error: error instanceof Error ? error.message : String(error) }) }
+        }
+      }
+    } else if (block !== 'jev') {
+      const model = block === 'eval' ? candidate.eval.model : block === 'executor' ? candidate.executor.model : null
+      const previous = block === 'eval' ? current.eval.model : block === 'executor' ? current.executor.model : null
+      if (model && JSON.stringify(model) !== JSON.stringify(previous)) {
+        try { await resolveRoleModel(this.host.context, model) }
+        catch (error) { throw new UserError('modelUnavailable', { block, error: error instanceof Error ? error.message : String(error) }) }
+      }
     }
     rules.guard?.(current, candidate, origin)
     if (setupChanged(current, candidate)) await this.host.setup.checkAccounts(block, candidate)
