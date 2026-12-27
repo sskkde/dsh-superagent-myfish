@@ -130,8 +130,9 @@ export interface QqChannelHostDeps {
   /** 桥的 router-only 文本发送 seam（结构化回执）。 */
   sendViaBridge: (payload: { channel: ChannelV1; conversation_id: string; text: string; client_msg_id: string })
     => Promise<QqBridgeSendResult>
-  /** R3 §3.4: 桥的受控文件 seam（host capability 保护；staging 路径由宿主 ArtifactPort 生成）。 */
-  sendViaBridgeFile?: (payload: { channel: ChannelV1; conversation_id: string; path: string; name: string; client_msg_id: string })
+  /** R3 §3.4 / D9 (#48): 桥的受控文件 seam（host capability 保护；staging 路径或 inline_base64 字节由宿主 ArtifactPort 生成）。 */
+  sendViaBridgeFile?: (payload: { channel: ChannelV1; conversation_id: string; path: string; name: string; client_msg_id: string;
+    mode?: 'local_path' | 'inline_base64'; contentBase64?: string; content_base64?: string })
     => Promise<QqBridgeFileResult>
   /** R3 §3.4: 已验证文件能力的可信读取器（来自持久 KV 证据，不由对端自报）。 */
   fileCapabilities?: () => import('../app/artifacts.ts').ChannelCapabilitiesV1 | undefined
@@ -636,15 +637,20 @@ export function qqSourceKind(deps: { sendViaBridge: QqChannelHostDeps['sendViaBr
       // R3 §3.4: the evidence-backed file capability, re-read on every gate so a capability withdrawal stops new stages.
       capabilities: () => deps.fileCapabilities?.(),
       async sendArtifact(_host: unknown, message: { id: string; channel: { thread: string; address: Record<string, string> }; artifact: { filename: string; manifestId: string } },
-        staged: { path: string; bytes: number; sha256: string }) {
+        staged: { path: string; bytes: number; sha256: string; mode?: 'local_path' | 'inline_base64'; contentBase64?: string }) {
         const conversationId = message.channel.thread
         const channelKind: ChannelV1 = message.channel.address.kind === 'private' ? 'private' : 'group'
         // 第二道闸：即使调用方跳过了 channelAllowed，撤权后的目标也不交给桥（提交前拒绝，可证未提交）。
         if (!policyAllowsTarget(deps.policy?.(), message.channel.address)) throw new NotSubmittedError('target revoked before submission')
         const bridgeFile = deps.sendViaBridgeFile
         if (typeof bridgeFile !== 'function') throw new NotSubmittedError('bridge has no file seam')
-        const result = await bridgeFile({ channel: channelKind, conversation_id: conversationId, path: staged.path,
-          name: message.artifact.filename, client_msg_id: message.id })
+        // D9 (#48): inline_base64 sends the sealed bytes (no path) so a containerised NapCat never needs a mounted state dir.
+        const inline = staged.mode === 'inline_base64' && typeof staged.contentBase64 === 'string' && staged.contentBase64 !== ''
+        const result = inline
+          ? await bridgeFile({ channel: channelKind, conversation_id: conversationId, path: '', name: message.artifact.filename,
+              client_msg_id: message.id, mode: 'inline_base64', contentBase64: staged.contentBase64 })
+          : await bridgeFile({ channel: channelKind, conversation_id: conversationId, path: staged.path,
+              name: message.artifact.filename, client_msg_id: message.id, ...(staged.mode === undefined ? {} : { mode: staged.mode }) })
         // 只有真实非空 file_id 才值得被映射成 file_action_ack；其余一切（临时路径、同名文件、null）都不补造。
         if (result.status === 'sent') {
           const fileId = typeof result.file_id === 'string' && result.file_id !== '' ? result.file_id : undefined
