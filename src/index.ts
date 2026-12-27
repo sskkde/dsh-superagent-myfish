@@ -24,6 +24,19 @@ import { createB6ModelBudget, installB6ModelBudget } from './app/myfish-b6-model
 import { createQqChannelHost, qqSourceKind, type QqBridgeSendResult, type QqBridgeFileResult } from './channel/qq-channel.ts'
 import { myfishTestDirectoryKind } from './sources/myfish-test-directory.ts'
 
+/** T05/D9: normalize a bridge implementation descriptor (or plain string) into a short, de-identified identifier. */
+function normalizeImplementation(value: unknown): string {
+  const clean = (part: unknown): string => typeof part === 'string'
+    ? part.replace(/[\u0000-\u001f\u007f]+/g, ' ').replace(/\s+/g, ' ').trim().slice(0, 24) : ''
+  let text = ''
+  if (typeof value === 'string') text = clean(value)
+  else if (typeof value === 'object' && value !== null) {
+    const record = value as Record<string, unknown>
+    text = [clean(record.name), clean(record.family), clean(record.version)].filter(part => part !== '').join('/')
+  }
+  return text.slice(0, 64)
+}
+
 export const name = 'dsh-superagent'
 export const inject = ['agents', 'sessionController', 'sessionPersistence', 'workspaceRegistry', 'permissionPresets', 'tools', 'systemPrompt', 'skills', 'webServer', 'llm', 'subprocess']
 export { Config }
@@ -136,7 +149,8 @@ export async function apply(ctx: Context, config: DeploymentConfig): Promise<voi
             => Promise<{ status?: 'sent' | 'unknown' | 'failed'; ok?: boolean; code?: string; provably_not_submitted?: boolean; file_id?: string | null; message_id?: string; action?: string; reason?: string }>
           /** T05/D9: controlled, host-only router file capability probe (never exposed to model tools). */
           probeRouterFileCapability?: (options?: { capability?: string })
-            => Promise<{ ok?: boolean; connected?: boolean; routerOnly?: boolean; modes?: readonly string[]; maxInlineBytes?: number; maxFileBytes?: number; implementation?: string; code?: string; reason?: string }> | { ok?: boolean; connected?: boolean; routerOnly?: boolean; modes?: readonly string[]; maxInlineBytes?: number; maxFileBytes?: number; implementation?: string; code?: string; reason?: string }
+            => Promise<{ ok?: boolean; connected?: boolean; routerOnly?: boolean; modes?: readonly string[]; maxInlineBytes?: number; maxFileBytes?: number;
+              implementation?: string | { name?: unknown; family?: unknown; version?: unknown }; code?: string; reason?: string }>
           /** T05/D6: private-chat input status seam (typing/stop); absent on older bridges. */
           sendRouterInputStatus?: (payload: { channel: 'private' | 'group'; conversation_id: string; event_type: 'typing' | 'stop' }, options?: { capability?: string })
             => Promise<{ ok?: boolean; code?: string }>
@@ -252,7 +266,10 @@ export async function apply(ctx: Context, config: DeploymentConfig): Promise<voi
         const modes = Array.isArray(value.modes)
           ? value.modes.filter((mode): mode is 'inline_base64' | 'local_path' => mode === 'inline_base64' || mode === 'local_path')
           : []
-        const implementation = typeof value.implementation === 'string' ? value.implementation.slice(0, 64) : ''
+        // T02's probe returns an implementation descriptor `{ name, family, version }`; normalize it to a short
+        // de-identified identifier (`name/family/version`, whitespace collapsed, ≤64 chars) and never echo paths,
+        // credentials or endpoints. A plain string (older seam) is normalized the same way.
+        const implementation = normalizeImplementation(value.implementation)
         return {
           ok: value.ok === true, connected: value.connected === true, routerOnly: value.routerOnly === true, modes,
           ...(typeof value.maxInlineBytes === 'number' && Number.isFinite(value.maxInlineBytes) && value.maxInlineBytes > 0 ? { maxInlineBytes: value.maxInlineBytes } : {}),
