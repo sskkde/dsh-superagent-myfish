@@ -105,6 +105,19 @@ export interface QqOnboardingIntake {
   handle(input: QqOnboardingInput): Promise<QqOnboardingDispatch | undefined>
 }
 
+/**
+ * T07/D9: the controlled workspace-trash confirmation intake. `handle()` returns the natural reply the channel must
+ * deliver (the durable proposal is already updated) or `undefined` when the message is not a trash-confirmation turn
+ * and must fall through to the ordinary route. It shares the exact onboarding input shape and owner-private gate.
+ */
+export type QqWorkspaceTrashConfirmationInput = QqOnboardingInput
+export interface QqWorkspaceTrashConfirmationDispatch {
+  readonly reply: string
+}
+export interface QqWorkspaceTrashConfirmationIntake {
+  handle(input: QqWorkspaceTrashConfirmationInput): Promise<QqWorkspaceTrashConfirmationDispatch | undefined>
+}
+
 export interface QqChannelHostDeps {
   /** 原权威仓储（orchestrator.sqlite）。 */
   store: Store
@@ -158,6 +171,12 @@ export interface QqChannelHostDeps {
    * Jev chat bypass. The intake itself enforces owner_private + human + authenticated owner.
    */
   onboarding?: QqOnboardingIntake
+  /**
+   * T07/D9: owner-private natural-language confirmation for a pending workspace-trash proposal. Checked immediately
+   * after onboarding and BEFORE `resolveDecision`; it never writes a Trigger, Ticket, Diary or memory row and a
+   * non-confirmation/deletion turn falls through untouched.
+   */
+  workspaceTrashConfirmation?: QqWorkspaceTrashConfirmationIntake
   /**
    * R4 §9: one shadow Jev observation per accepted, non-management input — after the durable receipt and before any
    * role turn. It never changes the decision (the Router already decided deterministically); undefined keeps Jev at 0.
@@ -391,6 +410,26 @@ export function createQqChannelHost(deps: QqChannelHostDeps): QqChannelHost {
         })
       : undefined
 
+    // T07/D9: the two-step workspace-trash confirmation is the next owner-private controlled intake. It is checked
+    // after onboarding and before `resolveDecision`, so a "确认删除"/"取消" answer can never become a Brain turn, a
+    // Trigger, a Ticket or memory evidence; any unrelated text falls through unchanged.
+    const trashConfirmation = onboarding === undefined && management === undefined && deps.workspaceTrashConfirmation !== undefined
+      && store.channelReceive.get(inbound.event_key) === undefined
+      && inbound.channel === 'private'
+      && inbound.signals.injected !== true && inbound.signals.replayed !== true
+      && policy.owner_ids.includes(inbound.actor.id)
+      ? await deps.workspaceTrashConfirmation.handle({
+          text: inbound.content.text,
+          actorId: inbound.actor.id,
+          channel: inbound.channel,
+          conversationId: inbound.conversation_id,
+          ownerIds: policy.owner_ids,
+          human: !inbound.signals.injected && !inbound.signals.replayed,
+          at: isoTime(new Date(inbound.received_at_ms).toISOString()),
+          eventKey: inbound.event_key,
+        })
+      : undefined
+
     // R1 §7.1: an execution task asked for in a group is private. The owner's private conversation is derived from the
     // server-side policy (actor listed as owner) and the transport's own conversation id — never from message content. When
     // the actor is not a known owner the mapping is absent and the Engine refuses to create a group-visible task.
@@ -451,16 +490,20 @@ export function createQqChannelHost(deps: QqChannelHostDeps): QqChannelHost {
     // R4 §8.4：管理控制消息仍留一条可靠接收记录（幂等/对账），但绝不进 Engine.receive ——
     // 不建 Ticket、不算学习证据、不触发普通 Brain 决策；结构化回执挂在 accepted 上。
     const managementDispatch = management === undefined ? undefined : toDispatch(management)
-    // Onboarding owns its state transition already; it still gets the same durable receive row for idempotency.
+    // Onboarding and the workspace-trash confirmation own their state transitions already; both still get the same
+    // durable receive row for idempotency, but neither ever enters Engine.receive.
     const onboardingReply = onboarding?.reply
+    const trashReply = trashConfirmation?.reply
+    const controlledReply = onboardingReply ?? trashReply
     let result: { status: 'accepted' } | { status: 'duplicate' } | { status: 'conflict' }
     try {
       result = store.atomic(() => {
         const existing = store.channelReceive.get(inbound.event_key)
         if (existing !== undefined) {
           if (existing.payload_sha256 !== digest) return { status: 'conflict' as const }
-          // Onboarding traffic never enters Engine.receive; a replay must not invent a chat trigger.
-          if (existing.args_digest !== 'onboarding') void deps.receive(trigger) // 已入库：幂等重放，Engine 以 trigger.id 去重
+          // Controlled (onboarding / trash-confirmation) traffic never enters Engine.receive; a replay must not
+          // invent a chat trigger. Older rows carry the historical `onboarding` marker.
+          if (existing.args_digest !== 'onboarding' && existing.args_digest !== 'controlled') void deps.receive(trigger) // 已入库：幂等重放，Engine 以 trigger.id 去重
           return { status: 'duplicate' as const }
         }
         if (m34View) {
@@ -469,11 +512,11 @@ export function createQqChannelHost(deps: QqChannelHostDeps): QqChannelHost {
           const claimed = claimM34RunPermit(store, inbound.event_key)
           if (!claimed.ok) throw new Error(claimed.code)
         }
-        if (managementDispatch === undefined && onboardingReply === undefined) void deps.receive(trigger)
+        if (managementDispatch === undefined && controlledReply === undefined) void deps.receive(trigger)
         store.channelReceive.put({
           event_key: inbound.event_key,
           payload_sha256: digest,
-          args_digest: onboardingReply === undefined ? '' : 'onboarding',
+          args_digest: onboardingReply !== undefined ? 'onboarding' : trashReply !== undefined ? 'controlled' : '',
           trigger_id: inbound.event_key,
           audience: bound.value.audience,
           received_at_ms: Date.now(),
@@ -485,12 +528,12 @@ export function createQqChannelHost(deps: QqChannelHostDeps): QqChannelHost {
     }
     if (result.status === 'conflict') return { status: 'conflict', code: 'IDEMPOTENCY_CONFLICT' }
     if (result.status === 'accepted') {
-      if (onboardingReply !== undefined) {
-        // The onboarding state transition is durable before this courtesy reply is attempted. A send failure must not
+      if (controlledReply !== undefined) {
+        // The controlled state transition is durable before this courtesy reply is attempted. A send failure must not
         // turn a committed receive into a false rejection; the next user message resumes from the stored state.
         try {
-          await deps.sendViaBridge({ channel: 'private', conversation_id: inbound.conversation_id, text: onboardingReply,
-            client_msg_id: `onboarding:${inbound.event_key}` })
+          await deps.sendViaBridge({ channel: 'private', conversation_id: inbound.conversation_id, text: controlledReply,
+            client_msg_id: `${onboardingReply !== undefined ? 'onboarding' : 'controlled'}:${inbound.event_key}` })
         } catch { /* state is durable; a lost reply is retried by the user's next turn */ }
       } else if (managementDispatch === undefined) {
         // Shadow observation only: local filter + typed adapter; its result is never consulted by the Router.
