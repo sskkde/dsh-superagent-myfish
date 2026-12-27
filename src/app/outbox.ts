@@ -6,7 +6,7 @@ import { checkedImText } from '../infra/text.ts'
 import type { SourceRegistry } from '../sources/registry.ts'
 import { NotSubmittedError } from '../sources/kind.ts'
 import { FAILURES_BEFORE_ERROR, Later, type Effects } from './effects.ts'
-import { FILE_ACTION_ACK, type SealedDeliveryRefV1 } from './artifacts.ts'
+import { FILE_ACTION_ACK, INLINE_BASE64_MAX_BYTES, inlineBase64WireBytes, type SealedDeliveryRefV1 } from './artifacts.ts'
 import type { M34OutboxGate } from './m34-run-permit.ts'
 import type { Store } from './store.ts'
 
@@ -59,6 +59,12 @@ export interface OutboxHost {
   readonly reserveTextAttempt?: (receipt: OutboundMessage) => { ok: true } | { ok: false; code: string }
   /** A closed-scope run must never fall through to the legacy transport. */
   readonly requireDurableDelivery?: boolean
+  /**
+   * D10 (#48): called synchronously once an artifact intent settles as `failed` or `unknown`, or was dropped/refused before
+   * submit — the host sends the owner a redacted failure receipt so an approved file never ends silently. `reason` is a
+   * redacted reason code (for example `CAPABILITY_NOT_VERIFIED`), never a raw error message or path.
+   */
+  readonly onArtifactDeliveryFailed?: (info: { intentId: string; ticketId?: string; reason: string; mayHaveSubmitted: boolean }) => void
   readonly commands: Commands
   /** Current deployment backend gate for ticket-bound intents; absent in minimal hosts. */
   readonly executionAllowed?: (ticket: Ticket) => boolean
@@ -232,6 +238,10 @@ export class Outbox implements OutboxPort {
     const { store, sources, commands } = this.host
     const receipt = store.receipts.get(id)
     if (receipt?.status !== 'pending') return
+    /** D10: tell the host a file delivery did not go out, with a redacted reason code only. */
+    const artifactFailed = (reason: string, mayHaveSubmitted = false): void => {
+      this.host.onArtifactDeliveryFailed?.({ intentId: receipt.id, ticketId: receipt.ticketId, reason, mayHaveSubmitted })
+    }
     // R1 §7.2: an intent composed under a superseded Assignment, or one that asks to acknowledge a terminal ticket, is never
     // dispatched. The check runs at the submit entry against the live ledger, not at composition time.
     if (this.stale(receipt)) {
@@ -239,18 +249,24 @@ export class Outbox implements OutboxPort {
         store.deliveries.settle(receipt.id, 'superseded', receipt.delivery?.may_have_submitted === true)
         store.receipts.settle(receipt, 'channelIgnored')
       })
+      if (receipt.artifact !== undefined) artifactFailed('ARTIFACT_INTENT_SUPERSEDED', receipt.delivery?.may_have_submitted === true)
       return
     }
     if (!sources.instance(receipt.channel.source)?.enabled) throw new Later('The Source is off or not installed')
     // Hold later messages for the same ticket and conversation behind an earlier pending message until it exceeds the failure threshold.
     if (store.receipts.behind(id, FAILURES_BEFORE_ERROR)) throw new Later('An earlier message of this ticket to this conversation waits')
-    if (!sources.channelAllowed(receipt.channel)) { store.receipts.settle(receipt, 'channelIgnored'); return }
+    if (!sources.channelAllowed(receipt.channel)) {
+      store.receipts.settle(receipt, 'channelIgnored')
+      if (receipt.artifact !== undefined) artifactFailed('CHANNEL_NOT_ALLOWED')
+      return
+    }
     const durable = sources.instance(receipt.channel.source) !== undefined && sources.durable(receipt.channel.source)
     if (!durable && this.host.requireDurableDelivery === true) {
       store.atomic(() => {
         store.deliveries.settle(id, 'failed', false)
         store.receipts.settle(receipt, 'channelIgnored')
       })
+      if (receipt.artifact !== undefined) artifactFailed('DURABLE_DELIVERY_REQUIRED')
       return
     }
     if (durable) {
@@ -277,23 +293,31 @@ export class Outbox implements OutboxPort {
             store.deliveries.settle(id, 'failed', mayHave)
           })
           m34.close('gate_refused', verdict.code)
+          artifactFailed(verdict.code, mayHave)
           return
         }
       }
       if (receipt.artifact !== undefined && (ledger?.attempts ?? 0) >= MAX_ARTIFACT_ATTEMPTS) {
         // R3 §3.4: the same intent accumulates at most two submit attempts; unknown spends none of them and is never auto-retried.
         store.atomic(() => store.deliveries.settle(id, 'failed', ledger?.may_have_submitted === true))
+        artifactFailed('MAX_ATTEMPTS_EXCEEDED', ledger?.may_have_submitted === true)
         return
       }
       // R3 §3.4: capability gate BEFORE staging or submit. Missing, unverified, oversized or wrong-mode file capability
       // refuses the attempt as provably not submitted (the intent pauses, the artifact stays sealed).
       const capability = receipt.artifact === undefined ? undefined : sources.artifactCapability(receipt.channel.source)
       const payload = receipt.artifact
+      // D9 (#48): prefer `inline_base64` when the channel's verified modes offer it, else fall back to `local_path`.
+      const deliveryMode: 'local_path' | 'inline_base64' | undefined = capability === undefined ? undefined
+        : capability.staging_modes.includes('inline_base64') ? 'inline_base64'
+        : capability.staging_modes.includes('local_path') ? 'local_path' : undefined
       if (payload !== undefined) {
         const usable = capability !== undefined && capability.file_enabled === true
-          && capability.staging_modes.includes('local_path')
+          && deliveryMode !== undefined
           && (capability.verified_max_file_bytes === undefined || payload.bytes <= capability.verified_max_file_bytes)
-          && (capability.verified_max_wire_bytes === undefined || payload.bytes <= capability.verified_max_wire_bytes)
+          && (capability.verified_max_wire_bytes === undefined
+            || (deliveryMode === 'inline_base64' ? inlineBase64WireBytes(payload.bytes) : payload.bytes) <= capability.verified_max_wire_bytes)
+          && (deliveryMode !== 'inline_base64' || payload.bytes <= INLINE_BASE64_MAX_BYTES)
           && (capability.allowed_mime.length === 0 || capability.allowed_mime.some(mime => payload.filename.toLowerCase().endsWith(mime)))
         if (!usable) {
           store.atomic(() => {
@@ -302,6 +326,7 @@ export class Outbox implements OutboxPort {
             store.deliveries.settle(id, 'failed', false)
           })
           if (m34 !== undefined) m34.close('gate_refused', 'CAPABILITY_NOT_VERIFIED')
+          artifactFailed('CAPABILITY_NOT_VERIFIED')
           return
         }
       }
@@ -317,14 +342,17 @@ export class Outbox implements OutboxPort {
           store.atomic(() => store.deliveries.resolveAttempt(id, attemptId!, 'not_submitted', undefined, 'ARTIFACT_PORT_UNAVAILABLE'))
           store.atomic(() => store.deliveries.settle(id, 'failed', false))
           if (m34 !== undefined) m34.close('gate_refused', 'ARTIFACT_PORT_UNAVAILABLE')
+          artifactFailed('ARTIFACT_PORT_UNAVAILABLE')
           return
         }
         try {
-          staged = artifacts.prepareDelivery(payload.manifestId, attemptId, id)
+          staged = artifacts.prepareDelivery(payload.manifestId, attemptId, id, deliveryMode ?? 'local_path')
         } catch (error) {
-          store.atomic(() => store.deliveries.resolveAttempt(id, attemptId!, 'not_submitted', undefined, 'STAGE_FAILED'))
+          const stageCode = String(error).includes('INLINE_BASE64_TOO_LARGE') ? 'INLINE_BASE64_TOO_LARGE' : 'STAGE_FAILED'
+          store.atomic(() => store.deliveries.resolveAttempt(id, attemptId!, 'not_submitted', undefined, stageCode))
           store.atomic(() => store.deliveries.settle(id, 'failed', false))
-          if (m34 !== undefined) { m34.close('attempt_consumed', `STAGE_FAILED: ${String(error).slice(0, 150)}`); return }
+          artifactFailed(stageCode)
+          if (m34 !== undefined) { m34.close('attempt_consumed', `${stageCode}: ${String(error).slice(0, 150)}`); return }
           throw new Later(`Staging failed; retrying: ${String(error).slice(0, 200)}`)
         }
         // Do not let an ArtifactPort substitution or stale stage cross the approval boundary. The concrete ArtifactPort
@@ -339,6 +367,19 @@ export class Outbox implements OutboxPort {
           })
           artifacts.releaseStage(staged.stagingId)
           if (m34 !== undefined) m34.close('gate_refused', reason)
+          artifactFailed(reason)
+          return
+        }
+        // D9: an inline delivery must carry the sealed bytes and nothing path-shaped; a local_path delivery carries a path.
+        if (staged.deliveryMode === 'inline_base64' && (typeof staged.contentBase64 !== 'string' || staged.contentBase64 === '')) {
+          const reason = 'INLINE_BASE64_MISSING'
+          store.atomic(() => {
+            store.deliveries.resolveAttempt(id, attemptId!, 'not_submitted', undefined, reason)
+            store.deliveries.settle(id, 'failed', false)
+          })
+          artifacts.releaseStage(staged.stagingId)
+          if (m34 !== undefined) m34.close('gate_refused', reason)
+          artifactFailed(reason)
           return
         }
       }
@@ -363,18 +404,25 @@ export class Outbox implements OutboxPort {
           }
         }
         store.atomic(() => store.deliveries.maySubmit(id, attemptId!))
-        sent = await sources.send(receipt, commands, staged === undefined ? undefined : { path: staged.stagingPath, bytes: staged.bytes, sha256: staged.packageSha256 })
+        const sendStaged: { path: string; bytes: number; sha256: string; mode?: 'local_path' | 'inline_base64'; contentBase64?: string } | undefined = staged === undefined
+          ? undefined
+          : staged.deliveryMode === 'inline_base64'
+            ? { path: '', bytes: staged.bytes, sha256: staged.packageSha256, mode: 'inline_base64', contentBase64: staged.contentBase64 }
+            : { path: staged.stagingPath, bytes: staged.bytes, sha256: staged.packageSha256, mode: 'local_path' }
+        sent = await sources.send(receipt, commands, sendStaged)
       } catch (error) {
         if (error instanceof NotSubmittedError) {
           store.atomic(() => store.deliveries.resolveAttempt(id, attemptId!, 'not_submitted', undefined, 'NOT_SUBMITTED'))
           store.atomic(() => store.deliveries.settle(id, 'failed', false))
           if (staged !== undefined) this.host.artifacts?.releaseStage(staged.stagingId)
+          artifactFailed('NOT_SUBMITTED')
           if (m34 !== undefined) { m34.close('attempt_consumed', `NOT_SUBMITTED: ${String(error.message).slice(0, 150)}`); return }
           throw new Later(`Not submitted; retrying: ${String(error.message).slice(0, 200)}`)
         }
         // Unexplained failure: converge to unknown (may have submitted); plain retries never re-send.
         store.atomic(() => store.deliveries.resolveAttempt(id, attemptId!, 'unknown', undefined, 'SUBMIT_OUTCOME_UNCLEAR'))
         store.atomic(() => store.deliveries.settle(id, 'unknown', true))
+        artifactFailed('SUBMIT_OUTCOME_UNCLEAR', true)
         if (m34 !== undefined) m34.close('attempt_consumed', 'SUBMIT_OUTCOME_UNCLEAR')
         return
       }
@@ -385,6 +433,7 @@ export class Outbox implements OutboxPort {
           store.atomic(() => store.deliveries.settle(id, 'failed', false))
           if (staged !== undefined) this.host.artifacts?.releaseStage(staged.stagingId)
           m34.close('attempt_consumed', 'SOURCE_WAITING')
+          artifactFailed('SOURCE_WAITING')
           return
         }
         throw new Later('The Source is not installed')
@@ -393,6 +442,7 @@ export class Outbox implements OutboxPort {
       if (result.status === 'unknown') {
         store.atomic(() => store.deliveries.resolveAttempt(id, attemptId!, 'unknown', undefined, 'OUTCOME_UNKNOWN'))
         store.atomic(() => store.deliveries.settle(id, 'unknown', true))
+        artifactFailed('OUTCOME_UNKNOWN', true)
         if (m34 !== undefined) m34.close('attempt_consumed', 'OUTCOME_UNKNOWN')
         return
       }
@@ -413,6 +463,7 @@ export class Outbox implements OutboxPort {
         }
         store.atomic(() => store.deliveries.resolveAttempt(id, attemptId!, 'unknown', undefined, 'FILE_ACK_INCOMPLETE'))
         store.atomic(() => store.deliveries.settle(id, 'unknown', true))
+        artifactFailed('FILE_ACK_INCOMPLETE', true)
         if (m34 !== undefined) m34.close('attempt_consumed', 'FILE_ACK_INCOMPLETE')
         return
       }
@@ -427,6 +478,7 @@ export class Outbox implements OutboxPort {
       // R3 §3.4: a file never rides a legacy fire-and-forget path — without the durable attempt ledger it is refused
       // before any submit, and the artifact stays sealed.
       store.atomic(() => store.deliveries.settle(id, 'failed', false))
+      artifactFailed('DURABLE_DELIVERY_REQUIRED')
       return
     }
     if (receipt.roleSession !== undefined && (!this.dialogueDeliveryAllowed(receipt)

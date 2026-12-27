@@ -127,7 +127,7 @@ export interface DomainEvents {
   'decision.recorded': { decisionId: string; kind: DecisionKind; threadKey: string }
   'ticket.created': { ticketId: string; decisionId: string; strength: Strength }
   'ticket.resumed': { ticketId: string; triggerId: string }
-  'ticket.ended': { ticketId: string; by: TicketEndBy; outcome: TicketOutcome; reason?: string }
+  'ticket.ended': { ticketId: string; by: TicketEndBy; outcome: TicketOutcome; reason?: string; /** Set when the end closed the ticket's `failed` report automatically (D5): no second Brain wake. */ automatic?: true }
   'assignment.started': { ticketId: string; assignmentId: string }
   'assignment.ended': { ticketId: string; assignmentId: string; reason: string }
   /** A report was recorded on the current Assignment (R3 §3.2): the publisher drives document sealing from it. */
