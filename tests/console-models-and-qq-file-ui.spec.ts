@@ -19,6 +19,7 @@ import { QqFileCapabilityCard, formatBytes, qqFileCapabilityView, qqFileProbeUsa
 import { PanelProvider } from '../src/client/provider.tsx'
 import type { T } from '../src/client/text.ts'
 import type { SettingsView } from '../src/client/api.ts'
+import { SettingsSchema } from '../src/policy.ts'
 
 declare global { var IS_REACT_ACT_ENVIRONMENT: boolean }
 globalThis.IS_REACT_ACT_ENVIRONMENT = true
@@ -206,8 +207,9 @@ it('carries the redacted live status on GET settings and degrades cleanly when t
   expect(Object.keys(response.body.blocks as object)).toEqual(['policy', 'eval', 'executor'])
 
   // An older host without the live/runtime ports answers GET settings without the live fields and 503s the new routes.
-  const legacy = await serve({ store: { settings: () => ({ paused: false }), blockRevision: () => 0,
-    tickets: { get: () => undefined } }, sources: { instances: () => [] }, health: {} })('GET', 'settings')
+  const legacy = await serve({ store: { settings: () => SettingsSchema.parse({}), blockRevision: () => 0,
+    tickets: { get: () => undefined } }, sources: { instances: () => [], environments: () => [], declarations: () => [] }, health: {},
+    configured: () => false, machine: { stateDir: '/tmp/state' } })('GET', 'settings')
   expect(legacy.status).toBe(200)
   expect(legacy.body.effectiveModels).toBeUndefined()
   expect(legacy.body.qqFileCapability).toBeUndefined()

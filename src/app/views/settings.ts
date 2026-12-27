@@ -62,15 +62,13 @@ export function settingsView(store: Store, sources: SourceRegistry, health: Heal
   live?: SettingsLiveStatus) {
   const settings = store.settings()
   const block = <V>(name: 'policy' | 'eval' | 'executor' | 'dialogue' | 'models' | 'jev', value: V) => ({ value, revision: store.blockRevision(name) })
-  // T03/T05 runtime blocks (dialogue/models/jev). They are always present at runtime; the property is typed optional
-  // only so the older console fixture (which enters through `ApiResponse<'GET settings'>`) still typechecks.
-  const withRuntimeBlocks: boolean = true
+  // T03/T05 runtime blocks (dialogue/models/jev). The property is typed optional so older console fixtures still typecheck.
   const runtimeBlocks = { dialogue: block('dialogue', settings.dialogue), models: block('models', settings.models), jev: block('jev', settings.jev) }
   return {
     policyVersion: policyVersion(settings),
     blocks: { policy: block('policy', settings.policy), eval: block('eval', settings.eval), executor: block('executor',
       settings.executor) },
-    ...(withRuntimeBlocks ? { runtimeBlocks } : {}),
+    runtimeBlocks,
     ...(live?.models === undefined ? {} : { effectiveModels: live.models }),
     ...(live?.jev === undefined ? {} : { jevStatus: live.jev }),
     ...(live?.qqFile === undefined ? {} : { qqFileCapability: live.qqFile }),

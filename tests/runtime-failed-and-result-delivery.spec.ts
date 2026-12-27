@@ -256,4 +256,36 @@ describe('QQ file capability gate and failure receipt (D9/D10)', () => {
     expect(h.runtime.store.get(KV.channel.capability('qq'))!.file_enabled).toBe(false)
     expect(h.runtime.qqFileCapabilityStatus().enabled).toBe(false)
   })
+
+  it('gates a long document before file approval when the QQ file capability is off and degrades to a summary notice', async () => {
+    h = await startRuntime(undefined, { local: true })
+    setRoleCore(h)
+    const ticketId = readyShortTicket(h, 'long-gated', '结'.repeat(1500))
+    await until(() => traces(h!, 'file-approval-gated').length >= 1)
+    // No artifact intent or approval card was created for the long document.
+    expect(h.runtime.store.receipts.list(ticketId).filter(r => r.artifact !== undefined)).toHaveLength(0)
+    expect(h.runtime.store.get(`myfish:file-gated:${ticketId}`)).toBeDefined()
+    await until(() => [...h!.tools.keys()].some(id => h.tools.get(id)?.has('brain_progress_notify')))
+    const brain = [...h.tools.keys()].find(id => h.tools.get(id)?.has('brain_progress_notify'))!
+    const brainPrompt = String(h.deliveries.mock.calls.map(([c]) => c).filter(c => c.sessionId === brain).at(-1)?.text ?? '')
+    expect(brainPrompt).toContain('gated_file')
+    const eventId = `file-gated:${ticketId}:${h.runtime.store.tickets.get(ticketId)!.assignments[0]!.report!.revision}`
+    await h.runTool(brain, 'brain_progress_notify', { event_id: eventId, action: 'notify' })
+    h.agents.get(brain)!.status = 'idle'
+    await until(() => h!.deliveries.mock.calls.some(([c]) => c.text.includes('完整文档或附件已封存在控制台')))
+    expect(traces(h, 'dialogue-turn-start').some(t => String(t.logicalSessionId).startsWith('dialogue:group:'))).toBe(false)
+  })
+
+  it('sends a redacted owner-private receipt when an approved file delivery fails', async () => {
+    h = await startRuntime(undefined, { local: true })
+    setRoleCore(h)
+    failedTicket(h, 'receipt', '502 bad gateway')
+    const runtime = h.runtime as unknown as { onArtifactDeliveryFailed(info: { intentId: string; ticketId?: string; reason: string; mayHaveSubmitted: boolean }): void }
+    runtime.onArtifactDeliveryFailed({ intentId: 'intent-failed-1', ticketId: 'ticket-failed-receipt', reason: 'CAPABILITY_NOT_VERIFIED', mayHaveSubmitted: false })
+    await until(() => traces(h!, 'artifact-delivery-failed-notice').length >= 1)
+    await until(() => h!.deliveries.mock.calls.some(([c]) => c.text.includes('CAPABILITY_NOT_VERIFIED')))
+    const prompt = h.deliveries.mock.calls.map(([c]) => c).find(c => c.text.includes('CAPABILITY_NOT_VERIFIED'))!.text
+    expect(prompt).toContain('文件没有发出去')
+    expect(traces(h, 'dialogue-turn-start').some(t => String(t.logicalSessionId).startsWith('dialogue:group:'))).toBe(false)
+  })
 })
