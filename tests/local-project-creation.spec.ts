@@ -91,27 +91,10 @@ const deliveries = () => host!.deliveries.mock.calls.map(([call]) => call)
 const promptOf = (sessionId: string) => deliveries().filter(call => call.sessionId === sessionId
   && (call.text.includes('Only decide listed trigger cards') || call.text.includes('A message reached the Router'))).at(-1)?.text ?? ''
 
-function debugRoleOpen(h: Host, label: string, triggerId: string): void {
-  const traces = h.runtime.store.keys('myfish:router:trace:').map(keyName => h.runtime.store.get<Record<string, unknown>>(keyName))
-    .filter((value): value is Record<string, unknown> => value !== undefined)
-    .sort((a, b) => String(a.at).localeCompare(String(b.at)))
-  console.error(`DEBUG ${label}`, JSON.stringify({
-    traces: traces.slice(-40), agents: [...h.agents.keys()],
-    trigger: h.runtime.store.triggers.get(triggerId), disposition: h.runtime.store.triggers.disposition(triggerId),
-    pending: h.runtime.store.keys('router-pending-triggers:').map(keyName => [keyName, h.runtime.store.get(keyName)]),
-    admissions: h.runtime.store.keys('router-admission:').map(keyName => [keyName, h.runtime.store.get(keyName)]),
-  }))
-}
-
 async function startBrain(h: Host, trigger: Trigger): Promise<string> {
   h.runtime.receive(trigger)
   h.runtime.afterReceive(trigger, { action: 'brain', reason: 'ADDRESSED', ticketId: null, needsClarification: false })
-  try {
-    await waitFor(() => [...h.tools.keys()].some(id => h.tools.get(id)?.has('brain_decide') && promptOf(id).includes(trigger.id)))
-  } catch (error) {
-    debugRoleOpen(h, `startBrain ${trigger.id}`, trigger.id)
-    throw error
-  }
+  await waitFor(() => [...h.tools.keys()].some(id => h.tools.get(id)?.has('brain_decide') && promptOf(id).includes(trigger.id)))
   return [...h.tools.keys()].find(id => h.tools.get(id)?.has('brain_decide') && promptOf(id).includes(trigger.id))!
 }
 
@@ -310,12 +293,14 @@ describe('managed project creation: Brain-side safety', () => {
 
     const h = await makeHost({ projectsRoot: root })
     const groupTrigger = qqGroup('group-1', '新建项目')
+    groupTrigger.meta = { ...groupTrigger.meta, route: { mode: 'none' } }
     const groupBrain = await startBrain(h, groupTrigger)
     expect(promptOf(groupBrain)).toContain('"can_create_project":false')
     expect(await h.runTool(groupBrain, 'brain_decide', { trigger_id: groupTrigger.id, kind: 'request_project', project: 'group-app' }))
       .toMatchObject({ refused: 'Project creation is not available for this message' })
     endTurn(groupBrain)
     const other = qqPrivate('other-1', '新建项目', { actor: { source: 'qq', id: 'someone-else' } })
+    other.meta = { ...other.meta, route: { mode: 'none' } }
     const otherBrain = await startBrain(h, other)
     expect(promptOf(otherBrain)).toContain('"can_create_project":false')
     expect(await h.runTool(otherBrain, 'brain_decide', { trigger_id: other.id, kind: 'request_project', project: 'other-app' }))
