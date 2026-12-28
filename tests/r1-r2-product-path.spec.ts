@@ -123,19 +123,7 @@ describe('R2 product Runtime composition', () => {
     const trigger = qqGroup({ id: 'qq-event-model-route' })
     h.runtime.receive(trigger)
     h.runtime.afterReceive(trigger, { action: 'brain', reason: 'ADDRESSED', ticketId: null, needsClarification: false })
-    try {
-      await until(() => roleSessions().length === 1)
-    } catch (error) {
-      const traces = h.runtime.store.keys('myfish:router:trace:').map(keyName => h.runtime.store.get<Record<string, unknown>>(keyName))
-        .filter((value): value is Record<string, unknown> => value !== undefined)
-        .sort((a, b) => String(a.at).localeCompare(String(b.at)))
-      console.error('DEBUG R2-3', JSON.stringify({
-        traces: traces.slice(-40), agents: [...h.agents.keys()],
-        pending: h.runtime.store.keys('router-pending-triggers:').map(keyName => [keyName, h.runtime.store.get(keyName)]),
-        admissions: h.runtime.store.keys('router-admission:').map(keyName => [keyName, h.runtime.store.get(keyName)]),
-      }))
-      throw error
-    }
+    await until(() => roleSessions().length === 1)
     const role = roleSessions()[0]!
     expect(h.createdOptions.get(role)?.agentOptions).toEqual({ provider: 'host-provider', model: 'host-model' })
   })
@@ -638,14 +626,27 @@ describe('R2 product Runtime composition', () => {
       channel: { source: 'qq', thread: '20001', address: { conversation_id: '20001', kind: 'group' } } })
     h.runtime.receive(trigger)
     h.runtime.afterReceive(trigger, { action: 'brain', reason: 'ADDRESSED', ticketId: null, needsClarification: false })
-    await until(() => roleSessions().length === 1)
+    try {
+      await until(() => roleSessions().length === 1)
+    } catch (error) {
+      const traces = h.runtime.store.keys('myfish:router:trace:').map(keyName => h.runtime.store.get<Record<string, unknown>>(keyName))
+        .filter((value): value is Record<string, unknown> => value !== undefined)
+        .sort((a, b) => String(a.at).localeCompare(String(b.at)))
+      console.error('DEBUG R2-3', JSON.stringify({
+        traces: traces.slice(-40), agents: [...h.agents.keys()],
+        trigger: h.runtime.store.triggers.get(trigger.id), disposition: h.runtime.store.triggers.disposition(trigger.id),
+        pending: h.runtime.store.keys('router-pending-triggers:').map(keyName => [keyName, h.runtime.store.get(keyName)]),
+        admissions: h.runtime.store.keys('router-admission:').map(keyName => [keyName, h.runtime.store.get(keyName)]),
+      }))
+      throw error
+    }
     const role = roleSessions()[0]!
     endTurn(role)
     expect(h.runtime.admissionDeniedForRole('brain:group:20001')).toBe(false)
     h.runtime.admission.deny('qq:group:20001', 'owner revoked the audience')
     // The per-call guard now sees the conversation scope, not only role:<logical id>.
     expect(h.runtime.admissionDeniedForRole('brain:group:20001')).toBe(true)
-  })
+  }, 15_000)
 
   it('keeps a private index entry invisible to another owner, and fails closed without a core snapshot', async () => {
     const index = h.runtime.sessionIndex

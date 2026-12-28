@@ -91,12 +91,13 @@ const deliveries = () => host!.deliveries.mock.calls.map(([call]) => call)
 const promptOf = (sessionId: string) => deliveries().filter(call => call.sessionId === sessionId
   && (call.text.includes('Only decide listed trigger cards') || call.text.includes('A message reached the Router'))).at(-1)?.text ?? ''
 
-function debugRoleOpen(h: Host, label: string): void {
+function debugRoleOpen(h: Host, label: string, triggerId: string): void {
   const traces = h.runtime.store.keys('myfish:router:trace:').map(keyName => h.runtime.store.get<Record<string, unknown>>(keyName))
     .filter((value): value is Record<string, unknown> => value !== undefined)
     .sort((a, b) => String(a.at).localeCompare(String(b.at)))
   console.error(`DEBUG ${label}`, JSON.stringify({
     traces: traces.slice(-40), agents: [...h.agents.keys()],
+    trigger: h.runtime.store.triggers.get(triggerId), disposition: h.runtime.store.triggers.disposition(triggerId),
     pending: h.runtime.store.keys('router-pending-triggers:').map(keyName => [keyName, h.runtime.store.get(keyName)]),
     admissions: h.runtime.store.keys('router-admission:').map(keyName => [keyName, h.runtime.store.get(keyName)]),
   }))
@@ -108,7 +109,7 @@ async function startBrain(h: Host, trigger: Trigger): Promise<string> {
   try {
     await waitFor(() => [...h.tools.keys()].some(id => h.tools.get(id)?.has('brain_decide') && promptOf(id).includes(trigger.id)))
   } catch (error) {
-    debugRoleOpen(h, `startBrain ${trigger.id}`)
+    debugRoleOpen(h, `startBrain ${trigger.id}`, trigger.id)
     throw error
   }
   return [...h.tools.keys()].find(id => h.tools.get(id)?.has('brain_decide') && promptOf(id).includes(trigger.id))!
