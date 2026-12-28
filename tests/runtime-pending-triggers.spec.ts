@@ -356,7 +356,7 @@ describe('#61 result_delivery sanitization', () => {
     setRoleCore(host)
     const apiKey = ['sk', 'demo0123456789'].join('-')
     const text = '设备 `nas-2` 检查完成，令牌 `' + apiKey + '`。' + '结'.repeat(1200)
-    const seeded = seedReadyTicket(host, 'gated-sanitize', text, { deliveryMode: 'file' })
+    const seeded = seedReadyTicket(host, 'gated-sanitize', text, { deliveryMode: 'file', summaryOnly: true })
     const callback = await callbackSession(host, seeded.ticketId)
     expect(callback.prompt).toContain('"gated_file":true')
     expect(callback.prompt).toContain('nas-2')

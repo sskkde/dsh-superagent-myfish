@@ -5040,6 +5040,10 @@ export class Runtime extends Service implements SourceHost {
         const target = this.ticketAudienceChannel(ticket)
         if (target === undefined) return { ok: false, refused: 'TICKET_CHANNEL_UNKNOWN', code: 'TICKET_CHANNEL_UNKNOWN' }
         if (target.logical !== job.logicalSessionId) return { ok: false, refused: 'TICKET_NOT_IN_AUDIENCE', code: 'TICKET_NOT_IN_AUDIENCE' }
+        if (ticket.ended === undefined) return { ok: false, refused: 'TICKET_NOT_COMPLETED', code: 'TICKET_NOT_COMPLETED', ticket_id: ticket.id }
+        if (latestReport(ticket)?.document?.kind === 'status_only') {
+            return { ok: false, refused: 'NO_SEALED_REPORT', code: 'NO_SEALED_REPORT', ticket_id: ticket.id }
+        }
         const maxChars = typeof args.max_chars === 'number' ? Math.max(1, Math.min(4000, Math.trunc(args.max_chars))) : 4000
         const offset = typeof args.offset === 'number' ? Math.max(0, Math.trunc(args.offset)) : 0
         const result = readSealedReportText(this.store, this.machine.stateDir, ticket.id, { offset, maxChars })
