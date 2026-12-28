@@ -173,6 +173,10 @@ const TASK_TOOLS: readonly string[] = ['orchestrator_read', 'orchestrator_thread
 const DIALOGUE_TOOLS: readonly string[] = ['send_bubble', 'react_emoji', 'finish_turn']
 /** T05/D2: a bounded single turn can never exceed its bubble quota plus one reaction and one finish call. */
 const DIALOGUE_MAX_TOOL_DISPATCHES = 12
+/** T07/D5: the read-only OpenViking memory tools (owner private and group Brain decision turns). */
+const BRAIN_MEMORY_READ_TOOLS: readonly string[] = ['memory_search', 'memory_read']
+/** T07/D5: the write/delete OpenViking memory tools (strictly owner-private real-human decision turns). */
+const BRAIN_MEMORY_WRITE_TOOLS: readonly string[] = ['memory_remember', 'memory_forget']
 /**
  * D4 (#59) / D5 (#60): the Brain's auxiliary tools. They are read-through context helpers (never terminal decisions):
  * they are projected to the single sentinel `{ brain_aux_op: true }`, never call `exec.concludeTurn()`, and are bounded
@@ -180,11 +184,24 @@ const DIALOGUE_MAX_TOOL_DISPATCHES = 12
  * OpenViking memory tools (`memory_search` / `memory_read` / `memory_remember` / `memory_forget`), reusing the same
  * projection, digest-set membership, dispatch ledger and per-turn cap below.
  */
-const BRAIN_AUX_TOOLS: readonly string[] = ['read_ticket_report']
+const BRAIN_AUX_TOOLS: readonly string[] = ['read_ticket_report', ...BRAIN_MEMORY_READ_TOOLS, ...BRAIN_MEMORY_WRITE_TOOLS]
 /** At most six auxiliary tool calls in one Brain decision turn (the T07 memory tools share this same cap). */
 const BRAIN_AUX_MAX_DISPATCHES = 6
 /** T07/D5 per-tool auxiliary caps, checked in the same centralized reservation path (`memory_forget` ≤3 per turn). */
 const BRAIN_AUX_PER_TOOL_MAX: Readonly<Partial<Record<string, number>>> = { memory_forget: 3 }
+/** T07/D5 OpenViking memory tool bounds (enforced before the plugin/wire call). */
+const MEMORY_SEARCH_DEFAULT_LIMIT = 8
+const MEMORY_SEARCH_MAX_LIMIT = 20
+const MEMORY_SEARCH_MAX_QUERY_CHARS = 500
+const MEMORY_SEARCH_ABSTRACT_MAX_CHARS = 300
+const MEMORY_READ_DEFAULT_MAX_CHARS = 4000
+const MEMORY_READ_MAX_CHARS = 4000
+const MEMORY_REMEMBER_MAX_CHARS = 2000
+const MEMORY_CATEGORY_HINT_MAX_CHARS = 64
+const MEMORY_URI_MAX_CHARS = 1024
+const MEMORY_URI_UNSAFE_RE = /[\u0000-\u001f\u007f\\?#%*]/u
+const MEMORY_SEGMENT_RE = /^[A-Za-z0-9_.@-]{1,128}$/u
+const MEMORY_DIR_NAMES: ReadonlySet<string> = new Set(['profile', 'preferences', 'entities', 'events', 'experiences', 'trajectories'])
 /** Keep durable diagnostics to stable error codes or class names; never persist arbitrary provider/tool messages. */
 function taskErrorCode(error: unknown): string {
     if (error instanceof UserError) return error.code.replace(/[A-Z]/g, letter => `_${letter}`).toUpperCase()
@@ -210,6 +227,45 @@ function parseRevocationScope(scope: string): { kind: 'group' | 'private'; threa
 function isBoundedIdentity(value: unknown, maxLength = 256): value is string {
     return typeof value === 'string' && value.length > 0 && value.length <= maxLength
         && value === value.trim() && !/[\s\p{Cc}]/u.test(value)
+}
+
+/** T07/D5: expose only bounded, non-sensitive plugin/error codes in memory tool results. */
+function memoryErrorCode(value: unknown, fallback: string): string {
+    return typeof value === 'string' && /^[A-Z][A-Z0-9_]{0,63}$/u.test(value) ? value : fallback
+}
+
+/** T07/D5: one safe memory path segment (subject or peer id); never `.` or `..`. */
+function isSafeMemoryId(value: string): boolean {
+    return value !== '.' && value !== '..' && MEMORY_SEGMENT_RE.test(value)
+}
+
+/**
+ * T07/D5: structural validation of one `viking://` memory URI: only `user/<subject>/memories/...` or
+ * `user/<subject>/peers/<peer>/memories/...`; no traversal, glob, query, percent-encoding, backslash, trailing slash,
+ * empty segment or root. `leafFile` additionally requires one concrete memory file leaf (never a directory bucket).
+ */
+function isMemoryUriShape(uri: unknown, leafFile: boolean): uri is string {
+    if (typeof uri !== 'string' || uri.length === 0 || uri.length > MEMORY_URI_MAX_CHARS) return false
+    if (MEMORY_URI_UNSAFE_RE.test(uri) || uri.endsWith('/')) return false
+    const segments = uri.split('/')
+    if (segments.length < 6 || segments[0] !== 'viking:' || segments[1] !== '' || segments[2] !== 'user') return false
+    if (!isSafeMemoryId(segments[3] ?? '')) return false
+    const tail = segments.slice(4)
+    let rest: string[]
+    if (tail[0] === 'memories') {
+        rest = tail.slice(1)
+    } else if (tail[0] === 'peers' && tail.length >= 4 && isSafeMemoryId(tail[1] ?? '') && tail[2] === 'memories') {
+        rest = tail.slice(3)
+    } else {
+        return false
+    }
+    if (rest.length === 0) return false
+    if (rest.some(segment => segment === '' || segment === '.' || segment === '..')) return false
+    if (leafFile) {
+        const leaf = rest[rest.length - 1] ?? ''
+        if (MEMORY_DIR_NAMES.has(leaf) || !/\.[A-Za-z0-9]{1,16}$/u.test(leaf)) return false
+    }
+    return true
 }
 
 function isPlainObject(value: unknown): value is Record<string, unknown> {
@@ -780,6 +836,20 @@ const now = (): string => new Date().toISOString()
 /** The control subset of the `openvikingMemory` plugin that T06 binds into the aggregate console and onboarding flow. */
 export interface OpenVikingMemoryPort extends MemoryControlPort {
     syncOwnerProfile(fields: BaseProfileFields, options?: { readonly dshSessionId?: string }): Promise<ProfileSyncResult>
+    /**
+     * T07/D5: controlled, audience-scoped memory operations. Optional so older plugin builds keep their exact T06
+     * behavior; a missing method degrades to a bounded `MEMORY_TOOL_UNAVAILABLE` tool result instead of throwing.
+     */
+    searchMemories?(input: { query: string; dshSessionId: string; limit?: number }): Promise<{
+        ok: boolean; items?: { uri: string; abstract?: string; score?: number }[]; code?: string
+    }>
+    readMemory?(input: { uri: string; dshSessionId: string; maxChars?: number }): Promise<{
+        ok: boolean; uri?: string; content?: string; truncated?: boolean; code?: string
+    }>
+    rememberFact?(input: { content: string; dshSessionId: string; categoryHint?: string }): Promise<{
+        ok: boolean; status: 'queued' | 'local_only' | 'failed'; code?: string
+    }>
+    forgetMemory?(input: { uri: string; dshSessionId: string }): Promise<{ ok: boolean; uri?: string; code?: string }>
 }
 
 export interface OnboardingRuntimeDeps {
@@ -4323,6 +4393,12 @@ export class Runtime extends Service implements SourceHost {
             if (id.startsWith('dialogue:') || id.startsWith('task:') || job === undefined || job.callback !== undefined) {
                 return 'BRAIN_AUX_NOT_ALLOWED'
             }
+            // T07/D5: the audience-gated profile is re-checked at reservation time, so a group turn can never write or
+            // delete memory even if a stale/forged call reaches this path (belt and suspenders over the tool profile).
+            const audience = this.brainAudienceOfJob(job)
+            if (!this.brainAuxToolsFor(audience).includes(toolName)) {
+                return BRAIN_MEMORY_WRITE_TOOLS.includes(toolName) ? 'MEMORY_WRITE_NOT_ALLOWED' : 'BRAIN_AUX_NOT_ALLOWED'
+            }
             if (budget.auxDispatches >= BRAIN_AUX_MAX_DISPATCHES) return 'BRAIN_AUX_DISPATCH_LIMIT'
             const toolCap = BRAIN_AUX_PER_TOOL_MAX[toolName]
             if (toolCap !== undefined && (budget.auxToolDispatches.get(toolName) ?? 0) >= toolCap) return 'BRAIN_AUX_TOOL_LIMIT'
@@ -4344,7 +4420,13 @@ export class Runtime extends Service implements SourceHost {
      */
     private brainAuxToolsFor(audience: 'group' | 'private' | 'task'): readonly string[] {
         if (audience === 'task') return []
+        if (audience === 'group') return ['read_ticket_report', ...BRAIN_MEMORY_READ_TOOLS]
         return BRAIN_AUX_TOOLS
+    }
+    /** T07/D5: the trusted audience of one Brain job (a callback turn falls back to its callback channel). */
+    private brainAudienceOfJob(job: BrainJob): 'private' | 'group' {
+        const channel = job.callback?.channel ?? job.trigger.channel
+        return channel?.address?.kind === 'private' ? 'private' : 'group'
     }
     /** D5 (#60): the tools this scope registers itself for one Brain turn profile. */
     private scopeLocalTools(input: { role: 'brain' | 'dialogue' | 'worker'; purpose?: string; taskRef?: string; turn?: 'decision' | 'progress'; audience: 'group' | 'private' | 'task' }): readonly string[] {
@@ -4487,6 +4569,36 @@ export class Runtime extends Service implements SourceHost {
                 max_chars: z.number().int().min(1).max(4000).optional().describe('Maximum characters to return (default and hard cap 4000).'),
             }).strict(),
             (args) => this.readTicketReport(session, args as { ticket_id: string; offset?: number; max_chars?: number })) as never
+        // T07 (#60): the controlled OpenViking memory tools. Every one is an optional auxiliary helper (never calls
+        // exec.concludeTurn()); the per-turn profile, the runtime gate below and the reservation ledger all enforce
+        // the audience split (owner private: four tools; group: read-only search/read) and the write/delete owner gate.
+        register('memory_search',
+            "Search this chat's long-term OpenViking memory for relevant facts. Read-only and optional: call it before brain_decide; it never decides the trigger and never ends the turn. Answer only from the returned fields. Owner private chat searches the owner's memory; group chat searches only this group's memory.",
+            z.object({
+                query: z.string().min(1).describe('Search query (up to 500 characters).'),
+                limit: z.number().int().min(1).max(20).optional().describe('Maximum results to return (1-20, default 8).'),
+            }).strict(),
+            (args) => this.memorySearch(session, args as { query: string; limit?: number })) as never
+        register('memory_read',
+            "Read one bounded, sanitized memory file from this chat's OpenViking memory scope. Read-only and optional: it never decides the trigger and never ends the turn. Use the exact viking:// memory URI returned by memory_search.",
+            z.object({
+                uri: z.string().min(1).describe("Exact viking:// memory file URI within this chat's memory scope."),
+                max_chars: z.number().int().min(1).max(4000).optional().describe('Maximum characters to return (default and hard cap 4000).'),
+            }).strict(),
+            (args) => this.memoryRead(session, args as { uri: string; max_chars?: number })) as never
+        register('memory_remember',
+            'Store one durable long-term OpenViking memory fact (owner private chat only, real owner message only). Use this instead of dispatching a Worker to write a file when the owner asks to remember something. Optional: it never decides the trigger and never ends the turn.',
+            z.object({
+                content: z.string().min(1).describe('One concrete fact to remember (at most 2000 characters).'),
+                category_hint: z.string().max(64).optional().describe('Optional category hint (at most 64 characters).'),
+            }).strict(),
+            (args) => this.memoryRemember(session, args as { content: string; category_hint?: string })) as never
+        register('memory_forget',
+            "Delete one exact memory file from the owner's OpenViking memory (owner private chat only, real owner message only). Resolve the exact single-file URI with memory_search/memory_read first; directories, roots, wildcards and paths outside the owner memory root are refused. Optional: it never decides the trigger and never ends the turn.",
+            z.object({
+                uri: z.string().min(1).describe('Exact single viking:// memory file URI to delete.'),
+            }).strict(),
+            (args) => this.memoryForget(session, args as { uri: string })) as never
     }
     /**
      * T05/D1–D5: register the Dialogue role's three scope-local expression tools. The execute closures resolve the
@@ -4940,6 +5052,156 @@ export class Runtime extends Service implements SourceHost {
             ...(result.entries === undefined ? {} : { entries: result.entries.map(entry => sanitizeResultDeliveryText(entry, 200, { audience: target.audience })) }),
             offset, maxChars,
         }
+    }
+    /**
+     * T07/D5: the shared gate of every Brain memory tool. It resolves the live Brain job/turn, re-checks the
+     * audience-gated profile, resolves the current DSH Agent Session id (the memory plugin maps that id to its
+     * recorded scope) and checks the optional plugin port. Every failure is a bounded code, never a throw.
+     */
+    private memoryToolGate(session: string, toolName: string): {
+        ok: true; job: BrainJob; audience: 'private' | 'group'; dshSessionId: string; port: OpenVikingMemoryPort
+    } | { ok: false; code: string } {
+        const job = this.brainJobs.get(session)
+        if (job === undefined) return { ok: false, code: 'BRAIN_JOB_MISSING' }
+        if (job.callback !== undefined) return { ok: false, code: 'MEMORY_NOT_DECISION_TURN' }
+        const audience = this.brainAudienceOfJob(job)
+        if (!this.brainAuxToolsFor(audience).includes(toolName)) return { ok: false, code: 'MEMORY_WRITE_NOT_ALLOWED' }
+        const port = this.openVikingMemoryControl()
+        if (port === undefined) return { ok: false, code: 'MEMORY_UNAVAILABLE' }
+        const dshSessionId = this.roleSessions.agentSessionIdOf(session)
+        if (dshSessionId === undefined || dshSessionId === '') return { ok: false, code: 'MEMORY_SESSION_UNAVAILABLE' }
+        return { ok: true, job, audience, dshSessionId, port }
+    }
+    /**
+     * T07/D5: only a genuine owner-private QQ human message may write or delete long-term memory. Callback turns,
+     * control/approval/management commands, injected/replayed frames, group chats, non-owners and mismatched private
+     * channels are all refused (a mixed batch must contain only eligible triggers).
+     */
+    private canWriteOwnerMemory(job: BrainJob): boolean {
+        if (job.callback !== undefined || job.control) return false
+        if (this.brainAudienceOfJob(job) !== 'private') return false
+        const owner = this.managementOwnerId()
+        if (owner === '' || job.triggers.length === 0) return false
+        const isOwnerPrivateHuman = (trigger: Trigger): boolean => {
+            const channel = trigger.channel
+            const meta = trigger.meta
+            if (trigger.source !== QQ_SOURCE || trigger.human !== true) return false
+            if (trigger.actor.source !== QQ_SOURCE || trigger.actor.id !== owner) return false
+            if (channel === undefined || channel.source !== QQ_SOURCE || channel.address.kind !== 'private') return false
+            if (channel.thread !== trigger.actor.id || channel.address.conversation_id !== trigger.actor.id) return false
+            if (meta?.injected === true || meta?.replayed === true || meta?.control === true) return false
+            if (meta?.approval !== undefined || meta?.management === true || meta?.command !== undefined) return false
+            return true
+        }
+        return job.triggers.every(isOwnerPrivateHuman)
+    }
+    /** T07/D5: bounded, sanitized memory_search (owner private or group, audience-scoped by the plugin session). */
+    private async memorySearch(session: string, args: { query: string; limit?: number }): Promise<Record<string, unknown>> {
+        const gate = this.memoryToolGate(session, 'memory_search')
+        if (!gate.ok) return { ok: false, code: gate.code }
+        const query = typeof args.query === 'string' ? args.query.trim() : ''
+        if (query === '') return { ok: false, code: 'INVALID_QUERY' }
+        if (query.length > MEMORY_SEARCH_MAX_QUERY_CHARS) return { ok: false, code: 'QUERY_TOO_LONG' }
+        const rawLimit = typeof args.limit === 'number' && Number.isFinite(args.limit) ? Math.trunc(args.limit) : MEMORY_SEARCH_DEFAULT_LIMIT
+        const limit = Math.max(1, Math.min(MEMORY_SEARCH_MAX_LIMIT, rawLimit))
+        const search = gate.port.searchMemories
+        if (typeof search !== 'function') return { ok: false, code: 'MEMORY_TOOL_UNAVAILABLE' }
+        let response: Awaited<ReturnType<NonNullable<OpenVikingMemoryPort['searchMemories']>>> | undefined
+        try {
+            response = await search.call(gate.port, { query, dshSessionId: gate.dshSessionId, limit })
+        } catch {
+            return { ok: false, code: 'SEARCH_FAILED' }
+        }
+        if (response === undefined || response.ok !== true) return { ok: false, code: memoryErrorCode(response?.code, 'SEARCH_FAILED') }
+        const items: { uri: string; abstract?: string; score?: number }[] = []
+        const rawItems: unknown[] = Array.isArray(response.items) ? response.items : []
+        for (const rawItem of rawItems) {
+            if (items.length >= limit) break
+            if (typeof rawItem !== 'object' || rawItem === null) continue
+            const candidate = rawItem as { uri?: unknown; abstract?: unknown; score?: unknown }
+            const uri = candidate.uri
+            if (!isMemoryUriShape(uri, false)) continue
+            const entry: { uri: string; abstract?: string; score?: number } = { uri }
+            if (typeof candidate.abstract === 'string') {
+                const safeAbstract = sanitizeResultDeliveryText(candidate.abstract, MEMORY_SEARCH_ABSTRACT_MAX_CHARS, { audience: gate.audience })
+                if (safeAbstract !== '') entry.abstract = safeAbstract
+            }
+            if (typeof candidate.score === 'number' && Number.isFinite(candidate.score)) entry.score = candidate.score
+            items.push(entry)
+        }
+        return { ok: true, items }
+    }
+    /** T07/D5: bounded, sanitized memory_read with a hard 4000-character ceiling. */
+    private async memoryRead(session: string, args: { uri: string; max_chars?: number }): Promise<Record<string, unknown>> {
+        const gate = this.memoryToolGate(session, 'memory_read')
+        if (!gate.ok) return { ok: false, code: gate.code }
+        const uri = args.uri
+        if (!isMemoryUriShape(uri, false)) return { ok: false, code: 'INVALID_URI' }
+        const rawMax = typeof args.max_chars === 'number' && Number.isFinite(args.max_chars) ? Math.trunc(args.max_chars) : MEMORY_READ_DEFAULT_MAX_CHARS
+        const maxChars = Math.max(1, Math.min(MEMORY_READ_MAX_CHARS, rawMax))
+        const read = gate.port.readMemory
+        if (typeof read !== 'function') return { ok: false, code: 'MEMORY_TOOL_UNAVAILABLE' }
+        let response: Awaited<ReturnType<NonNullable<OpenVikingMemoryPort['readMemory']>>> | undefined
+        try {
+            response = await read.call(gate.port, { uri, dshSessionId: gate.dshSessionId, maxChars })
+        } catch {
+            return { ok: false, code: 'READ_FAILED' }
+        }
+        if (response === undefined || response.ok !== true) return { ok: false, code: memoryErrorCode(response?.code, 'READ_FAILED') }
+        if (typeof response.content !== 'string') return { ok: false, code: 'READ_FAILED' }
+        const rawContent = response.content
+        const content = sanitizeResultDeliveryText(rawContent, maxChars, { audience: gate.audience })
+        const truncated = response.truncated === true || rawContent.length > maxChars
+        return { ok: true, uri, content, truncated, maxChars }
+    }
+    /** T07/D5: owner-private memory_remember. Sanitizes the fact, bounds the category hint and never throws. */
+    private async memoryRemember(session: string, args: { content: string; category_hint?: string }): Promise<Record<string, unknown>> {
+        const gate = this.memoryToolGate(session, 'memory_remember')
+        if (!gate.ok) return { ok: false, status: 'failed', code: gate.code }
+        if (!this.canWriteOwnerMemory(gate.job)) return { ok: false, status: 'failed', code: 'NOT_OWNER_PRIVATE' }
+        const rawContent = typeof args.content === 'string' ? args.content : ''
+        if (rawContent.trim() === '') return { ok: false, status: 'failed', code: 'INVALID_CONTENT' }
+        if (rawContent.length > MEMORY_REMEMBER_MAX_CHARS) return { ok: false, status: 'failed', code: 'CONTENT_TOO_LONG' }
+        const content = sanitizeResultDeliveryText(rawContent, MEMORY_REMEMBER_MAX_CHARS, { audience: 'private' })
+        if (content.trim() === '') return { ok: false, status: 'failed', code: 'INVALID_CONTENT' }
+        const rawHint = typeof args.category_hint === 'string' ? args.category_hint.trim() : ''
+        const categoryHint = rawHint === '' ? undefined
+            : sanitizeResultDeliveryText(rawHint, MEMORY_CATEGORY_HINT_MAX_CHARS, { audience: 'private' })
+        const remember = gate.port.rememberFact
+        if (typeof remember !== 'function') return { ok: false, status: 'failed', code: 'MEMORY_TOOL_UNAVAILABLE' }
+        let response: Awaited<ReturnType<NonNullable<OpenVikingMemoryPort['rememberFact']>>> | undefined
+        try {
+            response = await remember.call(gate.port, {
+                content, dshSessionId: gate.dshSessionId,
+                ...(categoryHint === undefined || categoryHint === '' ? {} : { categoryHint }),
+            })
+        } catch {
+            return { ok: false, status: 'failed', code: 'REMEMBER_FAILED' }
+        }
+        const rawStatus = response?.status
+        const status = rawStatus === 'queued' || rawStatus === 'local_only' || rawStatus === 'failed' ? rawStatus : 'failed'
+        const ok = status === 'queued' && response?.ok === true
+        const rawCode = response?.code
+        const code = rawCode === undefined || rawCode === '' ? undefined : memoryErrorCode(rawCode, 'REMEMBER_FAILED')
+        return { ok, status, ...(code === undefined ? {} : { code }) }
+    }
+    /** T07/D5: owner-private single-leaf memory_forget (never directories, roots, wildcards or traversal). */
+    private async memoryForget(session: string, args: { uri: string }): Promise<Record<string, unknown>> {
+        const gate = this.memoryToolGate(session, 'memory_forget')
+        if (!gate.ok) return { ok: false, code: gate.code }
+        if (!this.canWriteOwnerMemory(gate.job)) return { ok: false, code: 'NOT_OWNER_PRIVATE' }
+        const uri = args.uri
+        if (!isMemoryUriShape(uri, true)) return { ok: false, code: 'INVALID_URI' }
+        const forget = gate.port.forgetMemory
+        if (typeof forget !== 'function') return { ok: false, code: 'MEMORY_TOOL_UNAVAILABLE' }
+        let response: Awaited<ReturnType<NonNullable<OpenVikingMemoryPort['forgetMemory']>>> | undefined
+        try {
+            response = await forget.call(gate.port, { uri, dshSessionId: gate.dshSessionId })
+        } catch {
+            return { ok: false, code: 'DELETE_FAILED' }
+        }
+        if (response === undefined || response.ok !== true) return { ok: false, code: memoryErrorCode(response?.code, 'DELETE_FAILED') }
+        return { ok: true, uri }
     }
     /** D4 (#59): the conclusion summary of a sealed/ready report (preferred sanitized `report.summary`, else body). */
     private recentSummaryText(report: Ticket['assignments'][number]['report'] | undefined, deliveryText: string, audience: 'private' | 'group'): string {
