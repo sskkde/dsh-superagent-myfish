@@ -431,7 +431,8 @@ describe('R2 product Runtime composition', () => {
     await until(() => [...h.deliveries.mock.calls].some(([call], index) => index >= terminalAskIndex
       && call.sessionId === role && String(call.text).includes('Your previous answer was not acceptable')))
     endTurn(role)
-    const receiptId = key('pr-terminal', '4321', 'qq', JSON.stringify({ conversation_id: 'owner-1', kind: 'private' }), ticket.ended!.outcome)
+    const endedOutcome = h.runtime.store.tickets.get(ticket.id)!.ended!.outcome
+    const receiptId = key('pr-terminal', '4321', 'qq', JSON.stringify({ conversation_id: 'owner-1', kind: 'private' }), endedOutcome)
     await until(() => h.runtime.store.receipts.get(receiptId) !== undefined)
     const receipt = h.runtime.store.receipts.get(receiptId)!
     expect(receipt).toBeDefined()
