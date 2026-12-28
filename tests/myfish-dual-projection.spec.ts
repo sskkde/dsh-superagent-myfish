@@ -35,8 +35,7 @@ const recordMemoryScope = (sessionId: string, input: Record<string, unknown>, ro
 const openRole = (input: Parameters<Host['runtime']['roleSessions']['open']>[0]) => h.runtime.roleSessions.open(input)
 const brainSession = () => [...h.tools.keys()].find(id => h.tools.get(id)?.has('brain_decide') || h.tools.get(id)?.has('brain_progress_notify'))
 const dialogueSession = () => [...h.agents.keys()].find(id => h.deliveries.mock.calls.some(([call]) => call.sessionId === id
-  && (call.text.startsWith('请按你的日常说话风格自然回复') || call.text.includes('Express this task progress notice')
-    || call.text.includes('Express this fixed progress fallback') || call.text.includes('Express this fixed local project notice'))))
+  && (call.text.startsWith('请按你的日常说话风格自然回复') || call.text.includes('一句自然的日常口语'))))
 const deliveries = () => h.deliveries.mock.calls.map(([call]) => call)
 const traces = (kind: string) => h.runtime.store.keys('myfish:router:trace:')
   .map(key => h.runtime.store.get<Record<string, unknown>>(key))
@@ -54,8 +53,7 @@ const endTurn = (sessionId: string) => { h.agents.get(sessionId)!.status = 'idle
 const promptOf = (sessionId: string) => deliveries().filter(call => call.sessionId === sessionId
   && (h.tools.get(sessionId)?.has('brain_decide') || h.tools.get(sessionId)?.has('brain_progress_notify')
     ? call.text.includes('A message reached the Router') || call.text.includes('A trusted Worker callback event reached the Router')
-    : call.text.includes('请按你的日常说话风格自然回复') || call.text.includes('Express this task progress notice')
-      || call.text.includes('Express this fixed progress fallback') || call.text.includes('Express this fixed local project notice'))).at(-1)?.text ?? ''
+    : call.text.includes('请按你的日常说话风格自然回复') || call.text.includes('一句自然的日常口语'))).at(-1)?.text ?? ''
 async function runDialogueReply(trigger: ReturnType<typeof feishu>, text: string): Promise<{ sessionId: string; receiptId: string }> {
   await h.runtime.settings.pause(true, 'panel')
   h.runtime.receive(trigger)
@@ -375,7 +373,7 @@ describe('Wave 4C Worker callback wake and progress notify', () => {
     endTurn(brain)
     await waitFor(() => dialogueSession() !== undefined)
     const prompt = promptOf(dialogueSession()!)
-    expect(prompt).toContain('Express this fixed progress fallback')
+    expect(prompt).toContain('已经定好的进展说明')
     expect(prompt).toContain('任务状态有更新')
     finishDialogue(dialogueSession()!, '任务状态有更新，请以任务记录中的最新状态为准。')
     await waitFor(() => h.runtime.store.receipts.get(`brain-progress:${eventId}`) !== undefined)
@@ -419,7 +417,7 @@ describe('local project dispatch failure notice', () => {
     await waitFor(() => dialogueSession() !== undefined)
     const dialogue = dialogueSession()!
     const prompt = promptOf(dialogue)
-    expect(prompt).toContain('Express this fixed local project notice')
+    expect(prompt).toContain('固定的本地项目提示')
     expect(prompt).not.toContain('ProjectSecret')
     expect(prompt).not.toContain('/vol1/secret')
     expect(prompt).not.toContain('用户私密原文')
@@ -447,7 +445,7 @@ describe('local project dispatch failure notice', () => {
     await expect(h.runTool(brain, 'brain_decide', accept(trigger))).rejects.toMatchObject({ code })
     await waitFor(() => dialogueSession() !== undefined)
     const prompt = promptOf(dialogueSession()!)
-    expect(prompt).toContain('Express this fixed local project notice')
+    expect(prompt).toContain('固定的本地项目提示')
     expect(prompt).not.toContain('SecretProject')
     expect(prompt).not.toContain('/vol1/secret')
     expect(traces('brain-project-notice')[0]).toMatchObject({ triggerId: trigger.id, code, receiptId: `brain-project-missing:${trigger.id}` })

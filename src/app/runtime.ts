@@ -15,7 +15,7 @@ import { closeSync, existsSync, fsyncSync, mkdirSync, openSync, readFileSync, re
 import { dirname, join } from 'node:path'
 import { lockSync } from 'proper-lockfile'
 import {
-    executionRefOf, executionMatches, Engine, key, liveTicket, runningAssignment, latestAssignment, latestReport, reasonText, threadKey, DIRECT_MAX_DISPATCHES, DIRECT_MAX_TOOL_MS, ticketDeliveryMode,
+    executionRefOf, executionMatches, Engine, key, liveTicket, runningAssignment, latestAssignment, latestReport, reasonText, threadKey, ticketStage, DIRECT_MAX_DISPATCHES, DIRECT_MAX_TOOL_MS, ticketDeliveryMode,
     type ChannelRef, type DialogueRoleDeliveryBinding, type EngineForSettings, type OutboundMessage, type ReceiveResult, type RoutePlan, type Ticket, type Trigger, type TriggerDisposition, UserError
 } from '../core/index.ts'
 import { allowedSender, policyVersion, ProjectNameSchema, settingsPolicy, type DialogueConfig, type JevSettings, type RoleModel } from '../policy.ts'
@@ -75,6 +75,7 @@ import {
 import { Store } from './store.ts'
 import { sanitizeOpenVikingSummary, sanitizeProgressText, sanitizeResultDeliveryText } from './redaction.ts'
 import { evalsHealth } from './views/overview.ts'
+import { executorLoad } from './views/tickets.ts'
 import { TextCache } from './cache.ts'
 import { Effects } from './effects.ts'
 import { Prompts } from './prompts.ts'
@@ -216,6 +217,7 @@ const DIALOGUE_RUNTIME_DEFAULTS: DialogueConfig = {
     toolLoopEnabled: true, maxBubblesPrivate: 4, maxBubblesGroup: 2, maxBubbleChars: 500,
     debounceCoalesceMs: 1500, debounceMaxWaitMs: 5000, typingEnabled: true,
     typingDebounceExtendEnabled: true, typingExtendMs: 1500,
+    ackEmojiEnabled: true, ackDelayMs: 10_000,
 }
 
 /** Parse the Router's own conversation scope (`qq:<group|private>:<thread>`); anything else is not a revocable scope. */
@@ -1262,6 +1264,10 @@ export class Runtime extends Service implements SourceHost {
     private dialoguePending = new Map<string, Map<string, DialogueQueueInput>>()
     /** T05/D6: one wake-up timer per logical session for the debounced queue readiness instant. */
     private readonly dialogueDrainTimers = new Map<string, NodeJS.Timeout>()
+    /** #70 D4: in-memory delayed text acknowledgements per ticket; never persisted, cleared on shutdown. */
+    private readonly pendingAckTimers = new Map<string, ReturnType<typeof setTimeout>>()
+    /** #70 D4: alternate `ok` and `thumbs_up` between successive owner-private acknowledgements. */
+    private ackEmojiToggle = false
     /** T05/D3/D4/D5: live tool-turn state, barge-in controller and bridge ports (private chat typing + emoji reaction). */
     private readonly dialogueToolTurns = new Map<string, DialogueToolTurnState>()
     /** D9: last observed tool-loop mode per logical Dialogue session; a hot change fences the reused Session profile. */
@@ -1530,6 +1536,7 @@ export class Runtime extends Service implements SourceHost {
                     // E03: revoke the exact source id/revision/generation through the durable tombstone chain, and fence EVERY
                     // real consumer (other Sessions included) — not only the ticket's own conversation.
                     if (event.type === 'ticket.ended') {
+                        runtime.cancelPendingTicketAck(String(event.data.ticketId))
                         const id = `ticket:${event.data.ticketId}`
                         const roundAgent = runtime.taskSessions.get(event.data.ticketId)
                         runtime.taskSessions.delete(event.data.ticketId)
@@ -6053,7 +6060,7 @@ export class Runtime extends Service implements SourceHost {
         const job: DialogueJob = {
             trigger, logicalSessionId: logical, scope: `qq:${audience}:${channel.thread}`,
             audience, generation: this.sessionGeneration(logical), receiptId: key('approval-status', approvalId, trigger.id), kind: 'notice',
-            prompt: `Express this approval outcome as one short neutral sentence in the language of the original message. Do not add facts, ids beyond the short form, results, numbers or commands.\n${JSON.stringify(notice)}`,
+            prompt: `用一句自然的日常口语（跟对方说同一种语言）把下面这个审批结果告诉对方，就像随口说一声那样。不要用生硬的内部流程说法，不要补充编号、数字、结论或命令，也不要编造额外信息。\n${JSON.stringify(notice)}`,
             fallbackText: fallback, channel
         }
         this.roleScopes.set(logical, job.scope)
@@ -6245,6 +6252,7 @@ export class Runtime extends Service implements SourceHost {
         fallbackTrace?: string): void {
         const callback = job.callback
         if (callback === undefined) return
+        this.cancelPendingTicketAck(callback.ticketId)
         const key = KV.router.brainNotify(callback.eventId)
         if (this.store.get(key) !== undefined) {
             this.traceRouter('brain-progress-duplicate', { logicalSessionId: job.logicalSessionId, eventId: callback.eventId })
@@ -6284,12 +6292,12 @@ export class Runtime extends Service implements SourceHost {
                 document_kind: callback.documentKind,
             }
             const instruction = failed
-                ? `${fallback ? 'Express this fixed failure fallback' : 'Express this task failure notice'} as one short neutral sentence in the language of the original message. ${failureLine} Do not output raw error text, stack traces, keys, environment values or absolute paths.`
+                ? `${fallback ? '把这条已经定好的失败说明用一句自然的日常口语转述给对方，不要添油加醋。' : '用一句自然的日常口语（跟对方说同一种语言）把下面这件事没办成的情况告诉对方。'}${failureLine}不要输出原始错误、堆栈、密钥、环境变量值或绝对路径。`
                 : callback.deliveryFailure !== undefined
-                    ? `Express this fixed file-delivery failure receipt as one short neutral sentence in the language of the original message. ${receipt} Do not add facts, results, numbers, paths or commands.`
+                    ? `用一句自然的日常口语（跟对方说同一种语言）把下面这条文件没发出去的情况告诉对方，就像随口说一声那样。${receipt}不要补充别的事实、结果、数字、路径或命令。`
                     : callback.gatedFile
-                        ? `Express this file-capability-gated notice as one short neutral sentence in the language of the original message. ${gatedLine}`
-                        : `${fallback ? 'Express this fixed progress fallback' : 'Express this task progress notice'} as one short neutral sentence in the language of the original message. Do not add facts, results, numbers, paths or commands.`
+                        ? `用一句自然的日常口语（跟对方说同一种语言）把下面这条文件已封存的说明告诉对方，就像随口说一声那样。${gatedLine}`
+                        : `${fallback ? '把这条已经定好的进展说明用一句自然的日常口语转述给对方，不要添油加醋。' : '用一句自然的日常口语（跟对方说同一种语言）把下面这件事的进展告诉对方，就像随手说一声那样。'}不要用生硬的内部流程说法，不要编造结果、耗时、数字、路径、命令或堆栈。`
             const prompt = `${instruction}\n${JSON.stringify(payload)}`
             const dialogueJob: DialogueJob = {
                 trigger: job.trigger, logicalSessionId: logical, scope: job.scope, audience,
@@ -6330,10 +6338,9 @@ export class Runtime extends Service implements SourceHost {
             return
         }
         this.store.set(key, { schema_version: 1, at: new Date().toISOString(), code, receipt_id: receiptId })
-        const prompt = 'Express this fixed local project notice as one short neutral sentence in the language of the original message. '
-            + 'Do not add facts, results, numbers, paths, commands, user text or project names. Say that the local task was not dispatched, '
-            + 'that no registered local project is currently available (or that project is unavailable), and that the operator must register '
-            + 'or repair "project name = absolute directory" in the management panel and retry.\n'
+        const prompt = '把这条固定的本地项目提示用一句自然的日常口语转述给对方，不要添油加醋。'
+            + '不要补充别的事实、结果、数字、路径、命令、用户原话或项目名；说明本地任务没有派发，目前没有可用的本地项目（或者这个项目暂时用不了），'
+            + '需要管理员在管理面板里登记或修好“项目名 = 绝对目录”后重试。\n'
             + JSON.stringify({ kind: 'local_project_notice' })
         const dialogueJob: DialogueJob = {
             trigger: job.trigger, logicalSessionId: logical, scope: this.roleScope({ ...job.trigger, channel }), audience,
@@ -7409,6 +7416,8 @@ export class Runtime extends Service implements SourceHost {
      * A non-human test-directory event is the bounded exception: its queue acknowledgement is the deterministic text
      * (round-2 B6), and it NEVER falls through to the Dialogue path — an invalid/changed owner target or a stale
      * Assignment fails closed instead (no send, no re-target, no model-composed ack).
+     * #70 D4: an owner-private human ticket first reacts to the original message, then waits out the bounded ack delay
+     * (short-circuited when the worker pool is really busy or the bridge is unavailable) before the text confirmation.
      */
     private enqueueTicketAck(ticketId: string): void {
         const ticket = this.store.tickets.get(ticketId)
@@ -7445,15 +7454,161 @@ export class Runtime extends Service implements SourceHost {
             this.traceRouter('environment-ack', { ticketId: ticket.id, receiptId })
             return
         }
+        this.cancelPendingTicketAck(ticketId)
+        const ownerPrivate = origin.channel?.address?.kind === 'private' && ticket.taskChannel === undefined
+        if (!ownerPrivate || origin.human === false || origin.source === MYFISH_TEST_DIRECTORY) {
+            // B03: a group-origin task confirms only in the owner's private task channel and immediately; it never reacts
+            // in the group and never includes group context.
+            this.emitTicketAck(ticketId)
+            return
+        }
+        const dialogue = this.dialogueConfig()
+        const sourceEventId = origin.meta?.source_event_id
+        if (!dialogue.ackEmojiEnabled || typeof sourceEventId !== 'string' || sourceEventId.trim() === '') {
+            this.traceRouter('ack-emoji-fallback', {
+                ticketId,
+                reason: !dialogue.ackEmojiEnabled ? 'ACK_EMOJI_DISABLED' : 'SOURCE_EVENT_UNAVAILABLE',
+            })
+            this.emitTicketAck(ticketId)
+            return
+        }
+        const emoji: ReactEmoji = this.ackEmojiToggle ? 'thumbs_up' : 'ok'
+        this.ackEmojiToggle = !this.ackEmojiToggle
+        void this.sendAckEmoji(ticketId, channel, sourceEventId, emoji)
+    }
+    /**
+     * #70 D3/D4: the acknowledgement prompt. Only the SAME private audience receives the clipped original words and
+     * the real queue state; a group task's owner-private acknowledgement must never carry group text or group ids.
+     */
+    private ticketAckPrompt(ticket: Ticket, origin: Trigger): string {
         // A3: the full contract projection — D15 `ack` at the start, the read-only ledger state, no publication facts yet.
         const notice = { kind: 'task_notice', ticketId: ticket.id, status: 'queued', noticeKind: 'ack', executionState: executionStateProjection(ticket), nextAction: 'none' }
+        const lines = ['用一句自然的日常口语（跟对方说同一种语言）把下面这件事的进展告诉对方，就像刚接下时随口说一声那样。不要用生硬的内部流程说法，不要编造结果、耗时、数字、路径、命令或堆栈。']
+        if (origin.channel?.address?.kind === 'private' && ticket.taskChannel === undefined) {
+            lines.push(this.isWorkerQueueBusy(ticket.id)
+                ? '现在并发已满，这件事需要排队稍等一会儿，可以顺口提一句，但不要说具体要等多久。'
+                : '已接手开始处理了，照实说正在处理即可，不要暗示还需要等候。')
+            const original = truncateDialogueBubble(origin.text ?? '', 120)
+            if (original.trim() !== '') lines.push(`对方刚才的原话（可能已被截断，只保留前面一小段）：${JSON.stringify(original)}`)
+        }
+        lines.push(JSON.stringify(notice))
+        return lines.join('\n')
+    }
+    /** #70 D4: true while the worker pool is saturated or another ticket is still queued for a slot. */
+    private isWorkerQueueBusy(ticketId?: string): boolean {
+        try {
+            const active = this.executor.activeCount()
+            if (active >= this.store.settings().executor.maxWorkers) return true
+            let queued = executorLoad(this.store, active).queued
+            // `ticket.created` fires before the launch effect runs, so the acknowledged ticket itself can still look
+            // queued; only OTHER waiting tickets mean real contention for the same worker slots.
+            if (ticketId !== undefined) {
+                const ticket = this.store.tickets.get(ticketId)
+                if (ticket !== undefined && ticket.ended === undefined) {
+                    const stage = ticketStage(ticket)
+                    if (stage.stage === 'working' && stage.action === 'queued') queued -= 1
+                }
+            }
+            return queued > 0
+        } catch { return false }
+    }
+    /** #70 D4: an owner-private acknowledgement may still be spoken only while the ticket is live and un-superseded. */
+    private shouldEmitDeferredAck(ticketId: string): boolean {
+        if (this.closingFlag) return false
+        const ticket = this.store.tickets.get(ticketId)
+        if (ticket === undefined || ticket.ended !== undefined) return false
+        if (ticket.attention !== undefined || ticket.delivery !== undefined) return false
+        const state = executionStateProjection(ticket)
+        if (state === 'waiting_input' || state === 'waiting_approval' || state === 'completed' || state === 'failed' || state === 'cancelled') return false
+        // Any report, text delivery, gated-file notice or Brain callback notice already supersedes the greeting.
+        if (ticket.assignments.some(assignment => assignment.report !== undefined)) return false
+        if (this.store.get(`myfish:text-delivery:${ticketId}`) !== undefined) return false
+        if (this.store.get(`myfish:file-gated:${ticketId}`) !== undefined) return false
+        try {
+            if (this.store.keys('myfish:brain:notify:').some(key => key.includes(`:${ticketId}:`) || key.endsWith(`:${ticketId}`))) return false
+        } catch { return false }
+        return true
+    }
+    /** #70 D4: drop one pending delayed text ack (idempotent); traces only when a timer really existed. */
+    private cancelPendingTicketAck(ticketId: string): void {
+        const timer = this.pendingAckTimers.get(ticketId)
+        if (timer === undefined) return
+        clearTimeout(timer)
+        this.pendingAckTimers.delete(ticketId)
+        this.traceRouter('ack-deferred-cancelled', { ticketId, reason: 'superseded' })
+    }
+    /** #70 D4: after the reaction, either wait out the bounded delay or emit the text confirmation immediately. */
+    private scheduleOrEmitTicketAck(ticketId: string): void {
+        if (this.closingFlag) return
+        if (!this.shouldEmitDeferredAck(ticketId)) {
+            this.cancelPendingTicketAck(ticketId)
+            this.traceRouter('ack-deferred-cancelled', { ticketId, reason: 'state-changed' })
+            return
+        }
+        const delayMs = this.dialogueConfig().ackDelayMs
+        if (delayMs <= 0 || this.isWorkerQueueBusy(ticketId)) {
+            this.traceRouter('ack-deferred-skipped', { ticketId, reason: delayMs <= 0 ? 'delay-disabled' : 'queue-busy' })
+            this.emitTicketAck(ticketId)
+            return
+        }
+        const timer = setTimeout(() => {
+            this.pendingAckTimers.delete(ticketId)
+            if (!this.shouldEmitDeferredAck(ticketId)) {
+                this.traceRouter('ack-deferred-cancelled', { ticketId, reason: 'state-changed' })
+                return
+            }
+            this.emitTicketAck(ticketId)
+        }, delayMs)
+        timer.unref?.()
+        this.pendingAckTimers.set(ticketId, timer)
+        this.traceRouter('ack-deferred-scheduled', { ticketId, delayMs })
+    }
+    /** #70 D4: react on the original message; any refusal, limit or missing bridge falls back to an immediate text ack. */
+    private async sendAckEmoji(ticketId: string, channel: ChannelRef, messageId: string, emoji: ReactEmoji): Promise<void> {
+        let ok = false
+        let code: string | undefined
+        try {
+            const result = await this.dialogueBridgePorts.sendEmojiLike({
+                channel: 'private', conversation_id: channel.address.conversation_id, message_id: messageId, emoji_id: REACT_EMOJI_MAP[emoji],
+            })
+            ok = result.ok === true
+            code = result.code
+        } catch (error) {
+            code = taskErrorCode(error)
+        }
+        if (this.closingFlag) return
+        if (!ok) {
+            this.traceRouter('ack-emoji-fallback', { ticketId, emoji, code: code ?? 'EMOJI_UNAVAILABLE' })
+            if (!this.shouldEmitDeferredAck(ticketId)) {
+                this.traceRouter('ack-deferred-cancelled', { ticketId, reason: 'state-changed' })
+                return
+            }
+            this.emitTicketAck(ticketId)
+            return
+        }
+        this.traceRouter('ack-emoji-sent', { ticketId, emoji })
+        this.scheduleOrEmitTicketAck(ticketId)
+    }
+    /** #70: enqueue the one Dialogue acknowledgement turn for a ticket; the text is composed from the closed notice. */
+    private emitTicketAck(ticketId: string): void {
+        const ticket = this.store.tickets.get(ticketId)
+        if (ticket === undefined) return
+        const origin = this.store.triggers.get(ticket.origin.triggerId)
+        if (origin === undefined) return
+        // B03 outbound invariant (re-checked for a delayed emission).
+        const groupOrigin = origin.channel?.address?.kind === 'group'
+        if (groupOrigin && ticket.taskChannel === undefined) return
+        const channel = ticket.taskChannel ?? origin.channel
+        if (channel === undefined) return
+        const assignment = ticket.assignments.at(-1)
+        const receiptId = `ack:${origin.id}`
         if (channel.address.kind === 'private') this.privateThreadOwners.set(channel.thread, origin.actor.id)
         const ackLogical = `dialogue:${channel.address.kind === 'private' ? 'private' : 'group'}:${channel.thread}`
         const job: DialogueJob = {
             trigger: origin, logicalSessionId: ackLogical, generation: this.sessionGeneration(ackLogical),
             scope: ticket.taskChannel === undefined ? this.roleScope(origin) : `qq:private:${channel.thread}`,
             audience: channel.address.kind === 'private' ? 'private' : 'group',
-            prompt: `Express this task notice as one short neutral sentence in the language of the original message. Do not add facts, results, numbers or commands.\n${JSON.stringify(notice)}`,
+            prompt: this.ticketAckPrompt(ticket, origin),
             receiptId, kind: 'acknowledgement', ticketId: ticket.id, channel,
             ...(assignment === undefined ? {} : { execution: { ticketId: ticket.id, assignmentId: assignment.id, ownerEpoch: ticket.assignments.length } })
         }
@@ -7474,6 +7629,7 @@ export class Runtime extends Service implements SourceHost {
         const ticket = this.store.tickets.get(ticketId)
         const origin = ticket === undefined ? undefined : this.store.triggers.get(ticket.origin.triggerId)
         if (ticket === undefined || origin === undefined) return
+        this.cancelPendingTicketAck(ticketId)
         // Round-2 B6: a non-human directory ticket's only owner-facing terminal expression is its deterministic metadata
         // report (`onArtifactPublished`). Its ended path (`pullEndNotices` over a directory ticket's source threads) yields
         // no pull message today; this guard keeps every future terminal path from adding a second Dialogue text.
@@ -7490,7 +7646,7 @@ export class Runtime extends Service implements SourceHost {
             const job: DialogueJob = {
                 trigger: origin,
                 logicalSessionId: logical, scope: `qq:${audience}:${message.channel.thread}`, audience, generation: this.sessionGeneration(logical),
-                prompt: `Express this task status notice as one short neutral sentence in the language of the ticket's original request. Do not add facts, results, numbers, links or commands.\n${JSON.stringify(notice)}`,
+                prompt: `用一句自然的日常口语（跟对方说同一种语言）把下面这件事的状态告诉对方，就像顺手说一声那样。不要用生硬的内部流程说法，不要编造结果、耗时、数字、链接、路径、命令或堆栈。\n${JSON.stringify(notice)}`,
                 receiptId: message.id, kind: 'notice', fallbackText: message.text, channel: message.channel, ticketId,
                 ...(message.execution === undefined ? {} : { execution: message.execution })
             }
@@ -7674,6 +7830,7 @@ export class Runtime extends Service implements SourceHost {
     private deliverShortResult(ticket: Ticket, channel: ChannelRef, origin: Trigger | undefined,
         assignment: Ticket['assignments'][number] | undefined, report: NonNullable<Ticket['assignments'][number]['report']>,
         deliveryText: string, forceText = false): void {
+        this.cancelPendingTicketAck(ticket.id)
         const textIntentId = key('text-delivery', ticket.id, report.at ?? '', String(report.revision ?? ''))
         this.store.set(`myfish:text-delivery:${ticket.id}`, { intentId: textIntentId, at: report.at ?? new Date().toISOString() })
         this.traceRouter('task-text-delivery', { ticketId: ticket.id, intentId: textIntentId, chars: deliveryText.length })
@@ -7696,6 +7853,7 @@ export class Runtime extends Service implements SourceHost {
     private onArtifactPublished(info: { ticketId: string; manifestId: string; manifestRevision: number; filename: string; bytes: number; packageSha256: string }): void {
         const ticket = this.store.tickets.get(info.ticketId)
         if (ticket === undefined) return
+        this.cancelPendingTicketAck(ticket.id)
         const origin = this.store.triggers.get(ticket.origin.triggerId)
         const channel = ticket.taskChannel ?? origin?.channel
         if (channel === undefined) return
@@ -7887,6 +8045,7 @@ export class Runtime extends Service implements SourceHost {
      */
     private enqueueResultDelivery(ticket: Ticket, channel: ChannelRef, origin: Trigger | undefined, assignment: Ticket['assignments'][number] | undefined,
         text: string): void {
+        this.cancelPendingTicketAck(ticket.id)
         if (origin === undefined) return
         const audience: 'group' | 'private' = channel.address.kind === 'private' ? 'private' : 'group'
         const logical = `brain:${audience}:${channel.thread}`
@@ -7977,6 +8136,7 @@ export class Runtime extends Service implements SourceHost {
     /** #48 D10: file-capability-gated long document/attachment — Brain → Dialogue sends a summary + enable-upload guidance. */
     private enqueueGatedFileNotice(ticket: Ticket, channel: ChannelRef, origin: Trigger | undefined,
         assignment: Ticket['assignments'][number] | undefined, deliveryText: string): boolean {
+        this.cancelPendingTicketAck(ticket.id)
         if (origin === undefined) return false
         const audience: 'group' | 'private' = channel.address.kind === 'private' ? 'private' : 'group'
         const logical = `brain:${audience}:${channel.thread}`
@@ -8020,6 +8180,7 @@ export class Runtime extends Service implements SourceHost {
             const reason = String(info.reason ?? '').replace(/[^A-Z0-9_]/g, '').slice(0, 48) || 'DELIVERY_FAILED'
             const ticket = info.ticketId === undefined ? undefined : this.store.tickets.get(info.ticketId)
             if (ticket === undefined) return
+            this.cancelPendingTicketAck(ticket.id)
             const origin = this.store.triggers.get(ticket.origin.triggerId)
             const channel = ticket.taskChannel ?? origin?.channel
             if (origin === undefined || channel === undefined || channel.address.kind !== 'private' || channel.source !== QQ_SOURCE) return
@@ -8055,6 +8216,7 @@ export class Runtime extends Service implements SourceHost {
     private requestArtifactFileApproval(ticket: Ticket, channel: ChannelRef, info: {
         ticketId: string; manifestId: string; manifestRevision: number; filename: string; bytes: number; packageSha256: string
     }, intentId: string): boolean {
+        this.cancelPendingTicketAck(ticket.id)
         // #48 D10: the QQ private file capability must still be enabled/verified immediately before the pending card is issued.
         if (!this.qqFileCapabilityEnabled()) {
             this.traceRouter('file-approval-gated', { ticketId: ticket.id, intentId, code: 'FILE_CAPABILITY_NOT_ENABLED' })
@@ -8151,6 +8313,7 @@ export class Runtime extends Service implements SourceHost {
      * its prompt never carries the document body, conclusions, numbers or commands.
      */
     private enqueueTaskNotice(ticket: Ticket, channel: ChannelRef, filename: string, intentId: string): void {
+        this.cancelPendingTicketAck(ticket.id)
         const origin = this.store.triggers.get(ticket.origin.triggerId)
         if (origin === undefined) return
         const audience: 'group' | 'private' = channel.address.kind === 'private' ? 'private' : 'group'
@@ -8168,7 +8331,7 @@ export class Runtime extends Service implements SourceHost {
         const job: DialogueJob = {
             trigger: origin, logicalSessionId: logical, scope: `qq:${audience}:${channel.thread}`, audience,
             generation: this.sessionGeneration(logical),
-            prompt: `Express this task notice as one short neutral sentence in the language of the original message. Do not add facts, results, numbers, paths beyond the file name, or commands.\n${JSON.stringify(notice)}`,
+            prompt: `用一句自然的日常口语（跟对方说同一种语言）把下面这份通知告诉对方，就像顺手说一声那样。不要用生硬的内部流程说法，不要编造结论、数字、命令或堆栈；文件名可以自然带过。\n${JSON.stringify(notice)}`,
             receiptId: key('artifact-notice', intentId), kind: 'notice', fallbackText: '任务文档已生成，文件将单独发送。',
             ticketId: ticket.id, channel,
             ...((() => {
@@ -8191,6 +8354,8 @@ export class Runtime extends Service implements SourceHost {
         this.closingFlag = true; this.environmentWatcher?.stop(); const passes = this.passes.stop(); this.stopped.abort()
         for (const timer of this.dialogueDrainTimers.values()) clearTimeout(timer)
         this.dialogueDrainTimers.clear()
+        for (const timer of this.pendingAckTimers.values()) clearTimeout(timer)
+        this.pendingAckTimers.clear()
         this.dialoguePending.clear()
         try {
             this.assessor.stop()

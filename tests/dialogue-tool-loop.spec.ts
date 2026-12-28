@@ -23,6 +23,8 @@ const DIALOGUE_DEFAULTS = {
   typingEnabled: true,
   typingDebounceExtendEnabled: true,
   typingExtendMs: 1500,
+  ackEmojiEnabled: true,
+  ackDelayMs: 10_000,
 }
 
 let host: Host | undefined

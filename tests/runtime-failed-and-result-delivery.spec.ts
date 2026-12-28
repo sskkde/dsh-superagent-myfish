@@ -329,7 +329,7 @@ describe('short-result natural delivery and status_only zero approval (D7/D8)', 
     const dialogueCall = host.deliveries.mock.calls.map(([c]) => c).find(c => c.text.includes('本轮是任务结果交付'))!
     expect(dialogueCall.text).toContain('Brain 正常空闲但漏调通知的短结果')
     expect(dialogueCall.text).toContain('result_text')
-    expect(dialogueCall.text).not.toContain('Express this fixed progress fallback')
+    expect(dialogueCall.text).not.toContain('已经定好的进展说明')
     expect(traces(host, 'brain-callback-fallback')).toHaveLength(0)
     expect(traces(host, 'result-delivery-fallback').length).toBeGreaterThanOrEqual(1)
   })
