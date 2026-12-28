@@ -7466,17 +7466,21 @@ export class Runtime extends Service implements SourceHost {
         }
         const dialogue = this.dialogueConfig()
         const sourceEventId = origin.meta?.source_event_id
-        if (!dialogue.ackEmojiEnabled || typeof sourceEventId !== 'string' || sourceEventId.trim() === '') {
+        const conversationId = channel.address.conversation_id
+        if (!dialogue.ackEmojiEnabled || typeof sourceEventId !== 'string' || sourceEventId.trim() === ''
+            || typeof conversationId !== 'string' || conversationId.trim() === '') {
             this.traceRouter('ack-emoji-fallback', {
                 ticketId,
-                reason: !dialogue.ackEmojiEnabled ? 'ACK_EMOJI_DISABLED' : 'SOURCE_EVENT_UNAVAILABLE',
+                reason: !dialogue.ackEmojiEnabled ? 'ACK_EMOJI_DISABLED'
+                    : (typeof sourceEventId !== 'string' || sourceEventId.trim() === '') ? 'SOURCE_EVENT_UNAVAILABLE'
+                        : 'CONVERSATION_UNAVAILABLE',
             })
             this.emitTicketAck(ticketId)
             return
         }
         const emoji: ReactEmoji = this.ackEmojiToggle ? 'thumbs_up' : 'ok'
         this.ackEmojiToggle = !this.ackEmojiToggle
-        void this.sendAckEmoji(ticketId, channel, sourceEventId, emoji)
+        void this.sendAckEmoji(ticketId, conversationId, sourceEventId, emoji)
     }
     /**
      * #70 D3/D4: the acknowledgement prompt. Only the SAME private audience receives the clipped original words and
@@ -7566,12 +7570,12 @@ export class Runtime extends Service implements SourceHost {
         this.traceRouter('ack-deferred-scheduled', { ticketId, delayMs })
     }
     /** #70 D4: react on the original message; any refusal, limit or missing bridge falls back to an immediate text ack. */
-    private async sendAckEmoji(ticketId: string, channel: ChannelRef, messageId: string, emoji: ReactEmoji): Promise<void> {
+    private async sendAckEmoji(ticketId: string, conversationId: string, messageId: string, emoji: ReactEmoji): Promise<void> {
         let ok = false
         let code: string | undefined
         try {
             const result = await this.dialogueBridgePorts.sendEmojiLike({
-                channel: 'private', conversation_id: channel.address.conversation_id, message_id: messageId, emoji_id: REACT_EMOJI_MAP[emoji],
+                channel: 'private', conversation_id: conversationId, message_id: messageId, emoji_id: REACT_EMOJI_MAP[emoji],
             })
             ok = result.ok === true
             code = result.code
