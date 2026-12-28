@@ -179,7 +179,9 @@ jobs:
             tests/delivery-mode-and-artifact-reader.spec.ts \
             tests/runtime-pending-triggers.spec.ts \
             tests/runtime-chat-delivery-and-summary.spec.ts \
-            tests/runtime-brain-memory-tools.spec.ts
+            tests/runtime-brain-memory-tools.spec.ts \
+            tests/dialogue-session-unification.spec.ts \
+            tests/dialogue-natural-ack.spec.ts
 
       - name: Build
         run: pnpm build
