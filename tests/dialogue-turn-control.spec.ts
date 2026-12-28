@@ -18,6 +18,8 @@ const DIALOGUE_DEFAULTS = {
   typingEnabled: true,
   typingDebounceExtendEnabled: true,
   typingExtendMs: 1500,
+  ackEmojiEnabled: true,
+  ackDelayMs: 10_000,
 }
 
 describe('DialogueConfigSchema (D9)', () => {
@@ -31,10 +33,12 @@ describe('DialogueConfigSchema (D9)', () => {
     expect(DialogueConfigSchema.parse({
       maxBubblesPrivate: 1, maxBubblesGroup: 1, maxBubbleChars: 50,
       debounceCoalesceMs: 0, debounceMaxWaitMs: 0, typingExtendMs: 0,
+      ackEmojiEnabled: false, ackDelayMs: 0,
     })).toMatchObject({ maxBubblesPrivate: 1, maxBubblesGroup: 1, maxBubbleChars: 50, debounceCoalesceMs: 0, debounceMaxWaitMs: 0, typingExtendMs: 0 })
     expect(DialogueConfigSchema.parse({
       maxBubblesPrivate: 8, maxBubblesGroup: 4, maxBubbleChars: 2000,
       debounceCoalesceMs: 10_000, debounceMaxWaitMs: 30_000, typingExtendMs: 5000,
+      ackEmojiEnabled: true, ackDelayMs: 60_000,
     })).toMatchObject({ maxBubblesPrivate: 8, maxBubblesGroup: 4, maxBubbleChars: 2000, debounceCoalesceMs: 10_000, debounceMaxWaitMs: 30_000, typingExtendMs: 5000 })
   })
 
@@ -44,6 +48,7 @@ describe('DialogueConfigSchema (D9)', () => {
       { maxBubbleChars: 49 }, { maxBubbleChars: 2001 }, { debounceCoalesceMs: -1 }, { debounceCoalesceMs: 10_001 },
       { debounceMaxWaitMs: -1 }, { debounceMaxWaitMs: 30_001 }, { typingExtendMs: -1 }, { typingExtendMs: 5001 },
       { maxBubblesPrivate: 2.5 }, { toolLoopEnabled: 'yes' }, { typingEnabled: 1 },
+      { ackEmojiEnabled: 'yes' }, { ackDelayMs: -1 }, { ackDelayMs: 60_001 }, { ackDelayMs: 1.5 },
       { unknownKey: true },
     ]
     for (const value of invalid) expect(() => DialogueConfigSchema.parse(value)).toThrow()
