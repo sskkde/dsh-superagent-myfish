@@ -528,13 +528,12 @@ interface RoleHistoryEntry {
     readonly kind: 'user' | 'reply'
     readonly text: string
 }
+/** #71: every Dialogue turn opens the one unified `chat` session of its channel/audience and generation. */
 interface DialogueJob {
     readonly trigger: Trigger
     readonly logicalSessionId: string
     readonly scope: string
     readonly audience: 'group' | 'private' | 'task'
-    /** R3 §3.5: a task notice runs in its own purpose-isolated session; its transcript never mixes with a chat turn. */
-    readonly purpose?: 'chat' | 'task_notice'
     readonly prompt: string
     readonly receiptId: string
     readonly kind: 'reply' | 'acknowledgement' | 'notice'
@@ -2754,7 +2753,9 @@ export class Runtime extends Service implements SourceHost {
             const parsed = scope === undefined ? undefined : parseRevocationScope(scope)
             if (binding.role !== 'dialogue' || scope === undefined || parsed === undefined
                 || binding.audience !== (parsed.kind === 'group' ? 'group' : 'private')
-                || message.ticketId !== binding.taskRef || message.channel.source !== 'qq'
+                // #71: old in-flight receipts still carry their taskRef binding; new unified receipts have none,
+                // and a legacy binding still rejects a receipt mismatched to another ticket.
+                || (binding.taskRef !== undefined && message.ticketId !== binding.taskRef) || message.channel.source !== 'qq'
                 || message.channel.thread !== parsed.thread || message.channel.address.conversation_id !== parsed.thread
                 || message.channel.address.kind !== parsed.kind
                 || this.sessionGeneration(binding.logicalSessionId) !== binding.generation) return false
@@ -6996,10 +6997,11 @@ export class Runtime extends Service implements SourceHost {
         this.assertSourcesCurrent(job.logicalSessionId, job.generation)
         const now = new Date().toISOString()
         const roleInput: RoleOpenInput = {
-            logicalSessionId: job.logicalSessionId, role: 'dialogue', purpose: job.purpose ?? 'chat', generation: job.generation,
+            // #71: Dialogue keeps only channel/audience, role and generation isolation — every turn is the unified chat session.
+            logicalSessionId: job.logicalSessionId, role: 'dialogue', purpose: 'chat', generation: job.generation,
             audience: job.audience,
             groupId: job.channel?.address?.kind === 'group' ? job.channel.thread : null,
-            ...(job.ticketId === undefined ? {} : { taskRef: job.ticketId }), at: now
+            at: now
         }
         const handle = await this.roleSessions.open(roleInput)
         this.traceRouter('dialogue-open-done', { logicalSessionId: job.logicalSessionId, agentSessionId: handle.agentSessionId })
@@ -7101,7 +7103,7 @@ export class Runtime extends Service implements SourceHost {
         return {
             role: 'dialogue', logicalSessionId: roleInput.logicalSessionId, purpose: roleInput.purpose,
             generation: roleInput.generation, audience: roleInput.audience,
-            ...(roleInput.taskRef === undefined ? {} : { taskRef: roleInput.taskRef }), agentSessionId,
+            agentSessionId,
         }
     }
     /**
@@ -8145,8 +8147,8 @@ export class Runtime extends Service implements SourceHost {
     }
     /**
      * R3 §3.5: the natural expression of a published document is the Dialogue role's closed task notice — ticket id, state,
-     * the neutral file locator and the next action. It runs in its own purpose-isolated session and its prompt never
-     * carries the document body, conclusions, numbers or commands.
+     * the neutral file locator and the next action. #71: it runs in the target channel's unified Dialogue session and
+     * its prompt never carries the document body, conclusions, numbers or commands.
      */
     private enqueueTaskNotice(ticket: Ticket, channel: ChannelRef, filename: string, intentId: string): void {
         const origin = this.store.triggers.get(ticket.origin.triggerId)
@@ -8165,7 +8167,7 @@ export class Runtime extends Service implements SourceHost {
         if (this.store.get(`myfish:file-gated:${ticket.id}`) !== undefined) return
         const job: DialogueJob = {
             trigger: origin, logicalSessionId: logical, scope: `qq:${audience}:${channel.thread}`, audience,
-            purpose: 'task_notice', generation: this.sessionGeneration(logical),
+            generation: this.sessionGeneration(logical),
             prompt: `Express this task notice as one short neutral sentence in the language of the original message. Do not add facts, results, numbers, paths beyond the file name, or commands.\n${JSON.stringify(notice)}`,
             receiptId: key('artifact-notice', intentId), kind: 'notice', fallbackText: '任务文档已生成，文件将单独发送。',
             ticketId: ticket.id, channel,
