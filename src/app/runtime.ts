@@ -212,6 +212,8 @@ function taskErrorCode(error: unknown): string {
 }
 /** The only text allowed when a Dialogue turn fails both times: fixed, sanitized, no task facts. */
 export const DIALOGUE_FALLBACK = '（这条消息我暂时没能组织好回复。）'
+/** #70 D3: the two explicit constraints every Dialogue notice prompt carries (no machine wording, no invented facts). */
+const DIALOGUE_NOTICE_CONSTRAINTS = '不要用“已排队”“任务已受理”“工单”这类机器内部说法；仅当系统明确说明当前并发已满时才可以轻提排队等待，其他情况不要主动提等候或排队；不要编造结果、耗时、数字、路径、命令或堆栈。'
 /** Structural default used by isolated hosts whose Store double does not expose settings (production always reads Settings). */
 const DIALOGUE_RUNTIME_DEFAULTS: DialogueConfig = {
     toolLoopEnabled: true, maxBubblesPrivate: 4, maxBubblesGroup: 2, maxBubbleChars: 500,
@@ -6060,7 +6062,7 @@ export class Runtime extends Service implements SourceHost {
         const job: DialogueJob = {
             trigger, logicalSessionId: logical, scope: `qq:${audience}:${channel.thread}`,
             audience, generation: this.sessionGeneration(logical), receiptId: key('approval-status', approvalId, trigger.id), kind: 'notice',
-            prompt: `用一句自然的日常口语（跟对方说同一种语言）把下面这个审批结果告诉对方，就像随口说一声那样。不要用生硬的内部流程说法，不要补充编号、数字、结论或命令，也不要编造额外信息。\n${JSON.stringify(notice)}`,
+            prompt: `用一句自然的日常口语（跟对方说同一种语言）把下面这个审批结果告诉对方，就像随口说一声那样。${DIALOGUE_NOTICE_CONSTRAINTS}不要补充编号、结论或额外信息。\n${JSON.stringify(notice)}`,
             fallbackText: fallback, channel
         }
         this.roleScopes.set(logical, job.scope)
@@ -6292,12 +6294,12 @@ export class Runtime extends Service implements SourceHost {
                 document_kind: callback.documentKind,
             }
             const instruction = failed
-                ? `${fallback ? '把这条已经定好的失败说明用一句自然的日常口语转述给对方，不要添油加醋。' : '用一句自然的日常口语（跟对方说同一种语言）把下面这件事没办成的情况告诉对方。'}${failureLine}不要输出原始错误、堆栈、密钥、环境变量值或绝对路径。`
+                ? `${fallback ? '把这条已经定好的失败说明用一句自然的日常口语转述给对方，不要添油加醋。' : '用一句自然的日常口语（跟对方说同一种语言）把下面这件事没办成的情况告诉对方。'}${failureLine}${DIALOGUE_NOTICE_CONSTRAINTS}不要输出原始错误、密钥、环境变量值或绝对路径。`
                 : callback.deliveryFailure !== undefined
-                    ? `用一句自然的日常口语（跟对方说同一种语言）把下面这条文件没发出去的情况告诉对方，就像随口说一声那样。${receipt}不要补充别的事实、结果、数字、路径或命令。`
+                    ? `用一句自然的日常口语（跟对方说同一种语言）把下面这条文件没发出去的情况告诉对方，就像随口说一声那样。${receipt}${DIALOGUE_NOTICE_CONSTRAINTS}不要补充别的事实或命令。`
                     : callback.gatedFile
-                        ? `用一句自然的日常口语（跟对方说同一种语言）把下面这条文件已封存的说明告诉对方，就像随口说一声那样。${gatedLine}`
-                        : `${fallback ? '把这条已经定好的进展说明用一句自然的日常口语转述给对方，不要添油加醋。' : '用一句自然的日常口语（跟对方说同一种语言）把下面这件事的进展告诉对方，就像随手说一声那样。'}不要用生硬的内部流程说法，不要编造结果、耗时、数字、路径、命令或堆栈。`
+                        ? `用一句自然的日常口语（跟对方说同一种语言）把下面这条文件已封存的说明告诉对方，就像随口说一声那样。${gatedLine}${DIALOGUE_NOTICE_CONSTRAINTS}`
+                        : `${fallback ? '把这条已经定好的进展说明用一句自然的日常口语转述给对方，不要添油加醋。' : '用一句自然的日常口语（跟对方说同一种语言）把下面这件事的进展告诉对方，就像随手说一声那样。'}${DIALOGUE_NOTICE_CONSTRAINTS}`
             const prompt = `${instruction}\n${JSON.stringify(payload)}`
             const dialogueJob: DialogueJob = {
                 trigger: job.trigger, logicalSessionId: logical, scope: job.scope, audience,
@@ -6338,7 +6340,7 @@ export class Runtime extends Service implements SourceHost {
             return
         }
         this.store.set(key, { schema_version: 1, at: new Date().toISOString(), code, receipt_id: receiptId })
-        const prompt = '把这条固定的本地项目提示用一句自然的日常口语转述给对方，不要添油加醋。'
+        const prompt = '把这条固定的本地项目提示用一句自然的日常口语转述给对方，不要添油加醋。' + DIALOGUE_NOTICE_CONSTRAINTS
             + '不要补充别的事实、结果、数字、路径、命令、用户原话或项目名；说明本地任务没有派发，目前没有可用的本地项目（或者这个项目暂时用不了），'
             + '需要管理员在管理面板里登记或修好“项目名 = 绝对目录”后重试。\n'
             + JSON.stringify({ kind: 'local_project_notice' })
@@ -7483,7 +7485,7 @@ export class Runtime extends Service implements SourceHost {
     private ticketAckPrompt(ticket: Ticket, origin: Trigger): string {
         // A3: the full contract projection — D15 `ack` at the start, the read-only ledger state, no publication facts yet.
         const notice = { kind: 'task_notice', ticketId: ticket.id, status: 'queued', noticeKind: 'ack', executionState: executionStateProjection(ticket), nextAction: 'none' }
-        const lines = ['用一句自然的日常口语（跟对方说同一种语言）把下面这件事的进展告诉对方，就像刚接下时随口说一声那样。不要用生硬的内部流程说法，不要编造结果、耗时、数字、路径、命令或堆栈。']
+        const lines = [`用一句自然的日常口语（跟对方说同一种语言）把下面这件事的进展告诉对方，就像刚接下时随口说一声那样。${DIALOGUE_NOTICE_CONSTRAINTS}`]
         if (origin.channel?.address?.kind === 'private' && ticket.taskChannel === undefined) {
             lines.push(this.isWorkerQueueBusy(ticket.id)
                 ? '现在并发已满，这件事需要排队稍等一会儿，可以顺口提一句，但不要说具体要等多久。'
@@ -7646,7 +7648,7 @@ export class Runtime extends Service implements SourceHost {
             const job: DialogueJob = {
                 trigger: origin,
                 logicalSessionId: logical, scope: `qq:${audience}:${message.channel.thread}`, audience, generation: this.sessionGeneration(logical),
-                prompt: `用一句自然的日常口语（跟对方说同一种语言）把下面这件事的状态告诉对方，就像顺手说一声那样。不要用生硬的内部流程说法，不要编造结果、耗时、数字、链接、路径、命令或堆栈。\n${JSON.stringify(notice)}`,
+                prompt: `用一句自然的日常口语（跟对方说同一种语言）把下面这件事的状态告诉对方，就像顺手说一声那样。${DIALOGUE_NOTICE_CONSTRAINTS}不要编造链接。\n${JSON.stringify(notice)}`,
                 receiptId: message.id, kind: 'notice', fallbackText: message.text, channel: message.channel, ticketId,
                 ...(message.execution === undefined ? {} : { execution: message.execution })
             }
@@ -8331,7 +8333,7 @@ export class Runtime extends Service implements SourceHost {
         const job: DialogueJob = {
             trigger: origin, logicalSessionId: logical, scope: `qq:${audience}:${channel.thread}`, audience,
             generation: this.sessionGeneration(logical),
-            prompt: `用一句自然的日常口语（跟对方说同一种语言）把下面这份通知告诉对方，就像顺手说一声那样。不要用生硬的内部流程说法，不要编造结论、数字、命令或堆栈；文件名可以自然带过。\n${JSON.stringify(notice)}`,
+            prompt: `用一句自然的日常口语（跟对方说同一种语言）把下面这份通知告诉对方，就像顺手说一声那样。${DIALOGUE_NOTICE_CONSTRAINTS}不要编造结论；文件名可以自然带过。\n${JSON.stringify(notice)}`,
             receiptId: key('artifact-notice', intentId), kind: 'notice', fallbackText: '任务文档已生成，文件将单独发送。',
             ticketId: ticket.id, channel,
             ...((() => {

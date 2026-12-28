@@ -123,6 +123,12 @@ const promptWith = (host: Host, marker: string): string | undefined => delivered
 const traces = (host: Host, kind: string): Record<string, unknown>[] => host.runtime.store.keys('myfish:router:trace:')
   .map(key => host.runtime.store.get<Record<string, unknown>>(key))
   .filter((entry): entry is Record<string, unknown> => entry !== undefined && entry.kind === kind)
+/** D3: every notice prompt must explicitly forbid machine wording and invented facts. */
+function expectNoticeConstraints(prompt: string): void {
+  expect(prompt).toContain('“已排队”“任务已受理”“工单”这类机器内部说法')
+  expect(prompt).toContain('仅当系统明确说明当前并发已满时')
+  expect(prompt).toContain('不要编造结果、耗时、数字、路径、命令或堆栈')
+}
 
 /** Drive one legacy Dialogue turn: each turn asks once, regenerates once, then records its Outbox receipt. */
 async function driveLegacyDialogueTurn(host: Host, sessionId: string, receiptId: string): Promise<void> {
@@ -439,6 +445,7 @@ describe('colloquial Chinese notices (#70 D3)', () => {
     for (const marker of markers) {
       const prompt = delivered(host).find(call => call.text.includes(marker))!.text
       expect(prompt).toContain('一句自然的日常口语')
+      expectNoticeConstraints(prompt)
       expect(prompt).not.toContain('Express this')
       expect(prompt).not.toContain('one short neutral sentence')
     }
@@ -448,6 +455,38 @@ describe('colloquial Chinese notices (#70 D3)', () => {
     expect(delivered(host).find(call => call.text.includes('"ticketId":"ticket-prompt-notice"'))!.text).toContain('"file":"report.md"')
     expect(delivered(host).find(call => call.text.includes('"ticketId":"ticket-prompt-notice"'))!.text).toContain('"deliveryState":"none"')
     expect(delivered(host).find(call => call.text.includes('"kind":"local_project_notice"'))!.text).not.toContain('prompt-project')
+  })
+
+  it('carries both explicit constraints in every Brain progress/failure/gated prompt branch', async () => {
+    const host = await startHost({ ackEmojiEnabled: false })
+    const api = internals(host)
+    const branches: { marker: string; channel: ChannelRef; callback: Record<string, unknown>; fallback: boolean }[] = [
+      { marker: '把下面这件事的进展告诉对方', channel: channelFor('12101'), fallback: false,
+        callback: { eventId: 'report:ticket-branch-notice:a:1', ticketId: 'ticket-branch-notice', state: 'running', summary: '进展', channel: channelFor('12101') } },
+      { marker: '已经定好的进展说明', channel: channelFor('12102'), fallback: true,
+        callback: { eventId: 'report:ticket-branch-fallback:a:1', ticketId: 'ticket-branch-fallback', state: 'blocked', summary: 'blocked', channel: channelFor('12102') } },
+      { marker: '已经定好的失败说明', channel: channelFor('12103'), fallback: true,
+        callback: { eventId: 'report:ticket-branch-failure-fallback:a:1', ticketId: 'ticket-branch-failure-fallback', state: 'failed', summary: 'failed', failureCategory: 'synthetic_failure', channel: channelFor('12103') } },
+      { marker: '没办成的情况', channel: channelFor('12104'), fallback: false,
+        callback: { eventId: 'report:ticket-branch-failure:a:1', ticketId: 'ticket-branch-failure', state: 'failed', summary: 'failed', failureCategory: 'synthetic_failure', channel: channelFor('12104') } },
+      { marker: '文件没发出去的情况', channel: channelFor('12105'), fallback: false,
+        callback: { eventId: 'report:ticket-branch-delivery-failure:a:1', ticketId: 'ticket-branch-delivery-failure', state: 'blocked', summary: 'blocked', deliveryFailure: 'SYNTHETIC_FILE_FAILURE', channel: channelFor('12105') } },
+      { marker: '文件已封存', channel: channelFor('12106'), fallback: false,
+        callback: { eventId: 'report:ticket-branch-gated:a:1', ticketId: 'ticket-branch-gated', state: 'blocked', summary: 'blocked', gatedFile: true, channel: channelFor('12106') } },
+    ]
+    for (const [index, branch] of branches.entries()) {
+      const trigger = qqTrigger(`prompt-branch-${index}`, '看下进度', { threads: [{ source: 'qq', id: branch.channel.thread }], channel: branch.channel })
+      api.enqueueBrainProgressNotice({
+        trigger, triggers: [trigger], scope: `qq:private:${branch.channel.thread}`,
+        logicalSessionId: `brain:private:${branch.channel.thread}`, control: false, decisionResults: new Map(),
+        decided: false, terminal: false, generation: 1, callback: branch.callback,
+      }, undefined, undefined, branch.fallback)
+    }
+    await until(() => branches.every(branch => delivered(host).some(call => call.text.includes(branch.marker))))
+    for (const branch of branches) {
+      const prompt = delivered(host).find(call => call.text.includes(branch.marker))!.text
+      expectNoticeConstraints(prompt)
+    }
   })
 
   it('treats a person decision or an existing report as superseding the delayed confirmation', async () => {
