@@ -274,7 +274,7 @@ describe('#57 Brain callback turns and durable pending triggers', () => {
     const trigger = feishu('5731', '@bot 交回工单')
     host.runtime.store.triggers.save(trigger)
     const liveTicketId = 'ticket-handback-live'
-    host.runtime.store.tickets.save({ id: liveTicketId } as never)
+    host.runtime.store.tickets.save({ id: liveTicketId, assignments: [] } as never)
     host.runtime.store.triggers.saveDisposition(trigger.id, {
       fanout: [liveTicketId], decisionId: 'decision-before-handback',
       handbacks: [{ ticketId: liveTicketId, reason: 'beyond this ticket', at: T0 }], at: T0,

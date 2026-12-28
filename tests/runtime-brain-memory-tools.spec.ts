@@ -121,7 +121,8 @@ function seedSealedArtifact(host: Host, ticket: Ticket, body: string): void {
 interface BrainPrompt { session: string; prompt: string }
 function brainPrompt(host: Host, triggerId: string): BrainPrompt | undefined {
   const call = host.deliveries.mock.calls.map(([item]) => item)
-    .filter(item => item.sessionId.startsWith('role-') && item.text.includes('Only decide listed trigger cards') && item.text.includes(triggerId))
+    .filter(item => item.sessionId.startsWith('role-') && item.text.includes('Only decide listed trigger cards')
+      && item.text.includes(`"trigger_id":"${triggerId}"`))
     .at(-1)
   return call === undefined ? undefined : { session: call.sessionId, prompt: call.text }
 }
