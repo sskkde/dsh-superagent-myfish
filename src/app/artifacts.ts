@@ -256,6 +256,138 @@ export function zipVerify(zip: Buffer): ZipEntry[] {
     return entries
 }
 
+/** Hard cap on characters returned by one `readSealedReportText` call (D4 #59). */
+export const MAX_SEALED_REPORT_CHARS = 4_000
+/** Default page size of `readSealedReportText` when the caller does not pass `maxChars`. */
+export const DEFAULT_SEALED_REPORT_CHARS = MAX_SEALED_REPORT_CHARS
+
+/** Stable failure codes of `readSealedReportText`; callers report a bounded notice instead of parsing messages. */
+export type SealedReportReadCode =
+    /** The ticket has no sealed manifest at all. */
+    | 'NO_SEALED_REPORT'
+    /** Manifests exist but none is published `ready`. */
+    | 'ARTIFACT_NOT_READY'
+    /** The latest ready manifest has no sealed package record. */
+    | 'ARTIFACT_PACKAGE_MISSING'
+    /** Package metadata/key is invalid, its mime is unknown, or its zip fails verification. */
+    | 'ARTIFACT_PACKAGE_CORRUPT'
+    /** The content-addressed package bytes are absent or unreadable. */
+    | 'ARTIFACT_BLOB_MISSING'
+    /** The package bytes no longer match their recorded size or SHA-256. */
+    | 'ARTIFACT_BLOB_HASH_MISMATCH'
+
+/**
+ * Result of `readSealedReportText` (D4 #59): one bounded page of a ticket's latest ready sealed report, or a stable
+ * failure code. `text` is the raw sealed document text — callers sanitize it before showing it to a model. `totalChars`
+ * counts Unicode code points; `truncated` is true while more text follows the returned page. `filename` is the neutral
+ * package basename; `entries`, present for zip packages, lists safe relative member names. No host absolute path is
+ * ever returned.
+ */
+export interface SealedReportReadResult {
+    ok: boolean
+    text?: string
+    totalChars?: number
+    truncated?: boolean
+    filename?: string
+    entries?: string[]
+    code?: SealedReportReadCode
+}
+
+const sealedReportFailure = (code: SealedReportReadCode): SealedReportReadResult => ({ ok: false, code })
+
+/** A zip member name is safe only when it is a relative path with no drive, NUL, backslash, empty, `.` or `..` segment. */
+function safePackageEntryName(name: string): boolean {
+    if (name.length === 0 || name.length > 400 || name.includes('\\') || name.includes('\0') || name.startsWith('/')) return false
+    if (/^[A-Za-z]:/u.test(name)) return false
+    return name.split('/').every(part => part !== '' && part !== '.' && part !== '..')
+}
+
+/** Never echo a path-shaped package filename back to a caller. */
+function safePackageFilename(filename: string, mime: string): string {
+    return safePackageEntryName(filename) && !filename.includes('/')
+        ? filename
+        : mime === 'application/zip' ? 'report.zip' : 'report.md'
+}
+
+/** Text members readable from a zip package: text mimes and common plain-text/Markdown extensions. */
+function isTextArtifact(name: string, mime: string): boolean {
+    return mime.toLowerCase().startsWith('text/') || /\.(md|markdown|txt|csv|json|yaml|yml)$/iu.test(name)
+}
+
+/**
+ * Read one bounded page of a ticket's latest ready sealed report (D4 #59): locate the ticket's latest manifest whose
+ * publication is `ready`, load its package from `<stateDir>/artifacts/content/<sha256>` after checking the recorded
+ * size and hash, and return either the single Markdown package text or, for a zip, the `index.md` plus manifest-listed
+ * text members together with the safe relative file list. `maxChars` defaults to and can never exceed 4,000; `offset`
+ * pages by Unicode code points. Missing manifests, packages or content, and corrupt content, return a structured
+ * failure instead of throwing. Paths supplied by callers are never trusted or returned.
+ */
+export function readSealedReportText(store: Pick<Store, 'get' | 'keys'>, stateDir: string, ticketId: string,
+    options: { offset?: number; maxChars?: number } = {}): SealedReportReadResult {
+    const manifests: ArtifactManifestV1[] = []
+    for (const name of store.keys(KV.artifacts.manifest.prefix)) {
+        const manifest = store.get(KV.artifacts.manifest(name.slice(KV.artifacts.manifest.prefix.length)))
+        if (manifest?.ticket_id === ticketId) manifests.push(manifest)
+    }
+    if (manifests.length === 0) return sealedReportFailure('NO_SEALED_REPORT')
+    const ready = manifests
+        .filter(manifest => store.get(KV.artifacts.publication(manifest.manifest_id))?.state === 'ready')
+        .sort((a, b) => b.manifest_revision - a.manifest_revision || b.created_at.localeCompare(a.created_at))
+    const manifest = ready[0]
+    if (manifest === undefined) return sealedReportFailure('ARTIFACT_NOT_READY')
+    const pkg = store.get(KV.artifacts.package(manifest.manifest_id))
+    if (pkg === undefined) return sealedReportFailure('ARTIFACT_PACKAGE_MISSING')
+    if (!/^[0-9a-f]{64}$/u.test(pkg.sha256)) return sealedReportFailure('ARTIFACT_PACKAGE_CORRUPT')
+    let packageBytes: Buffer
+    try {
+        packageBytes = readFileSync(join(stateDir, 'artifacts', 'content', pkg.sha256))
+    } catch {
+        return sealedReportFailure('ARTIFACT_BLOB_MISSING')
+    }
+    if (packageBytes.length !== pkg.bytes || sha256(packageBytes) !== pkg.sha256) return sealedReportFailure('ARTIFACT_BLOB_HASH_MISMATCH')
+    let reportText: string
+    let entries: string[] | undefined
+    if (pkg.mime === 'text/markdown') {
+        reportText = packageBytes.toString('utf8')
+    } else if (pkg.mime === 'application/zip') {
+        let members: ZipEntry[]
+        try {
+            members = zipVerify(packageBytes)
+        } catch {
+            return sealedReportFailure('ARTIFACT_PACKAGE_CORRUPT')
+        }
+        const safeMembers = members.filter(member => safePackageEntryName(member.name))
+        entries = safeMembers.map(member => member.name)
+        const byName = new Map(safeMembers.map(member => [member.name, member.bytes]))
+        const chunks: string[] = []
+        const indexBytes = byName.get('index.md')
+        if (indexBytes !== undefined) chunks.push(indexBytes.toString('utf8'))
+        for (const entry of manifest.entries) {
+            if (entry.relative_name === 'index.md' || !isTextArtifact(entry.relative_name, entry.mime)) continue
+            const bytes = byName.get(entry.relative_name)
+            if (bytes === undefined) continue
+            chunks.push(`## ${entry.relative_name}\n\n${bytes.toString('utf8')}`)
+        }
+        reportText = chunks.join('\n\n')
+    } else {
+        return sealedReportFailure('ARTIFACT_PACKAGE_CORRUPT')
+    }
+    const maxChars = typeof options.maxChars === 'number' && Number.isFinite(options.maxChars)
+        ? Math.max(1, Math.min(MAX_SEALED_REPORT_CHARS, Math.trunc(options.maxChars)))
+        : DEFAULT_SEALED_REPORT_CHARS
+    const offset = typeof options.offset === 'number' && Number.isFinite(options.offset)
+        ? Math.max(0, Math.trunc(options.offset))
+        : 0
+    const chars = Array.from(reportText)
+    const totalChars = chars.length
+    const start = Math.min(offset, totalChars)
+    const end = Math.min(totalChars, start + maxChars)
+    return {
+        ok: true, text: chars.slice(start, end).join(''), totalChars, truncated: end < totalChars,
+        filename: safePackageFilename(pkg.filename, pkg.mime), ...(entries === undefined ? {} : { entries }),
+    }
+}
+
 /** Host dependencies of the ArtifactPort. */
 export interface ArtifactsHost {
     readonly store: Store

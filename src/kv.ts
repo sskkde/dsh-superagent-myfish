@@ -91,6 +91,16 @@ export interface PendingWorkspaceTrashRecord {
   readonly expiresAt: string
 }
 
+/** D4 (#59): one completed ticket in a per-audience recent summary window (max 5, newest first; `summary` is sanitized and ≤300 chars). */
+export interface RecentTicketSummaryRecord {
+  ticketId: string
+  title: string
+  completedAt: string
+  deliveryState: 'chat_delivered' | 'sealed_silent' | 'file_approval_sent' | 'file_sent' | 'gated'
+  filename?: string
+  summary: string
+}
+
 /** Key of a KV record whose value has type `V`; a plain string represents an untyped key. */
 export type Key<V> = string & { readonly __value?: V }
 /** Family of KV records sharing a prefix: callable to build a key from its name parts, and exposing `prefix` for listing. */
@@ -164,6 +174,8 @@ export const KV = {
   router: { admission: family<import('./router/admission.ts').AdmissionRecord, [scope: string]>('router-admission:'),
     /** D6: Brain triggers awaiting a decision or scheduled retry, grouped by logical role Session. */
     pendingTriggers: family<PendingTriggerRecord[], [logicalSessionId: string]>('router-pending-triggers:'),
+    /** D4: bounded recent completed-ticket summaries for one audience logical session (newest first, max 5). */
+    recentTicketSummaries: family<RecentTicketSummaryRecord[], [logicalSessionId: string]>('router-recent-tickets:'),
     /** D5: last activity time for one logical Brain or Dialogue role Session. */
     roleActivity: family<{ lastActivityAt: string }, [logicalSessionId: string]>('router-role-activity:'),
     /** E03 revocation chain: the persisted Session generation per logical role session; a swap is written BEFORE the next open so a restart never reuses a polluted transcript. */
