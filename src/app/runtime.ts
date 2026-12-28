@@ -3062,7 +3062,11 @@ export class Runtime extends Service implements SourceHost {
             listWorkspaces: () => runtime.listWorkspaces(),
             archiveWorkspace: slug => runtime.archiveWorkspace(slug),
             restoreWorkspace: slug => runtime.restoreWorkspace(slug),
-            purgeTrashedWorkspace: entryId => runtime.purgeTrashedWorkspace(entryId)
+            purgeTrashedWorkspace: entryId => runtime.purgeTrashedWorkspace(entryId),
+            // #46 D4 / #48 D9: bind live settings status and host-only QQ private file capability controls.
+            settingsLiveStatus: () => runtime.settingsLiveStatus(),
+            probeQqFileCapability: () => runtime.probeQqFileCapability(),
+            setQqFileCapabilityEnabled: enabled => runtime.setQqFileCapabilityEnabled(enabled),
         }
     }
     // ---- R2 product roles: Router → Brain/Dialogue through the real composition root (R2 §8).

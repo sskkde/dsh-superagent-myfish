@@ -176,3 +176,59 @@ describe('Jev dynamic hot reload (D3)', () => {
     expect((options.deadlineMs as () => number)()).toBe(5000)
   })
 })
+
+describe('Runtime.httpHost() wiring for live settings and QQ file capability', () => {
+  it('exposes effectiveModels, jevStatus, and QQ file capability probe/toggle through the live HTTP routes', async () => {
+    h = await startRuntime(undefined, { brainModel: { provider: 'brain-yaml', model: 'brain-yaml-model' } })
+    h.runtime.setManagementOwnerIdSource(() => '10001')
+    h.runtime.setQqFileCapabilityTransport({
+      probe: async () => ({
+        ok: true, connected: true, routerOnly: true,
+        modes: ['inline_base64', 'local_path'],
+        maxInlineBytes: 5 * 1024 * 1024, maxFileBytes: 50 * 1024 * 1024,
+        implementation: 'napcat',
+      }),
+      sendFile: async () => ({ status: 'sent', file_id: 'file-1' }),
+    })
+
+    const initial = await h.api('GET', 'settings')
+    expect(initial.status).toBe(200)
+    expect(initial.body.effectiveModels).toMatchObject({
+      brain: { source: 'yaml', provider: 'brain-yaml', model: 'brain-yaml-model' },
+    })
+    expect(initial.body.jevStatus).toBeDefined()
+    expect(initial.body.qqFileCapability).toEqual({ enabled: false, verifiedModes: [] })
+
+    const probed = await h.api('POST', 'console/qq/file-capability/probe')
+    expect(probed.status).toBe(200)
+    expect(probed.body).toEqual({
+      ok: true, enabled: true, connected: true, routerOnly: true,
+      modes: ['inline_base64', 'local_path'],
+      maxInlineBytes: 5 * 1024 * 1024, maxFileBytes: 50 * 1024 * 1024,
+      implementation: 'napcat',
+    })
+
+    const disabled = await h.api('PUT', 'console/qq/file-capability', { enabled: false })
+    expect(disabled.status).toBe(200)
+    expect(disabled.body.enabled).toBe(false)
+
+    const enabled = await h.api('PUT', 'console/qq/file-capability', { enabled: true })
+    expect(enabled.status).toBe(200)
+    expect(enabled.body).toMatchObject({
+      enabled: true,
+      verifiedModes: ['inline_base64', 'local_path'],
+      maxInlineBytes: 5 * 1024 * 1024,
+      maxFileBytes: 50 * 1024 * 1024,
+    })
+    expect(enabled.body.warning).toBeUndefined()
+
+    const after = await h.api('GET', 'settings')
+    expect(after.status).toBe(200)
+    expect(after.body.qqFileCapability).toMatchObject({
+      enabled: true,
+      verifiedModes: ['inline_base64', 'local_path'],
+      maxInlineBytes: 5 * 1024 * 1024,
+      maxFileBytes: 50 * 1024 * 1024,
+    })
+  })
+})
