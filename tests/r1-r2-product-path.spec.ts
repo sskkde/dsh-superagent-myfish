@@ -123,7 +123,19 @@ describe('R2 product Runtime composition', () => {
     const trigger = qqGroup({ id: 'qq-event-model-route' })
     h.runtime.receive(trigger)
     h.runtime.afterReceive(trigger, { action: 'brain', reason: 'ADDRESSED', ticketId: null, needsClarification: false })
-    await until(() => roleSessions().length === 1)
+    try {
+      await until(() => roleSessions().length === 1)
+    } catch (error) {
+      const traces = h.runtime.store.keys('myfish:router:trace:').map(keyName => h.runtime.store.get<Record<string, unknown>>(keyName))
+        .filter((value): value is Record<string, unknown> => value !== undefined)
+        .sort((a, b) => String(a.at).localeCompare(String(b.at)))
+      console.error('DEBUG R2-3', JSON.stringify({
+        traces: traces.slice(-40), agents: [...h.agents.keys()],
+        pending: h.runtime.store.keys('router-pending-triggers:').map(keyName => [keyName, h.runtime.store.get(keyName)]),
+        admissions: h.runtime.store.keys('router-admission:').map(keyName => [keyName, h.runtime.store.get(keyName)]),
+      }))
+      throw error
+    }
     const role = roleSessions()[0]!
     expect(h.createdOptions.get(role)?.agentOptions).toEqual({ provider: 'host-provider', model: 'host-model' })
   })
