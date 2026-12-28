@@ -15,7 +15,7 @@ import { closeSync, existsSync, fsyncSync, mkdirSync, openSync, readFileSync, re
 import { dirname, join } from 'node:path'
 import { lockSync } from 'proper-lockfile'
 import {
-    executionRefOf, executionMatches, Engine, key, liveTicket, runningAssignment, latestAssignment, latestReport, reasonText, threadKey, DIRECT_MAX_DISPATCHES, DIRECT_MAX_TOOL_MS,
+    executionRefOf, executionMatches, Engine, key, liveTicket, runningAssignment, latestAssignment, latestReport, reasonText, threadKey, DIRECT_MAX_DISPATCHES, DIRECT_MAX_TOOL_MS, ticketDeliveryMode,
     type ChannelRef, type DialogueRoleDeliveryBinding, type EngineForSettings, type OutboundMessage, type ReceiveResult, type RoutePlan, type Ticket, type Trigger, type TriggerDisposition, UserError
 } from '../core/index.ts'
 import { allowedSender, policyVersion, ProjectNameSchema, settingsPolicy, type DialogueConfig, type JevSettings, type RoleModel } from '../policy.ts'
@@ -66,7 +66,7 @@ import { DshExecutor, sourceTrigger, ticketOfSession, triggerMessage, workerSess
 import { ticketCard } from './cards.ts'
 import { MasterAssessor } from './assessment.ts'
 import { adjustBrainDecision, classifyWorkerFailure, environmentReportText, ENVIRONMENT_QUEUE_TEXT, isShortTaskResult, resolveReportDeliveryText, shouldDeliverReportAsText } from './intent.ts'
-import { KV, type BrainReplyProjectionEntry, type BrainReplyProjectionRow, type PendingTriggerRecord, type ToolApprovalRequestRecord } from '../kv.ts'
+import { KV, type BrainReplyProjectionEntry, type BrainReplyProjectionRow, type PendingTriggerRecord, type RecentTicketSummaryRecord, type ToolApprovalRequestRecord } from '../kv.ts'
 import {
     advanceOnboarding, advanceToCollectingOnBind, beginOnboarding, buildOnboardingSkippedReply, detectProfileEditIntent, extractProfileFields,
     isOwnerPrivateActor, isSkipReply, isWorkInstruction, postBindOpeningMessage, resolvePendingProfileEdit, resumeOnboarding,
@@ -86,7 +86,7 @@ import { pullEndNotices } from '../sources/github-pull.ts'
 import { HealthBoard } from '../infra/health.ts'
 import { Outbox } from './outbox.ts'
 import { QQ_SOURCE, type QqBridgeFileResult, type QqOnboardingDispatch, type QqOnboardingInput, type QqOnboardingIntake } from '../channel/qq-channel.ts'
-import { Artifacts, inlineBase64WireBytes } from './artifacts.ts'
+import { Artifacts, inlineBase64WireBytes, readSealedReportText } from './artifacts.ts'
 import { consumeMyFishFileApproval, createMyFishFileGate, hasB5FileSupplementMarker, MYFISH_FILE_MAX_BYTES, MYFISH_FILE_REGULAR_MAX_BYTES, myFishFileManifestExecutionCode, myFishFileOriginScopeCode, requestMyFishFileApproval } from './myfish-file-gate.ts'
 import { createRound2TextReservation, hasRound2TextBudgetMarker } from './myfish-round2-text-budget.ts'
 import { bindB6ActionTicket, claimB6ActionEvent, createB6ActionTextReservation, type B6ActionGrant, type B6ActionOwnerAuthority } from './myfish-b6-action-budget.ts'
@@ -173,6 +173,18 @@ const TASK_TOOLS: readonly string[] = ['orchestrator_read', 'orchestrator_thread
 const DIALOGUE_TOOLS: readonly string[] = ['send_bubble', 'react_emoji', 'finish_turn']
 /** T05/D2: a bounded single turn can never exceed its bubble quota plus one reaction and one finish call. */
 const DIALOGUE_MAX_TOOL_DISPATCHES = 12
+/**
+ * D4 (#59) / D5 (#60): the Brain's auxiliary tools. They are read-through context helpers (never terminal decisions):
+ * they are projected to the single sentinel `{ brain_aux_op: true }`, never call `exec.concludeTurn()`, and are bounded
+ * independently of the pending-trigger `brain_decide` slots. T07 extends this single list with the audience-gated
+ * OpenViking memory tools (`memory_search` / `memory_read` / `memory_remember` / `memory_forget`), reusing the same
+ * projection, digest-set membership, dispatch ledger and per-turn cap below.
+ */
+const BRAIN_AUX_TOOLS: readonly string[] = ['read_ticket_report']
+/** At most six auxiliary tool calls in one Brain decision turn (the T07 memory tools share this same cap). */
+const BRAIN_AUX_MAX_DISPATCHES = 6
+/** T07/D5 per-tool auxiliary caps, checked in the same centralized reservation path (`memory_forget` ≤3 per turn). */
+const BRAIN_AUX_PER_TOOL_MAX: Readonly<Partial<Record<string, number>>> = { memory_forget: 3 }
 /** Keep durable diagnostics to stable error codes or class names; never persist arbitrary provider/tool messages. */
 function taskErrorCode(error: unknown): string {
     if (error instanceof UserError) return error.code.replace(/[A-Z]/g, letter => `_${letter}`).toUpperCase()
@@ -364,7 +376,18 @@ export interface RoleSnapshotSource {
         readonly personaSources?: readonly { readonly ref: { readonly id: string; readonly revision: string; readonly generation: number; readonly audience: 'group' | 'owner_private' | 'task_private'; readonly purpose: string }; readonly owner: string; readonly policy_epoch: number }[]
     }
 }
-interface RoleBudget { dispatches: number; startedAt: number; argsDigest: string; epoch: number }
+interface RoleBudget {
+    dispatches: number
+    startedAt: number
+    argsDigest: string
+    epoch: number
+    /** D4/D5: auxiliary tool calls already reserved in this turn (reset by `brainTurn`, capped at six). */
+    auxDispatches: number
+    /** D5: per-tool auxiliary counts for tools with a tighter cap than the shared six-call ceiling. */
+    auxToolDispatches: Map<string, number>
+    /** True for a real decision turn, whose dispatch ceiling includes the auxiliary allowance. */
+    auxEnabled: boolean
+}
 interface BrainCallback {
     readonly eventId: string
     readonly ticketId: string
@@ -388,7 +411,7 @@ interface BrainCallback {
 }
 interface BrainDecisionResult {
     readonly trigger: Trigger
-    readonly kind: 'accept' | 'attach' | 'stop' | 'ignore' | 'request_project' | 'workspace_update' | 'request_trash_workspace'
+    readonly kind: 'accept' | 'attach' | 'stop' | 'ignore' | 'request_project' | 'workspace_update' | 'request_trash_workspace' | 'deliver_artifact'
     readonly ticketId?: string
     readonly decisionBasis?: string
     readonly memorySummary?: string
@@ -412,7 +435,7 @@ interface BrainJob {
     /** The ticket this decision created, when it was an accept that produced one; the Router drives its direct execution round. */
     ticketId?: string
     /** The decision kind the model recorded via brain_decide; `ignore` of a human chat hands expression to Dialogue. */
-    decisionKind?: 'accept' | 'attach' | 'stop' | 'ignore' | 'request_project' | 'workspace_update' | 'request_trash_workspace'
+    decisionKind?: 'accept' | 'attach' | 'stop' | 'ignore' | 'request_project' | 'workspace_update' | 'request_trash_workspace' | 'deliver_artifact'
     /** A group task with no verified private target is refused without a group-visible explanation. */
     suppressDialogue?: boolean
     chatOnlyHandoff?: boolean
@@ -1672,7 +1695,7 @@ export class Runtime extends Service implements SourceHost {
                         return false
                     }
                 },
-                profile: (input: { role: 'brain' | 'dialogue' | 'worker'; purpose?: string; taskRef?: string; turn?: 'decision' | 'progress' }) => this.roleProfile(input),
+                profile: (input: { role: 'brain' | 'dialogue' | 'worker'; purpose?: string; taskRef?: string; turn?: 'decision' | 'progress'; audience: 'group' | 'private' | 'task' }) => this.roleProfile(input),
                 beforeOpen: (sessionId: string, input: RoleOpenInput) => {
                     this.recordMemoryScope(sessionId, input, input.role)
                     roleInputsBySessionId.set(sessionId, input)
@@ -1682,9 +1705,8 @@ export class Runtime extends Service implements SourceHost {
                     }
                 },
                 decorate: (agentCtx: unknown, _agent: unknown, input: RoleOpenInput) => this.decorateRole(agentCtx, input),
-                scopeLocal: (input: { role: 'brain' | 'dialogue' | 'worker'; purpose?: string; taskRef?: string; turn?: 'decision' | 'progress' }) =>
-                    input.role === 'dialogue' ? (this.dialogueConfig().toolLoopEnabled ? [...DIALOGUE_TOOLS] : [])
-                        : input.role === 'brain' ? (input.purpose === 'task-execution' ? [...TASK_TOOLS] : ['brain_decide', 'brain_progress_notify']) : [],
+                scopeLocal: (input: { role: 'brain' | 'dialogue' | 'worker'; purpose?: string; taskRef?: string; turn?: 'decision' | 'progress'; audience: 'group' | 'private' | 'task' }) =>
+                    this.scopeLocalTools(input),
                 agentOptions: (role: RoleOpenInput['role']) => {
                     // #46 D2: Worker uses executor.model; Brain/Dialogue use `models.*` (SQLite) over YAML over the DSH
                     // default. Eval/Orchestrator keep the shared `eval.model` route (never the Brain/Dialogue override).
@@ -1704,8 +1726,9 @@ export class Runtime extends Service implements SourceHost {
                     ? { trigger_id: (args as { trigger_id?: unknown } | null | undefined)?.trigger_id }
                     : tool === 'brain_progress_notify'
                         ? { event_id: (args as { event_id?: unknown } | null | undefined)?.event_id }
-                        : DIALOGUE_TOOLS.includes(tool) ? {}
-                            : TASK_TOOLS.includes(tool) ? { task_execution: true } : undefined,
+                        : BRAIN_AUX_TOOLS.includes(tool) ? { brain_aux_op: true }
+                            : DIALOGUE_TOOLS.includes(tool) ? {}
+                                : TASK_TOOLS.includes(tool) ? { task_execution: true } : undefined,
                 reserveDispatch: (id: string, toolName: string) => this.reserveDispatch(id, toolName),
                 toolRefused: (id: string, toolName: string, reason: string) => this.traceTaskRefusal(id, toolName, reason),
                 terminal: (id: string) => {
@@ -4244,7 +4267,11 @@ export class Runtime extends Service implements SourceHost {
     }
     private budget(id: string): RoleBudget {
         let budget = this.roleBudgets.get(id)
-        if (budget === undefined) { budget = { dispatches: 0, startedAt: Date.now(), argsDigest: '', epoch: 1 }; this.roleBudgets.set(id, budget) }
+        if (budget === undefined) {
+            budget = { dispatches: 0, startedAt: Date.now(), argsDigest: '', epoch: 1, auxDispatches: 0,
+                auxToolDispatches: new Map(), auxEnabled: false }
+            this.roleBudgets.set(id, budget)
+        }
         return budget
     }
     /** The ticket behind a `task:<ticketId>` logical session id, for the task rounds' live budget and epoch facts (R3 §3.1). */
@@ -4289,9 +4316,45 @@ export class Runtime extends Service implements SourceHost {
             }
         }
         const budget = this.budget(id)
+        // D4/D5: auxiliary tools (read_ticket_report and T07's memory tools) have their own per-turn cap; their
+        // reservations never consume the slots the still-undecided triggers need for `brain_decide`.
+        if (BRAIN_AUX_TOOLS.includes(toolName)) {
+            const job = this.brainJobs.get(id)
+            if (id.startsWith('dialogue:') || id.startsWith('task:') || job === undefined || job.callback !== undefined) {
+                return 'BRAIN_AUX_NOT_ALLOWED'
+            }
+            if (budget.auxDispatches >= BRAIN_AUX_MAX_DISPATCHES) return 'BRAIN_AUX_DISPATCH_LIMIT'
+            const toolCap = BRAIN_AUX_PER_TOOL_MAX[toolName]
+            if (toolCap !== undefined && (budget.auxToolDispatches.get(toolName) ?? 0) >= toolCap) return 'BRAIN_AUX_TOOL_LIMIT'
+            const unresolved = job.triggers.filter(trigger => !job.decisionResults.has(trigger.id)).length
+            if (budget.dispatches + 1 + unresolved > this.brainDispatchLimit(id)) return 'BRAIN_DECIDE_SLOT_RESERVED'
+            budget.auxDispatches += 1
+            budget.auxToolDispatches.set(toolName, (budget.auxToolDispatches.get(toolName) ?? 0) + 1)
+            budget.dispatches += 1
+            return true
+        }
         if (budget.dispatches >= this.brainDispatchLimit(id)) return false
         budget.dispatches += 1
         return true
+    }
+    /**
+     * D4/D5: the audience-gated auxiliary tool list of one Brain decision turn. It is the single extension point for
+     * T07's OpenViking tools (owner private: four memory tools; group: read-only pair). The role profile and its
+     * scope-local registration both derive from here, so a tool can never be exposed without its audience gate.
+     */
+    private brainAuxToolsFor(audience: 'group' | 'private' | 'task'): readonly string[] {
+        if (audience === 'task') return []
+        return BRAIN_AUX_TOOLS
+    }
+    /** D5 (#60): the tools this scope registers itself for one Brain turn profile. */
+    private scopeLocalTools(input: { role: 'brain' | 'dialogue' | 'worker'; purpose?: string; taskRef?: string; turn?: 'decision' | 'progress'; audience: 'group' | 'private' | 'task' }): readonly string[] {
+        if (input.role === 'dialogue') return this.dialogueConfig().toolLoopEnabled ? [...DIALOGUE_TOOLS] : []
+        if (input.role !== 'brain') return []
+        if (input.purpose === 'task-execution') return [...TASK_TOOLS]
+        // Callback turns see only the progress tool; auxiliary tools are never registered/visible there (the scope-local
+        // declaration keeps the legacy decision name for the profile installer, whose guard still narrows to progress).
+        if (input.turn === 'progress') return ['brain_decide', 'brain_progress_notify']
+        return ['brain_decide', 'brain_progress_notify', ...this.brainAuxToolsFor(input.audience)]
     }
     /**
      * The tool profile of one role session (R3 §3.1): the profile consumes the session's trusted purpose, not just the
@@ -4299,7 +4362,7 @@ export class Runtime extends Service implements SourceHost {
      * task surface, and Dialogue's tool loop sees exactly its three scope-local expression tools. No profile ever widens
      * what the caller was admitted to.
      */
-    private roleProfile(input: { role: 'brain' | 'dialogue' | 'worker'; purpose?: string; taskRef?: string; turn?: 'decision' | 'progress' }): ToolProfile | undefined {
+    private roleProfile(input: { role: 'brain' | 'dialogue' | 'worker'; purpose?: string; taskRef?: string; turn?: 'decision' | 'progress'; audience: 'group' | 'private' | 'task' }): ToolProfile | undefined {
         if (input.role === 'worker') return undefined
         if (input.role === 'dialogue') {
             // D9: the one-click fallback exposes no expression tools at all; the empty profile is the Session-level gate.
@@ -4310,7 +4373,8 @@ export class Runtime extends Service implements SourceHost {
             const names = [...TASK_TOOLS]
             return computeProfile({ router_required: names, principal_grant: names, role_allowed: names, ticket_mandate: names, current_state: names })
         }
-        const names = input.turn === 'progress' ? ['brain_progress_notify'] : ['brain_decide']
+        const names = input.turn === 'progress' ? ['brain_progress_notify']
+            : ['brain_decide', ...this.brainAuxToolsFor(input.audience)]
         return computeProfile({ router_required: names, principal_grant: names, role_allowed: names, ticket_mandate: names, current_state: names })
     }
     private roleSnapshot(input: { role: 'brain' | 'dialogue' | 'worker'; audience: 'group' | 'private' | 'task'; at: string }): RoleSnapshot {
@@ -4372,16 +4436,17 @@ export class Runtime extends Service implements SourceHost {
             }) as never
         }
         register('brain_decide',
-            'Record the routing decision for the trigger in your prompt. kind=accept creates the authorized ticket; with create_project=true (owner private chat only) it also silently creates one managed workspace under projectsRoot; kind=attach adds it to an existing ticket; kind=stop stops that ticket; kind=ignore records why no work is needed; kind=request_project asks the deployer to approve creating a new local project; kind=workspace_update updates one progress card / archives / auto-restores it; kind=request_trash_workspace proposes moving one managed workspace to the recoverable trash (the owner must confirm in a second message).',
+            'Record the routing decision for the trigger in your prompt. kind=accept creates the authorized ticket; with create_project=true (owner private chat only) it also silently creates one managed workspace under projectsRoot; delivery_mode=chat (default) is a conversational answer with the full artifact sealed silently in the console, while delivery_mode=file is only for an explicit request for a report, exported document or sent file; kind=attach adds it to an existing ticket; kind=stop stops that ticket; kind=ignore records why no work is needed; kind=request_project asks the deployer to approve creating a new local project; kind=deliver_artifact (owner private chat only, with ticket_id) instantly requests the one-time file-send approval for a ticket whose artifact is already sealed, with no new Worker round; kind=workspace_update updates one progress card / archives / auto-restores it; kind=request_trash_workspace proposes moving one managed workspace to the recoverable trash (the owner must confirm in a second message).',
             z.object({
                 trigger_id: z.string().min(1),
-                kind: z.enum(['accept', 'attach', 'stop', 'ignore', 'request_project', 'workspace_update', 'request_trash_workspace']),
+                kind: z.enum(['accept', 'attach', 'stop', 'ignore', 'request_project', 'workspace_update', 'request_trash_workspace', 'deliver_artifact']),
                 title: z.string().max(200).optional(),
                 scope: z.string().max(500).optional(),
                 worktree_name: z.string().max(64).optional(),
                 project: ProjectNameSchema.optional().describe('Registered local project/workspace name in local mode; never a path.'),
                 workspace_title: z.string().max(48).optional().describe('Chinese display title for a silently created managed workspace.'),
                 create_project: z.boolean().optional().describe('With kind=accept: create one managed workspace silently, then dispatch into it. Only a real owner-private message may use this.'),
+                delivery_mode: z.enum(['chat', 'file']).optional().describe('With kind=accept: chat (default) replies conversationally and seals the full artifact silently; file only when the owner explicitly asked for a report, export or file.'),
                 workspace_update: WorkspaceUpdateSchema.optional().describe('Optional progress-card patch applied by the same decision/callback; never a physical delete.'),
                 note: z.string().max(400).optional(),
                 ticket_id: z.string().optional(),
@@ -4411,6 +4476,17 @@ export class Runtime extends Service implements SourceHost {
                 if (job?.callback?.consumed === true && this.store.get(KV.router.brainNotify(job.callback.eventId)) !== undefined) exec.concludeTurn()
                 return result
             }) as never
+        // D4 (#59): the read-only sealed-report reader is a decision-turn auxiliary tool only. It is registered here
+        // like the other Brain tools, while the per-turn profile (and its guard) exposes it ONLY on a non-task-execution
+        // decision turn; callback/progress turns (turn === 'progress') never see it in their profile and are refused.
+        register('read_ticket_report',
+            'Read one bounded, sanitized page of a completed ticket\'s sealed report (same audience only). Read-only and optional: it never decides the trigger and never ends the turn; use it to check an earlier result before deciding. Answer only from the returned fields.',
+            z.object({
+                ticket_id: z.string().min(1).describe('The completed ticket id returned earlier to this same audience.'),
+                offset: z.number().int().min(0).optional().describe('Character offset into the sealed report text (default 0).'),
+                max_chars: z.number().int().min(1).max(4000).optional().describe('Maximum characters to return (default and hard cap 4000).'),
+            }).strict(),
+            (args) => this.readTicketReport(session, args as { ticket_id: string; offset?: number; max_chars?: number })) as never
     }
     /**
      * T05/D1–D5: register the Dialogue role's three scope-local expression tools. The execute closures resolve the
@@ -4539,10 +4615,10 @@ export class Runtime extends Service implements SourceHost {
     }
     /** Executes one Brain decision bound to any trigger in the active batch. */
     private brainDecide(session: string, args: {
-        trigger_id: string; kind: 'accept' | 'attach' | 'stop' | 'ignore' | 'request_project' | 'workspace_update' | 'request_trash_workspace'
+        trigger_id: string; kind: 'accept' | 'attach' | 'stop' | 'ignore' | 'request_project' | 'workspace_update' | 'request_trash_workspace' | 'deliver_artifact'
         title?: string; scope?: string; worktree_name?: string; project?: string; note?: string; ticket_id?: string; reason?: string
         decision_basis?: string; include_memory_summary?: boolean; tool_bundles?: string[]
-        create_project?: boolean; workspace_title?: string; workspace_update?: WorkspaceUpdateInput
+        create_project?: boolean; workspace_title?: string; delivery_mode?: 'chat' | 'file'; workspace_update?: WorkspaceUpdateInput
     }): Record<string, unknown> {
         const job = this.brainJobs.get(session)
         if (job === undefined) throw new Error('BRAIN_JOB_MISSING')
@@ -4568,6 +4644,7 @@ export class Runtime extends Service implements SourceHost {
         }
         if (args.kind === 'workspace_update') return this.workspaceUpdateDecision(job, trigger, args)
         if (args.kind === 'request_trash_workspace') return this.requestTrashWorkspaceDecision(job, activeJob, args)
+        if (args.kind === 'deliver_artifact') return this.deliverArtifactDecision(job, activeJob, trigger, args)
         if (args.kind !== 'accept' && args.create_project === true) return { refused: 'create_project needs kind=accept' }
 
         let createdWorkspace = false
@@ -4612,11 +4689,19 @@ export class Runtime extends Service implements SourceHost {
         }
         if (effectiveKind === 'accept') {
             try {
+                // D3 (#58): persist the delivery mode (chat default) and carry it to the Worker as a bounded routing note.
+                const deliveryMode = args.delivery_mode ?? 'chat'
+                const deliverySuffix = `delivery_mode=${deliveryMode}`
+                const baseNote = (args.note ?? '').trim()
+                const acceptNote = baseNote === ''
+                    ? deliverySuffix
+                    : `${baseNote.slice(0, Math.max(0, 400 - deliverySuffix.length - 1))} ${deliverySuffix}`.slice(0, 400)
                 const decided = this.engine.decide(trigger.id, {
                     kind: 'accept', title: args.title ?? trigger.text.slice(0, 60),
                     scope: args.scope ?? args.title ?? trigger.text.slice(0, 120), reason: { code: 'explicitRouted' },
                     executionMode: this.setup.deployment.mode === 'local' ? 'delegated' : 'direct',
-                    ...(args.worktree_name ? { name: args.worktree_name } : {}), ...(args.project ? { project: args.project } : {}), ...(args.note ? { note: args.note } : {}),
+                    deliveryMode,
+                    ...(args.worktree_name ? { name: args.worktree_name } : {}), ...(args.project ? { project: args.project } : {}), note: acceptNote,
                     ...(args.tool_bundles === undefined ? {} : { tool_bundles: args.tool_bundles }),
                 } as never)
                 decision = decided.kind; ticketId = decided.ticketId; reason = reasonText(decided.reason)
@@ -4696,6 +4781,239 @@ export class Runtime extends Service implements SourceHost {
             }
         }
         return { decision, ticket: ticketId ?? null, reason }
+    }
+
+    /**
+     * D3 (#58): the owner-private real-message gate of the zero-Worker `deliver_artifact` action. Independent of the
+     * deployment mode and projects root: only a real, non-injected owner message in the owner's own QQ private
+     * conversation may ask for an already sealed artifact to be sent.
+     */
+    private canDeliverArtifact(job: BrainJob): boolean {
+        if (job.callback !== undefined || job.control || job.attachTarget !== undefined) return false
+        if (this.processingPaused) return false
+        const owner = this.managementOwnerId()
+        const trigger = job.trigger
+        const channel = trigger.channel
+        if (owner === '' || trigger.source !== QQ_SOURCE || trigger.human !== true) return false
+        if (trigger.actor.source !== QQ_SOURCE || trigger.actor.id !== owner) return false
+        if (channel === undefined || channel.source !== QQ_SOURCE || channel.address.kind !== 'private') return false
+        if (channel.thread !== trigger.actor.id || channel.address.conversation_id !== trigger.actor.id) return false
+        if (trigger.meta?.injected === true || trigger.meta?.replayed === true) return false
+        return true
+    }
+    /**
+     * D4 (#59): the audience logical session a ticket's result belongs to. A group-origin task's verified private task
+     * channel wins over its origin channel, exactly like `wakeBrainForEvent` / `enqueueResultDelivery`.
+     */
+    private ticketAudienceChannel(ticket: Ticket): { channel: ChannelRef; audience: 'private' | 'group'; logical: string } | undefined {
+        const origin = this.store.triggers.get(ticket.origin.triggerId)
+        const channel = ticket.taskChannel ?? origin?.channel
+        if (channel === undefined) return undefined
+        const audience: 'private' | 'group' = channel.address.kind === 'private' ? 'private' : 'group'
+        return { channel, audience, logical: `brain:${audience}:${channel.thread}` }
+    }
+    /** D3 (#58): the latest published-ready manifest WITH a sealed package record for one ticket. */
+    private latestReadySealedArtifact(ticketId: string): { manifestId: string; manifestRevision: number; filename: string; bytes: number; packageSha256: string } | undefined {
+        const ticket = this.store.tickets.get(ticketId)
+        // D8: a status_only ledger placeholder is never a sendable sealed artifact.
+        if (ticket !== undefined && latestReport(ticket)?.document?.kind === 'status_only') return undefined
+        const ready: { manifestId: string; manifestRevision: number; createdAt: string; filename: string; bytes: number; packageSha256: string }[] = []
+        for (const name of this.store.keys(KV.artifacts.manifest.prefix)) {
+            const manifest = this.store.get(KV.artifacts.manifest(name.slice(KV.artifacts.manifest.prefix.length)))
+            if (manifest === undefined || manifest.ticket_id !== ticketId) continue
+            if (manifest.origin.kind === 'ledger_status') continue
+            if (this.store.get(KV.artifacts.publication(manifest.manifest_id))?.state !== 'ready') continue
+            const pkg = this.store.get(KV.artifacts.package(manifest.manifest_id))
+            if (pkg === undefined) continue
+            ready.push({
+                manifestId: manifest.manifest_id, manifestRevision: manifest.manifest_revision, createdAt: manifest.created_at ?? '',
+                filename: pkg.filename, bytes: pkg.bytes, packageSha256: pkg.sha256,
+            })
+        }
+        ready.sort((a, b) => b.manifestRevision - a.manifestRevision || b.createdAt.localeCompare(a.createdAt))
+        const latest = ready[0]
+        if (latest === undefined) return undefined
+        return { manifestId: latest.manifestId, manifestRevision: latest.manifestRevision,
+            filename: latest.filename, bytes: latest.bytes, packageSha256: latest.packageSha256 }
+    }
+    /**
+     * D3 (#58): `brain_decide(kind=deliver_artifact)` — zero Worker, zero new assignment/Session. It validates the
+     * owner-private real message, same-audience ticket ownership and an already sealed ready manifest/package, then
+     * reuses the one-shot file approval path (or the gated guidance when QQ file upload is off) and lets Dialogue
+     * confirm briefly. Refusals are bounded codes; private content is never returned to a group or non-owner turn.
+     */
+    private deliverArtifactDecision(job: BrainJob, view: BrainJob, trigger: Trigger, args: {
+        ticket_id?: string; decision_basis?: string; include_memory_summary?: boolean
+    }): Record<string, unknown> {
+        if (!this.canDeliverArtifact(view)) return { refused: 'NOT_OWNER_PRIVATE' }
+        const ticketId = (args.ticket_id ?? '').trim()
+        if (ticketId === '') return { refused: 'deliver_artifact needs ticket_id' }
+        const ticket = this.store.tickets.get(ticketId)
+        if (ticket === undefined) return { refused: 'TICKET_NOT_FOUND' }
+        const target = this.ticketAudienceChannel(ticket)
+        if (target === undefined || target.channel.address.kind !== 'private') return { refused: 'NOT_OWNER_PRIVATE' }
+        if (target.logical !== job.logicalSessionId || target.channel.thread !== trigger.actor.id) return { refused: 'TICKET_NOT_IN_AUDIENCE' }
+        const sealed = this.latestReadySealedArtifact(ticket.id)
+        if (sealed === undefined) return { refused: 'NO_SEALED_ARTIFACT' }
+        const origin = this.store.triggers.get(ticket.origin.triggerId)
+        const assignment = runningAssignment(ticket) ?? latestAssignment(ticket)
+        const report = latestReport(ticket)
+        const deliveryText = resolveReportDeliveryText(report)
+        const summary = this.recentSummaryText(report, deliveryText, 'private')
+            || sanitizeResultDeliveryText(ticket.title, 300, { audience: 'private' })
+        const fileCapabilityOn = this.qqFileCapabilityEnabled()
+        if (fileCapabilityOn) {
+            const intentId = key('artifact-delivery', this.artifactDeliveryKey(ticket, sealed.manifestRevision, sealed.packageSha256))
+            const issued = this.requestArtifactFileApproval(ticket, target.channel, { ticketId: ticket.id, ...sealed }, intentId)
+            if (!issued) return { refused: 'ARTIFACT_APPROVAL_NOT_ISSUED' }
+            this.enqueueArtifactDeliverConfirmation(job, ticket, sealed)
+            this.recordRecentTicketSummary(ticket, target.channel, 'file_approval_sent', { summary, filename: sealed.filename })
+            this.traceRouter('deliver-artifact-approval', { ticketId: ticket.id, intentId, manifestId: sealed.manifestId })
+        } else {
+            const enqueued = this.enqueueGatedFileNotice(ticket, target.channel, origin, assignment, summary !== '' ? summary : deliveryText)
+            if (!enqueued) return { refused: 'ARTIFACT_GATED_NOTICE_NOT_ISSUED' }
+            this.recordRecentTicketSummary(ticket, target.channel, 'gated', { summary, filename: sealed.filename })
+            this.traceRouter('deliver-artifact-gated', { ticketId: ticket.id, manifestId: sealed.manifestId })
+        }
+        job.decisionResults.set(trigger.id, {
+            trigger, kind: 'deliver_artifact', ticketId: ticket.id,
+            ...(args.decision_basis === undefined ? {} : { decisionBasis: args.decision_basis }),
+            includeMemorySummary: args.include_memory_summary === true,
+        })
+        job.decided = job.triggers.every(item => job.decisionResults.has(item.id))
+        job.decisionKind = 'deliver_artifact'
+        this.removePendingTrigger(job.logicalSessionId, trigger.id)
+        return { decision: 'deliver_artifact', ticket: ticket.id, file: sealed.filename,
+            approval: fileCapabilityOn ? 'requested' : 'gated' }
+    }
+    /** D3 (#58): a short, closed Dialogue notice confirming a one-shot file-approval request (fixed redacted fallback). */
+    private enqueueArtifactDeliverConfirmation(job: BrainJob, ticket: Ticket, info: { manifestId: string; manifestRevision: number; filename: string }): void {
+        const channel = job.trigger.channel
+        if (channel === undefined || channel.address.kind !== 'private') return
+        const logical = `dialogue:private:${channel.thread}`
+        const receiptId = key('artifact-deliver', ticket.id, info.manifestId, String(info.manifestRevision))
+        const queued = this.immediateQueues.enqueue('dialogue', logical, { id: receiptId, at: Date.now() })
+        if (!queued.accepted) {
+            this.traceRouter('artifact-deliver-confirmation-queue-refused', { logical, ticketId: ticket.id, code: queued.code ?? 'unknown' })
+            return
+        }
+        const safeFilename = sanitizeResultDeliveryText(info.filename, 120, { audience: 'private' })
+        const payload = { kind: 'artifact_delivery_confirmation', ticket_id: ticket.id, file: safeFilename }
+        const prompt = 'Express this file-delivery confirmation as one short natural sentence in the language of the original message. '
+            + 'Tell the owner that a one-time file-send confirmation was issued in this private chat and that the file is sent only after approval. '
+            + 'Do not add paths, results, numbers, commands or internal details.\n' + JSON.stringify(payload)
+        const fallbackText = '文件发送确认已发起，请在私聊中按提示批准后接收。'
+        const dialogueJob: DialogueJob = {
+            trigger: job.trigger, logicalSessionId: logical, scope: job.scope, audience: 'private',
+            generation: this.sessionGeneration(logical), prompt, receiptId, kind: 'notice', channel, fallbackText,
+        }
+        this.roleScopes.set(logical, job.scope)
+        this.schedule(`dialogue:${logical}`, async () => {
+            const batch = this.immediateQueues.next('dialogue', logical)
+            try { await this.dialogueTurn(dialogueJob) } finally { if (batch !== undefined) this.immediateQueues.complete('dialogue', logical, batch.batchId) }
+        })
+        this.traceRouter('artifact-deliver-confirmation', { logicalSessionId: logical, ticketId: ticket.id })
+    }
+    /**
+     * D4 (#59): bounded, read-only sealed-report reader for a Brain decision turn. It enforces same-audience ownership
+     * from the ticket's trusted delivery channel, reads through `readSealedReportText` (≤4,000 characters, no host
+     * paths), sanitizes the returned text with the audience-aware result rules and never calls `concludeTurn()`.
+     */
+    private readTicketReport(session: string, args: { ticket_id: string; offset?: number; max_chars?: number }): Record<string, unknown> {
+        const job = this.brainJobs.get(session)
+        if (job === undefined) return { ok: false, refused: 'BRAIN_JOB_MISSING', code: 'BRAIN_JOB_MISSING' }
+        if (job.callback !== undefined) return { ok: false, refused: 'READ_TICKET_REPORT_NOT_DECISION', code: 'READ_TICKET_REPORT_NOT_DECISION' }
+        const ticket = this.store.tickets.get(args.ticket_id)
+        if (ticket === undefined) return { ok: false, refused: 'TICKET_NOT_FOUND', code: 'TICKET_NOT_FOUND' }
+        const target = this.ticketAudienceChannel(ticket)
+        if (target === undefined) return { ok: false, refused: 'TICKET_CHANNEL_UNKNOWN', code: 'TICKET_CHANNEL_UNKNOWN' }
+        if (target.logical !== job.logicalSessionId) return { ok: false, refused: 'TICKET_NOT_IN_AUDIENCE', code: 'TICKET_NOT_IN_AUDIENCE' }
+        const maxChars = typeof args.max_chars === 'number' ? Math.max(1, Math.min(4000, Math.trunc(args.max_chars))) : 4000
+        const offset = typeof args.offset === 'number' ? Math.max(0, Math.trunc(args.offset)) : 0
+        const result = readSealedReportText(this.store, this.machine.stateDir, ticket.id, { offset, maxChars })
+        if (!result.ok) return { ok: false, code: result.code ?? 'ARTIFACT_READ_FAILED', ticket_id: ticket.id }
+        const text = sanitizeResultDeliveryText(result.text ?? '', maxChars, { audience: target.audience })
+        return {
+            ok: true, ticket_id: ticket.id, text,
+            totalChars: result.totalChars ?? 0, truncated: result.truncated === true,
+            ...(result.filename === undefined ? {} : { filename: sanitizeResultDeliveryText(result.filename, 200, { audience: target.audience }) }),
+            ...(result.entries === undefined ? {} : { entries: result.entries.map(entry => sanitizeResultDeliveryText(entry, 200, { audience: target.audience })) }),
+            offset, maxChars,
+        }
+    }
+    /** D4 (#59): the conclusion summary of a sealed/ready report (preferred sanitized `report.summary`, else body). */
+    private recentSummaryText(report: Ticket['assignments'][number]['report'] | undefined, deliveryText: string, audience: 'private' | 'group'): string {
+        const preferred = typeof report?.summary === 'string' ? report.summary.trim() : ''
+        const raw = preferred !== '' ? preferred : deliveryText.trim()
+        return sanitizeResultDeliveryText(raw, 300, { audience })
+    }
+    /** D3 (#58): the ≤1000-character conversational conclusion handed to Dialogue for a long/attachment result. */
+    private longResultSummaryText(report: Ticket['assignments'][number]['report'] | undefined, deliveryText: string, audience: 'private' | 'group'): string {
+        const preferred = typeof report?.summary === 'string' ? report.summary.trim() : ''
+        const raw = preferred !== '' ? preferred : deliveryText.trim()
+        return sanitizeResultDeliveryText(raw, 1000, { audience })
+    }
+    /** D4 (#59): insert or replace one ticket in its audience's bounded recent-summary window (max 5, newest first). */
+    private recordRecentTicketSummary(ticket: Ticket, channel: ChannelRef, deliveryState: RecentTicketSummaryRecord['deliveryState'],
+        input: { summary: string; filename?: string; completedAt?: string }): void {
+        try {
+            const audience: 'private' | 'group' = channel.address.kind === 'private' ? 'private' : 'group'
+            const logical = `brain:${audience}:${channel.thread}`
+            const key = KV.router.recentTicketSummaries(logical)
+            const existing = this.store.get(key)
+            const list = Array.isArray(existing)
+                ? existing.filter(record => record !== null && typeof record === 'object' && record.ticketId !== ticket.id)
+                : []
+            const previous = Array.isArray(existing) ? existing.find(record => record?.ticketId === ticket.id) : undefined
+            const report = latestReport(ticket)
+            const completedAt = input.completedAt ?? previous?.completedAt ?? report?.at ?? latestAssignment(ticket)?.endedAt ?? new Date().toISOString()
+            this.store.set(key, [{
+                ticketId: ticket.id,
+                title: sanitizeResultDeliveryText(ticket.title, 120, { audience }),
+                completedAt,
+                deliveryState,
+                ...(input.filename === undefined ? {} : { filename: sanitizeResultDeliveryText(input.filename, 160, { audience }) }),
+                summary: sanitizeResultDeliveryText(input.summary, 300, { audience }),
+            }, ...list].slice(0, 5))
+        } catch (error) {
+            this.traceRouter('recent-ticket-summary-write-failed', { ticketId: ticket.id, error: String(error) })
+        }
+    }
+    /** D4 (#59): move an existing summary to a new delivery state (approval consumed → `file_sent`). */
+    private updateRecentTicketSummaryState(ticketId: string, deliveryState: RecentTicketSummaryRecord['deliveryState'], filename?: string): void {
+        const ticket = this.store.tickets.get(ticketId)
+        if (ticket === undefined) return
+        const target = this.ticketAudienceChannel(ticket)
+        if (target === undefined) return
+        try {
+            const key = KV.router.recentTicketSummaries(target.logical)
+            const existing = this.store.get(key)
+            const list = Array.isArray(existing) ? existing : []
+            const found = list.find(record => record?.ticketId === ticketId)
+            if (found === undefined) {
+                const report = latestReport(ticket)
+                if (report === undefined) return
+                this.recordRecentTicketSummary(ticket, target.channel, deliveryState, {
+                    summary: this.recentSummaryText(report, resolveReportDeliveryText(report), target.audience),
+                    ...(filename === undefined ? {} : { filename }), completedAt: report.at,
+                })
+                return
+            }
+            const updated: RecentTicketSummaryRecord = {
+                ...found, deliveryState,
+                ...(filename === undefined ? {} : { filename: sanitizeResultDeliveryText(filename, 160, { audience: target.audience }) }),
+            }
+            this.store.set(key, [updated, ...list.filter(record => record?.ticketId !== ticketId)].slice(0, 5))
+        } catch (error) {
+            this.traceRouter('recent-ticket-summary-write-failed', { ticketId, error: String(error) })
+        }
+    }
+    /** D4 (#59): the recent completed-ticket summaries visible to exactly one audience logical session. */
+    private recentTicketSummaries(logicalSessionId: string): RecentTicketSummaryRecord[] {
+        const stored = this.store.get(KV.router.recentTicketSummaries(logicalSessionId))
+        if (!Array.isArray(stored)) return []
+        return stored.filter((record): record is RecentTicketSummaryRecord => record !== null && typeof record === 'object'
+            && typeof record.ticketId === 'string' && typeof record.summary === 'string').slice(0, 5)
     }
 
     /** D10: `brain_decide(kind=workspace_update)` updates one existing card; content on archived rows auto-restores. */
@@ -5243,16 +5561,21 @@ export class Runtime extends Service implements SourceHost {
         // batch, so its profile guard budget is the tool-step ceiling rather than the four-dispatch decision budget.
         if (logicalSessionId.startsWith('dialogue:')) return DIALOGUE_MAX_TOOL_DISPATCHES
         const job = this.brainJobs.get(logicalSessionId)
-        return job === undefined || job.callback !== undefined ? ROLE_MAX_DISPATCHES
-            : ROLE_MAX_DISPATCHES + Math.max(0, job.triggers.length - 1)
+        if (job === undefined || job.callback !== undefined) return ROLE_MAX_DISPATCHES
+        const base = ROLE_MAX_DISPATCHES + Math.max(0, job.triggers.length - 1)
+        // D4/D5: a real decision turn also admits the bounded auxiliary allowance (never a callback/progress turn).
+        return this.roleBudgets.get(logicalSessionId)?.auxEnabled === true ? base + BRAIN_AUX_MAX_DISPATCHES : base
     }
     private expectedBrainArgsDigests(logicalSessionId: string): ReadonlySet<string> {
         if (this.taskTicketOf(logicalSessionId) !== undefined) return new Set([digestOf({ task_execution: true })])
         const job = this.brainJobs.get(logicalSessionId)
         if (job?.callback !== undefined) return new Set([digestOf({ event_id: job.callback.eventId })])
         if (job === undefined) return new Set()
-        return new Set(job.triggers.filter(trigger => !job.decisionResults.has(trigger.id))
+        const digests = new Set(job.triggers.filter(trigger => !job.decisionResults.has(trigger.id))
             .map(trigger => digestOf({ trigger_id: trigger.id })))
+        // D4/D5: auxiliary tools share one sentinel projection, isolated from each pending trigger's `{ trigger_id }`.
+        digests.add(digestOf({ brain_aux_op: true }))
+        return digests
     }
     private pendingTriggerRecords(logicalSessionId: string): PendingTriggerRecord[] {
         const records = this.store.get(KV.router.pendingTriggers(logicalSessionId))
@@ -5433,6 +5756,10 @@ export class Runtime extends Service implements SourceHost {
             }) : { ok: false as const, code: 'CHANNEL_POLICY_UNAVAILABLE' }
             status = fileDecision.ok ? fileDecision.status : 'invalid'
             if (!fileDecision.ok) this.ctx.logger.warn('dsh-superagent: file approval %s not consumed: %s', request.id, fileDecision.code)
+            // D4 (#59): an approved one-shot file delivery advances the ticket's recent-summary delivery state.
+            if (fileDecision.ok && fileDecision.status === 'approved') {
+                this.updateRecentTicketSummaryState(request.ticketId, 'file_sent', request.fileDelivery?.filename)
+            }
         } else if (request !== undefined && approval.decision === 'reject') {
             this.approvals.revoke(request.id)
             status = 'rejected'
@@ -5512,9 +5839,26 @@ export class Runtime extends Service implements SourceHost {
                 if (state === 'ready') {
                     if (event.data.hasDocument === true) return
                     const deliveryText = resolveReportDeliveryText(report)
-                    if (report !== undefined && report.state === 'ready' && isShortTaskResult(deliveryText)) {
-                        this.deliverShortResult(ticket, channel, origin, assignment, report, deliveryText)
-                        return
+                    if (report !== undefined && report.state === 'ready') {
+                        const audience: 'private' | 'group' = channel.address.kind === 'private' ? 'private' : 'group'
+                        if (isShortTaskResult(deliveryText)) {
+                            this.deliverShortResult(ticket, channel, origin, assignment, report, deliveryText)
+                            this.recordRecentTicketSummary(ticket, channel, 'chat_delivered', {
+                                summary: sanitizeResultDeliveryText(deliveryText, 300, { audience }),
+                            })
+                            return
+                        }
+                        // D3 (#58): a long summary-only result (no document) still speaks a bounded <=1000-char
+                        // conclusion through result_delivery and keeps the full text silently sealed in the console.
+                        const conclusion = sanitizeResultDeliveryText(deliveryText, 1000, { audience })
+                        if (conclusion !== '') {
+                            this.deliverShortResult(ticket, channel, origin, assignment, report, conclusion, true)
+                            this.recordRecentTicketSummary(ticket, channel, 'sealed_silent', {
+                                summary: sanitizeResultDeliveryText(deliveryText, 300, { audience }),
+                            })
+                            this.traceRouter('chat-silent-seal', { ticketId: ticket.id, summaryOnly: true })
+                            return
+                        }
                     }
                 }
                 if (!attention && state !== 'ready' && state !== 'blocked' && state !== 'failed') return
@@ -5771,9 +6115,13 @@ export class Runtime extends Service implements SourceHost {
         if (previous !== undefined) previous.terminal = true
         this.brainJobs.set(job.logicalSessionId, job)
         const callback = job.callback
-        this.budget(job.logicalSessionId).dispatches = 0
-        this.budget(job.logicalSessionId).argsDigest = digestOf(callback === undefined ? { trigger_id: job.trigger.id } : { event_id: callback.eventId })
-        this.budget(job.logicalSessionId).startedAt = Date.now()
+        const turnBudget = this.budget(job.logicalSessionId)
+        turnBudget.dispatches = 0
+        turnBudget.auxDispatches = 0
+        turnBudget.auxToolDispatches.clear()
+        turnBudget.auxEnabled = callback === undefined
+        turnBudget.argsDigest = digestOf(callback === undefined ? { trigger_id: job.trigger.id } : { event_id: callback.eventId })
+        turnBudget.startedAt = Date.now()
         this.traceRouter('brain-open-start', { logicalSessionId: job.logicalSessionId, generation: job.generation })
         const now = new Date().toISOString()
         const callbackChannel = callback?.channel ?? job.trigger.channel
@@ -5818,6 +6166,11 @@ export class Runtime extends Service implements SourceHost {
             ? this.injectedContext(handle.agentSessionId, 'workspace_ledger', renderWorkspaceLedgerForBrain(this.store, ledgerViewer))
             : ''
         const contextBlock = callback === undefined ? this.injectedContext(handle.agentSessionId, 'router_context', this.routerContextBlock(job)) : ''
+        // D4 (#59): only the current audience's five most recent sanitized ticket summaries enter a decision turn.
+        const recentSummaries = callback === undefined ? this.recentTicketSummaries(job.logicalSessionId) : []
+        const recentSummariesContext = callback === undefined
+            ? this.injectedContext(handle.agentSessionId, 'recent_ticket_summaries', recentSummaries.length === 0 ? '' : JSON.stringify(recentSummaries))
+            : ''
         const seed = rotated ? this.roleHandoffSeed(job.logicalSessionId, 'brain') : ''
         const replyProjection = this.pendingBrainReplyProjection(job.logicalSessionId)
         const callbackPayload = callback === undefined ? undefined : {
@@ -5828,7 +6181,7 @@ export class Runtime extends Service implements SourceHost {
             ...(callback.gatedFile === true ? { gated_file: true } : {}),
         }
         const prompt = callback === undefined
-            ? `Only decide listed trigger cards; call brain_decide with the exact trigger_id for each decision.\n${JSON.stringify(cards)}${projectContext}${bundleContext}${workspaceContext}${contextBlock}${seed}${replyProjection.text}`
+            ? `Only decide listed trigger cards; call brain_decide with the exact trigger_id for each decision.\n${JSON.stringify(cards)}${projectContext}${bundleContext}${workspaceContext}${contextBlock}${recentSummariesContext}${seed}${replyProjection.text}`
             : `Trusted Worker callback, not a new user request. Call brain_progress_notify once with this exact event_id; do not call brain_decide or change ticket state.\n${JSON.stringify(callbackPayload)}${replyProjection.text}`
         const from = agent.session.snapshotEvents().length
         let completed = false
@@ -5894,7 +6247,10 @@ export class Runtime extends Service implements SourceHost {
                 ...(result.includeMemorySummary === true && job.memorySummary !== undefined ? { memorySummary: job.memorySummary } : {}),
             })
         }
-        const ticketIds = new Set([...job.decisionResults.values()].flatMap(result => result.ticketId === undefined ? [] : [result.ticketId]))
+        // D3 (#58): deliver_artifact is a zero-Worker review action on an existing sealed ticket, never a new direct round.
+        const ticketIds = new Set([...job.decisionResults.values()]
+            .filter(result => result.kind !== 'deliver_artifact')
+            .flatMap(result => result.ticketId === undefined ? [] : [result.ticketId]))
         for (const ticketId of ticketIds) {
             const ticket = this.store.tickets.get(ticketId)
             const current = ticket === undefined ? undefined : runningAssignment(ticket) ?? latestAssignment(ticket)
@@ -7049,7 +7405,7 @@ export class Runtime extends Service implements SourceHost {
      */
     private deliverShortResult(ticket: Ticket, channel: ChannelRef, origin: Trigger | undefined,
         assignment: Ticket['assignments'][number] | undefined, report: NonNullable<Ticket['assignments'][number]['report']>,
-        deliveryText: string): void {
+        deliveryText: string, forceText = false): void {
         const textIntentId = key('text-delivery', ticket.id, report.at ?? '', String(report.revision ?? ''))
         this.store.set(`myfish:text-delivery:${ticket.id}`, { intentId: textIntentId, at: report.at ?? new Date().toISOString() })
         this.traceRouter('task-text-delivery', { ticketId: ticket.id, intentId: textIntentId, chars: deliveryText.length })
@@ -7058,7 +7414,7 @@ export class Runtime extends Service implements SourceHost {
         const localDeployment = this.configured() && this.setup.deployment.mode === 'local'
         if (localDeployment) { this.enqueueResultDelivery(ticket, channel, origin, assignment, deliveryText); return }
         const reportArtifacts = report.document?.artifacts ?? []
-        if (shouldDeliverReportAsText({ channelKind: channel.address.kind, reportBody: deliveryText, artifactCount: reportArtifacts.length })) {
+        if (forceText || shouldDeliverReportAsText({ channelKind: channel.address.kind, reportBody: deliveryText, artifactCount: reportArtifacts.length })) {
             this.outbox.send({
                 id: textIntentId, channel, text: deliveryText, kind: 'notice', ticketId: ticket.id,
                 ...(assignment === undefined ? {} : { execution: { ticketId: ticket.id, assignmentId: assignment.id, ownerEpoch: ticket.assignments.length } })
@@ -7086,6 +7442,18 @@ export class Runtime extends Service implements SourceHost {
         // (document_body first, summary fallback); at most SHORT_TASK_TEXT_MAX characters it is a short result.
         const deliveryText = resolveReportDeliveryText(report)
         const shortResult = report?.state === 'ready' && reportArtifacts.length === 0 && isShortTaskResult(deliveryText)
+        // D3 (#58): the persisted ticket delivery mode decides chat-seal vs file-approval; historical tickets default to chat.
+        const deliveryMode = ticketDeliveryMode(ticket)
+        const audience: 'private' | 'group' = channel.address.kind === 'private' ? 'private' : 'group'
+        const recentSummary = this.recentSummaryText(report, deliveryText, audience)
+        const longSummary = this.longResultSummaryText(report, deliveryText, audience)
+        const fileSummary = shortResult && deliveryText !== ''
+            ? sanitizeResultDeliveryText(deliveryText, 1000, { audience })
+            : longSummary
+        const windowSummary = shortResult && deliveryText !== ''
+            ? sanitizeResultDeliveryText(deliveryText, 300, { audience })
+            : recentSummary !== '' ? recentSummary : sanitizeResultDeliveryText(ticket.title, 300, { audience })
+        const gatedSummary = deliveryMode === 'file' && fileSummary !== '' ? fileSummary : deliveryText
         // Round-2 B6: a test-directory report is the card's exact Chinese metadata line (same user-visible facts, never the
         // file body or the model's wording), under the same text-delivery intent and marker that suppress the file notice.
         // A missing report, unrenderable metadata, an unexpected artifact, a non-private/changed/unauthorized owner target
@@ -7126,11 +7494,13 @@ export class Runtime extends Service implements SourceHost {
         // its own group). A private ticket result and every long document/attachment still go only to the owner's DM.
         // It is checked BEFORE the status-only guard so a summary-only ready report (whose ledger fallback manifest is
         // `status_only`) still delivers its short text instead of silently vanishing.
-        if (shortResult && report !== undefined) {
+        let textDelivered = false
+        if (shortResult && report !== undefined && deliveryMode !== 'file') {
             // Any other short result (e.g. a group channel in a repository deployment) has no Brain role to relay it;
             // the marker inside `deliverShortResult` still suppresses the file notice, so it ends as a clean text send
             // rather than an approval.
             this.deliverShortResult(ticket, channel, origin, assignment, report, deliveryText)
+            this.recordRecentTicketSummary(ticket, channel, 'chat_delivered', { summary: windowSummary })
             return
         }
         // #48 D8: a `status_only` placeholder manifest (a ledger-status fallback or a report document of kind status_only)
@@ -7141,19 +7511,69 @@ export class Runtime extends Service implements SourceHost {
             this.traceRouter('status-only-no-file-approval', { ticketId: ticket.id, manifestId: info.manifestId })
             return
         }
+        // Historical M34/B5 file branches stay isolated and take precedence over the chat default (an explicit file batch).
+        const b5FilesOnly = this.machine.requireB5FileSupplement === true || hasB5FileSupplementMarker(this.store)
+        const m34Permit = m34PermitActive(this.store)
+        const historicalFile = b5FilesOnly || m34Permit
+        // D3 (#58): delivery_mode=chat seals a long or attachment-bearing result silently in the console. The owner still
+        // gets a short sanitized conversational conclusion through result_delivery; no file-approval card or gated notice.
+        if (deliveryMode === 'chat' && !historicalFile) {
+            if (report?.state === 'ready') {
+                const conclusion = longSummary !== '' ? longSummary : '任务已完成，完整结果已封存在控制台。'
+                this.deliverShortResult(ticket, channel, origin, assignment, report, conclusion, true)
+                this.recordRecentTicketSummary(ticket, channel, 'sealed_silent', {
+                    summary: recentSummary !== '' ? recentSummary : windowSummary,
+                    filename: info.filename,
+                })
+                this.traceRouter('chat-silent-seal', {
+                    ticketId: ticket.id, manifestId: info.manifestId, attachments: reportArtifacts.length,
+                })
+                return
+            }
+            this.traceRouter('chat-delivery-no-approval', { ticketId: ticket.id, manifestId: info.manifestId })
+            return
+        }
+        const fileCapabilityOn = this.qqFileCapabilityEnabled()
+        // D3 (#58): delivery_mode=file speaks the brief conclusion, then asks for the one-time file approval when QQ
+        // private file upload is verified. Without the capability the existing gated notice already carries the
+        // summary + enable-upload guidance (so no duplicate result_delivery); a group target never receives a file approval.
+        if (deliveryMode === 'file') {
+            if (channel.address.kind !== 'private') {
+                if (!textDelivered && report !== undefined) {
+                    const conclusion = fileSummary !== '' ? fileSummary : '任务已完成，完整结果已封存在控制台。'
+                    this.deliverShortResult(ticket, channel, origin, assignment, report, conclusion, true)
+                    textDelivered = true
+                }
+                this.recordRecentTicketSummary(ticket, channel, 'chat_delivered', {
+                    summary: windowSummary,
+                    filename: info.filename,
+                })
+                this.traceRouter('file-approval-group-suppressed', { ticketId: ticket.id, manifestId: info.manifestId })
+                return
+            }
+            if (fileCapabilityOn && !historicalFile) {
+                if (!textDelivered && report !== undefined) {
+                    const conclusion = fileSummary !== '' ? fileSummary : '任务已完成，完整结果已封存在控制台。'
+                    this.deliverShortResult(ticket, channel, origin, assignment, report, conclusion, true)
+                    textDelivered = true
+                }
+                this.recordRecentTicketSummary(ticket, channel, 'chat_delivered', {
+                    summary: windowSummary,
+                    filename: info.filename,
+                })
+            }
+        }
         const intentId = key('artifact-delivery', this.artifactDeliveryKey(ticket, info.manifestRevision, info.packageSha256))
         // Historical M34 remains an isolated branch. A non-M34 R4/R5 file is not placed on the Outbox until a precise
         // owner-private approval has been consumed; the approval transaction creates this one stable file intent.
-        const b5FilesOnly = this.machine.requireB5FileSupplement === true || hasB5FileSupplementMarker(this.store)
-        if (b5FilesOnly && m34PermitActive(this.store)) {
+        if (b5FilesOnly && m34Permit) {
             this.traceRouter('file-approval-not-issued', { ticketId: ticket.id, intentId, code: 'B5_FILE_SUPPLEMENT_M34_CONFLICT' })
             return
         }
         // #48 D10: the QQ private file capability gate runs before ANY file path (including a live M34 permit); an M34
         // batch that needs the file therefore also requires the owner to enable QQ file upload in the console first.
-        const fileCapabilityOn = this.qqFileCapabilityEnabled()
         const m34Bound = !b5FilesOnly && fileCapabilityOn && this.m34BindArtifact(intentId, info, channel)
-        if (!b5FilesOnly && fileCapabilityOn && (m34Bound || m34PermitActive(this.store))) {
+        if (!b5FilesOnly && fileCapabilityOn && (m34Bound || m34Permit)) {
             this.outbox.send({
                 id: intentId, channel, text: '', kind: 'notice', ticketId: ticket.id,
                 ...(assignment !== undefined ? { execution: { ticketId: ticket.id, assignmentId: assignment.id, ownerEpoch: ticket.assignments.length } } : {}),
@@ -7163,6 +7583,10 @@ export class Runtime extends Service implements SourceHost {
                 }
             })
             if (!m34Bound) this.enqueueTaskNotice(ticket, channel, info.filename, intentId)
+            this.recordRecentTicketSummary(ticket, channel, 'file_sent', {
+                summary: windowSummary,
+                filename: info.filename,
+            })
             return
         }
         // #48 D10: a long document (> SHORT_TASK_TEXT_MAX) or workspace attachment to the owner's DM is gated on the
@@ -7170,10 +7594,22 @@ export class Runtime extends Service implements SourceHost {
         // summary plus the explicit "sealed in the console, enable QQ file upload first" guidance instead.
         if (!fileCapabilityOn) {
             this.traceRouter('file-approval-gated', { ticketId: ticket.id, intentId, code: 'FILE_CAPABILITY_NOT_ENABLED' })
-            this.enqueueGatedFileNotice(ticket, channel, origin, assignment, deliveryText)
+            const enqueued = this.enqueueGatedFileNotice(ticket, channel, origin, assignment, gatedSummary)
+            if (enqueued) {
+                this.recordRecentTicketSummary(ticket, channel, 'gated', {
+                    summary: windowSummary,
+                    filename: info.filename,
+                })
+            }
             return
         }
-        this.requestArtifactFileApproval(ticket, channel, info, intentId)
+        const issued = this.requestArtifactFileApproval(ticket, channel, info, intentId)
+        if (issued) {
+            this.recordRecentTicketSummary(ticket, channel, 'file_approval_sent', {
+                summary: windowSummary,
+                filename: info.filename,
+            })
+        }
     }
     /**
      * #48 D7: the controlled `result_delivery` callback (Brain → Dialogue). A short result text is handed to Brain, which
@@ -7272,20 +7708,20 @@ export class Runtime extends Service implements SourceHost {
     }
     /** #48 D10: file-capability-gated long document/attachment — Brain → Dialogue sends a summary + enable-upload guidance. */
     private enqueueGatedFileNotice(ticket: Ticket, channel: ChannelRef, origin: Trigger | undefined,
-        assignment: Ticket['assignments'][number] | undefined, deliveryText: string): void {
-        if (origin === undefined) return
+        assignment: Ticket['assignments'][number] | undefined, deliveryText: string): boolean {
+        if (origin === undefined) return false
         const audience: 'group' | 'private' = channel.address.kind === 'private' ? 'private' : 'group'
         const logical = `brain:${audience}:${channel.thread}`
         const eventId = `file-gated:${ticket.id}:${String(assignment?.report?.revision ?? assignment?.report?.at ?? '')}`
         const key = KV.router.brainWake(eventId)
-        if (this.store.get(key) !== undefined) return
+        if (this.store.get(key) !== undefined) return true
         const summary = sanitizeResultDeliveryText(deliveryText, 300, { audience })
         const callback: BrainCallback = {
             eventId, ticketId: ticket.id, ...(assignment === undefined ? {} : { assignmentId: assignment.id }), state: 'gated',
             summary: summary !== '' ? summary : '完整文档或附件已封存在控制台。', channel, gatedFile: true, title: ticket.title,
         }
         const queued = this.immediateQueues.enqueue('brain', logical, { id: eventId, at: Date.now() })
-        if (!queued.accepted) return
+        if (!queued.accepted) return false
         this.store.set(key, { schema_version: 1, at: new Date().toISOString(), kind: 'report' })
         this.store.set(`myfish:file-gated:${ticket.id}`, { eventId, at: new Date().toISOString() })
         const job: BrainJob = {
@@ -7305,6 +7741,7 @@ export class Runtime extends Service implements SourceHost {
                 if (batch !== undefined) this.immediateQueues.complete('brain', logical, batch.batchId)
             }
         })
+        return true
     }
     /**
      * #48 D10: an approved file intent was refused by the Outbox gate or settled failed/unknown. Send the owner's private
@@ -7349,11 +7786,11 @@ export class Runtime extends Service implements SourceHost {
      */
     private requestArtifactFileApproval(ticket: Ticket, channel: ChannelRef, info: {
         ticketId: string; manifestId: string; manifestRevision: number; filename: string; bytes: number; packageSha256: string
-    }, intentId: string): void {
+    }, intentId: string): boolean {
         // #48 D10: the QQ private file capability must still be enabled/verified immediately before the pending card is issued.
         if (!this.qqFileCapabilityEnabled()) {
             this.traceRouter('file-approval-gated', { ticketId: ticket.id, intentId, code: 'FILE_CAPABILITY_NOT_ENABLED' })
-            return
+            return false
         }
         const ownerId = this.managementOwnerId()
         const policy = this.channelPolicySource?.()
@@ -7378,7 +7815,7 @@ export class Runtime extends Service implements SourceHost {
             || pkg.filename !== info.filename || pkg.bytes <= 0 || pkg.bytes > maxBytes
             || !extensionAllowed) {
             this.traceRouter('file-approval-not-issued', { ticketId: ticket.id, intentId, code: 'FILE_APPROVAL_PRECONDITION_FAILED' })
-            return
+            return false
         }
         const fileDelivery: FileDeliveryApprovalV1 = {
             intentId, channel: { source: channel.source, thread: channel.thread,
@@ -7386,6 +7823,7 @@ export class Runtime extends Service implements SourceHost {
             manifestId: info.manifestId, manifestRevision: info.manifestRevision, packageArtifactId: pkg.package_artifact_id,
             bytes: pkg.bytes, packageSha256: pkg.sha256, filename: pkg.filename, deliveryKey: intentId, noticeKind: 'terminal',
         }
+        let delivered = false
         this.store.atomic(() => {
             const issued = requestMyFishFileApproval(this.approvals, {
                 ticketId: ticket.id, execution, recipient: ownerId, manifestDigest: manifest.manifest_sha256, fileDelivery,
@@ -7414,7 +7852,9 @@ export class Runtime extends Service implements SourceHost {
             ].join('\n')
             this.outbox.send({ id: key('artifact-file-approval-prompt', intentId), channel: fileDelivery.channel, text: prompt,
                 kind: 'notice', ticketId: ticket.id, execution })
+            delivered = true
         })
+        return delivered
     }
     /**
      * M34（详案 §5.3）：许可已认领且该票是绑定票时，原子绑定 trigger→ticket（一次）。返回是否发生了
