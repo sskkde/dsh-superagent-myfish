@@ -338,6 +338,12 @@ export interface PolicyEffect {
 export type TicketEndBy = 'executor' | 'human'
 /** How a ticket ended: with its result, with its pull request merged or closed unmerged, with nothing to do, stopped by a person, or failed (D5: a local worker reported `failed`). */
 export type TicketOutcome = 'completed' | 'merged' | 'closed' | 'dropped' | 'stopped' | 'failed'
+/**
+ * D3 (#58): how a ticket's completed result is presented to the user. `chat` (the default) speaks a concise conclusion
+ * in the conversation; `file` additionally offers controlled file delivery. It is trusted ticket configuration,
+ * persisted from the accept outcome.
+ */
+export type TicketDeliveryMode = 'chat' | 'file'
 /** A question for a person; `triggerId` is the human message that raised it, whose conversation it goes back to. */
 export interface Attention { id: string; question: string; triggerId?: string }
 /** Ticket aggregate: an authorized work item with its assignments, channels, thread bindings, and inputs. */
@@ -397,7 +403,14 @@ export interface Ticket {
    * not grow with the deployment's defaults.
    */
   deliveryConstraints?: DeliveryConstraints
+  /**
+   * D3 (#58): the delivery mode decided at acceptance. Missing on historical tickets and read as `'chat'` (see
+   * `ticketDeliveryMode`); new tickets record the accept outcome's mode, defaulting to `'chat'`.
+   */
+  deliveryMode?: TicketDeliveryMode
 }
+/** D3 (#58): the ticket's delivery mode; tickets accepted before delivery modes were recorded behave as `'chat'`. */
+export const ticketDeliveryMode = (ticket: Pick<Ticket, 'deliveryMode'>): TicketDeliveryMode => ticket.deliveryMode ?? 'chat'
 
 /** The artifact delivery constraints one ticket was authorized under (R3 §3.3); see `Ticket.deliveryConstraints`. */
 export interface DeliveryConstraints { maxFilesPerTask: number; maxTaskBytes: number; archiveQuotaBytes: number }

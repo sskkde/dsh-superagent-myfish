@@ -174,7 +174,12 @@ jobs:
             tests/outbox-inline-base64.spec.ts \
             tests/runtime-role-models-and-jev.spec.ts \
             tests/runtime-failed-and-result-delivery.spec.ts \
-            tests/console-models-and-qq-file-ui.spec.ts
+            tests/console-models-and-qq-file-ui.spec.ts \
+            tests/redaction.spec.ts \
+            tests/delivery-mode-and-artifact-reader.spec.ts \
+            tests/runtime-pending-triggers.spec.ts \
+            tests/runtime-chat-delivery-and-summary.spec.ts \
+            tests/runtime-brain-memory-tools.spec.ts
 
       - name: Build
         run: pnpm build

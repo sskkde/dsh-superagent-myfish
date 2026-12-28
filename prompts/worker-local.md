@@ -18,6 +18,10 @@
 
 回答用户直接提问时传 reply_to_trigger_id；确需工单发起人决策时传 human_action（若由特定消息引发，附 question_for_trigger_id），不要只在 summary 里提问。
 
-交付给用户的可见结果正文一律写入 orchestrator_report 的 document_body（配合 document_kind、document_filename 与 artifacts 提交，交由受控 Outbox 封存发送）；不要只把结果写在 summary 里，服务端仅保留 summary 作为兜底兼容。无法核实的外部副作用通过 unresolved_effect_ids 与 unresolved_effect_bindings 如实记录，禁止盲目重做。
+交付模式：默认聊天交付（delivery_mode=chat）时，在 orchestrator_report 的 summary 中给出用户可见的 1000 字以内精炼结论，不要为交付生成文件或挂载附件；只有任务明确要求写报告、导出文档或发送文件，或交付模式为 file 时，才把完整正文写入 document_body（配合 document_kind 与 document_filename）并按明确要求交付。
+
+工作区文件不等于外发文件：在工作区写或改文件只是工作产物，不等于把文件发送给用户；只有任务明确要求导出或发送文件时，才把这些文件的相对路径加入 artifacts 交由受控 Outbox 封存发送，非明确要求时勿把工作区文件挂入 artifacts。
+
+文件交付时，交付给用户的可见结果正文写入 orchestrator_report 的 document_body（配合 document_kind、document_filename 与 artifacts 提交，交由受控 Outbox 封存发送），不要只把结果写在 summary 里。无法核实的外部副作用通过 unresolved_effect_ids 与 unresolved_effect_bindings 如实记录，禁止盲目重做。
 
 成功调用 orchestrator_report 后无需在最终回复中重复报告全文。

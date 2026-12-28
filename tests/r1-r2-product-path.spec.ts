@@ -622,7 +622,8 @@ describe('R2 product Runtime composition', () => {
 
   it('[R2-3] rechecks the conversation admission scope on every role call', async () => {
     h.runtime.setCoreSource(() => ({ revision: 'stub-core', snapshot: roleCore, management: { parse: () => ({ ok: false as const, code: 'NOT_A_COMMAND' }), execute: async () => ({ ok: false as const, code: 'NOT_A_COMMAND' }) } }))
-    const trigger = qqGroup({ id: 'qq-event-admission', threads: [{ source: 'qq', id: '20001' }],
+    const trigger = qqGroup({ id: 'qq-event-admission', meta: { event_key: 'qq-event-1', route: { mode: 'none' } },
+      threads: [{ source: 'qq', id: '20001' }],
       channel: { source: 'qq', thread: '20001', address: { conversation_id: '20001', kind: 'group' } } })
     h.runtime.receive(trigger)
     h.runtime.afterReceive(trigger, { action: 'brain', reason: 'ADDRESSED', ticketId: null, needsClarification: false })

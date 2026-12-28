@@ -293,12 +293,14 @@ describe('managed project creation: Brain-side safety', () => {
 
     const h = await makeHost({ projectsRoot: root })
     const groupTrigger = qqGroup('group-1', '新建项目')
+    groupTrigger.meta = { ...groupTrigger.meta, route: { mode: 'none' } }
     const groupBrain = await startBrain(h, groupTrigger)
     expect(promptOf(groupBrain)).toContain('"can_create_project":false')
     expect(await h.runTool(groupBrain, 'brain_decide', { trigger_id: groupTrigger.id, kind: 'request_project', project: 'group-app' }))
       .toMatchObject({ refused: 'Project creation is not available for this message' })
     endTurn(groupBrain)
     const other = qqPrivate('other-1', '新建项目', { actor: { source: 'qq', id: 'someone-else' } })
+    other.meta = { ...other.meta, route: { mode: 'none' } }
     const otherBrain = await startBrain(h, other)
     expect(promptOf(otherBrain)).toContain('"can_create_project":false')
     expect(await h.runTool(otherBrain, 'brain_decide', { trigger_id: other.id, kind: 'request_project', project: 'other-app' }))

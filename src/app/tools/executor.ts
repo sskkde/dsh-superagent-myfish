@@ -115,11 +115,11 @@ export function executorTools(host: ExecutorToolsHost, ticket: Ticket, execution
         tool({
             name: 'orchestrator_report',
             description: localExecution
-                ? 'Report task status; submit Markdown results for controlled Outbox publication. Never send directly. This is a local project ticket: implement and verify in the assigned directory; ready means the actual changes and relevant checks passed. No PR, commit or push is required unless the assignment explicitly asks; pr_number is optional.'
-                : 'Report task status; submit Markdown results for controlled Outbox publication. Never send directly.',
+                ? 'Report task status; submit Markdown results for controlled Outbox publication. Never send directly. Default delivery is chat: put a concise conclusion (at most 1000 characters) in summary. Writing or editing files in the workspace is not delivering them to the user: attach files to artifacts only when the assignment explicitly asks to export or send them. This is a local project ticket: implement and verify in the assigned directory; ready means the actual changes and relevant checks passed. No PR, commit or push is required unless the assignment explicitly asks; pr_number is optional.'
+                : 'Report task status; submit Markdown results for controlled Outbox publication. Never send directly. Default delivery is chat: put a concise conclusion (at most 1000 characters) in summary. Writing or editing files in the workspace is not delivering them to the user: attach files to artifacts only when the assignment explicitly asks to export or send them.',
             schema: z.object({
                 state: z.enum(['progress', 'ready', 'blocked', 'failed', 'dropped']),
-                summary: z.string().min(1),
+                summary: z.string().min(1).describe('Concise user-visible conclusion; in default chat delivery keep it within 1000 characters.'),
                 human_action: z.string().trim().min(1).max(1000).nullish().describe('One concrete question for a person, also with state=progress; omit to keep the pending one, null to clear it.'),
                 question_for_trigger_id: z.string().optional().describe('With human_action: the human message that raised the question, which is asked where that person wrote.'),
                 pr_number: z.number().int().positive().nullish().describe(localExecution
@@ -134,7 +134,7 @@ export function executorTools(host: ExecutorToolsHost, ticket: Ticket, execution
                 document_filename: z.string().min(1).max(120).refine(isRequestedMarkdownFilename, 'Use one safe, path-free .md filename.')
                     .optional().describe('Safe filename for one standalone Markdown result (≤65536 UTF-8 bytes).'),
                 artifacts: z.array(z.object({ relative_name: z.string().min(1).max(400), mime: z.string().min(1).max(100) }).strict()).max(32).optional()
-                    .describe('Controlled artifacts of this ticket\'s workspace to seal with the document; names are validated and denied lists enforced at sealing.'),
+                    .describe('Controlled artifacts of this ticket\'s workspace to seal with the document; names are validated and denied lists enforced at sealing. Only include files when the assignment explicitly asks to export or send them to the user; workspace edits alone are not external delivery.'),
                 unresolved_effect_ids: z.array(z.string().min(1).max(400)).max(64).optional()
                     .describe('Effects you could not verify (R3): a handoff carries them as facts; no owner may redo them blindly.'),
                 unresolved_effect_bindings: z.array(z.object({

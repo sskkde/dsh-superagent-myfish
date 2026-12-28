@@ -69,11 +69,11 @@ export interface RoleSessionHost {
      * task-execution round share the role but never the surface. `undefined` means the host installs its own (already
      * tested) surface instead.
      */
-    profile(input: Pick<RoleOpenInput, 'role' | 'purpose' | 'taskRef' | 'turn'>): { tools: readonly string[]; hash: string } | undefined
+    profile(input: Pick<RoleOpenInput, 'role' | 'purpose' | 'taskRef' | 'turn' | 'audience'>): { tools: readonly string[]; hash: string } | undefined
     /** Optional host decoration inside setup, before the profile is installed (product prompts/tools for the legacy roles). */
     decorate?(agentCtx: unknown, agent: unknown, input: RoleOpenInput): void | Promise<void>
     /** Tools this scope registers itself, which a profile may name although the inherited registry does not know them. */
-    scopeLocal?(input: Pick<RoleOpenInput, 'role' | 'purpose' | 'taskRef' | 'turn'>): readonly string[]
+    scopeLocal?(input: Pick<RoleOpenInput, 'role' | 'purpose' | 'taskRef' | 'turn' | 'audience'>): readonly string[]
     /** The session id the host needs for this role (defaults to a deterministic role id). */
     sessionId?(input: RoleOpenInput): string
     /** Register trusted per-session facts before the Agent is created; throwing aborts the open. */
@@ -261,7 +261,7 @@ export class RoleSessions {
             if (hasWithdrawnMaterial(existing.promptMaterialFingerprints, currentFingerprints)) {
                 this.#withdrawPromptMaterial(input, existing.handle.agentSessionId, key)
             }
-            const nextProfile = this.#host.profile({ role: input.role, purpose: input.purpose, taskRef: input.taskRef, turn: input.turn })
+            const nextProfile = this.#host.profile({ role: input.role, purpose: input.purpose, taskRef: input.taskRef, turn: input.turn, audience: input.audience })
             if (nextProfile !== undefined && existing.agentCtx !== undefined && existing.handle.profileHash !== nextProfile.hash) {
                 existing.profileDisposer?.()
                 const nextDisposer = this.#installProfile(existing.agentCtx, input, nextProfile)
@@ -462,11 +462,11 @@ export class RoleSessions {
             maxElapsedMs: () => host.maxElapsedMs(),
             reserveDispatch: toolName => host.reserveDispatch?.(input.logicalSessionId, toolName) ?? false,
             onRefusal: (toolName, reason) => host.toolRefused?.(input.logicalSessionId, toolName, reason),
-        }, { scopeLocal: host.scopeLocal?.({ role: input.role, purpose: input.purpose, taskRef: input.taskRef, turn: input.turn }) })
+        }, { scopeLocal: host.scopeLocal?.({ role: input.role, purpose: input.purpose, taskRef: input.taskRef, turn: input.turn, audience: input.audience }) })
     }
     async #create(input: RoleOpenInput, key: string, snapshot: RoleSnapshot, sourceValid: boolean, agentSessionId: string,
         initialFingerprints: readonly string[]): Promise<RoleHandle> {
-        const profile = this.#host.profile({ role: input.role, purpose: input.purpose, taskRef: input.taskRef, turn: input.turn })
+        const profile = this.#host.profile({ role: input.role, purpose: input.purpose, taskRef: input.taskRef, turn: input.turn, audience: input.audience })
         const disposers: (() => void)[] = []
         const basePin = { text: snapshot.sections.find((section) => section.id === 'identity')?.text ?? '' }
         // T06/D4: the onboarding profile is a high-priority section right after the identity anchor for Brain and
