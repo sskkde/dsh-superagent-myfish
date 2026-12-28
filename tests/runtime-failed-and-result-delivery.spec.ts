@@ -60,7 +60,7 @@ function failedTicket(host: Host, id: string, summary: string, opts: { groupOrig
 }
 
 /** A `ready`-reporting delegated ticket with no document and no attachments; its short text goes through result_delivery. */
-function readyShortTicket(host: Host, id: string, text: string, opts: { groupOrigin?: boolean; summaryOnly?: boolean } = {}): string {
+function readyShortTicket(host: Host, id: string, text: string, opts: { groupOrigin?: boolean; summaryOnly?: boolean; deliveryMode?: 'chat' | 'file' } = {}): string {
   const triggerId = `qq-event-short-${id}`
   const trigger = {
     id: triggerId, source: 'qq', threads: [{ source: 'qq', id: OWNER }],
@@ -80,6 +80,7 @@ function readyShortTicket(host: Host, id: string, text: string, opts: { groupOri
       actor: { source: 'qq', id: OWNER }, scope: `qq:${opts.groupOrigin ? 'group:20001' : `private:${OWNER}`}` },
     channels: [trigger.channel], assignments: [{ id: assignmentId, state: 'running' as const, createdAt: at, startedAt: at, mode: 'delegated' as const }],
     inputs: [], undelivered: [], createdAt: at, updatedAt: at, origin: { triggerId, triggerIds: [triggerId] }, ledgerRevision: 1,
+    ...(opts.deliveryMode === undefined ? {} : { deliveryMode: opts.deliveryMode }),
     taskChannel: QQ_PRIVATE_CHANNEL,
     execution: { backend: 'local' as const, project: 'general', directory: '/tmp/general', tier: 'read-only' as const,
       baseTier: 'read-only' as const, tierSource: 'global' as const, tierRevision: 't', projectRevision: 'p', name: 'general', assignment: '' },
@@ -393,7 +394,8 @@ describe('QQ file capability gate and failure receipt (D9/D10)', () => {
     const host = await startRuntime(undefined, { local: true })
     h = host
     setRoleCore(host)
-    const ticketId = readyShortTicket(host, 'long-gated', '结'.repeat(1500))
+    // This test exercises the file capability gate, so the ticket explicitly asks for file delivery.
+    const ticketId = readyShortTicket(host, 'long-gated', '结'.repeat(1500), { deliveryMode: 'file' })
     await until(() => traces(host, 'file-approval-gated').length >= 1)
     // No artifact intent or approval card was created for the long document.
     expect(host.runtime.store.receipts.list(ticketId).filter(r => r.artifact !== undefined)).toHaveLength(0)

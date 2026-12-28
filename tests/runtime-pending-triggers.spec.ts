@@ -100,7 +100,7 @@ function seedRunningTicket(current: Host, id: string): { ticketId: string; assig
 }
 
 /** A delegated local ticket whose accepted origin is settled; `summaryOnly` omits the document body. */
-function seedReadyTicket(current: Host, id: string, text: string, opts: { group?: boolean; summaryOnly?: boolean } = {}): {
+function seedReadyTicket(current: Host, id: string, text: string, opts: { group?: boolean; summaryOnly?: boolean; deliveryMode?: 'chat' | 'file' } = {}): {
   ticketId: string; trigger: Trigger
 } {
   const group = opts.group === true
@@ -121,6 +121,7 @@ function seedReadyTicket(current: Host, id: string, text: string, opts: { group?
         : { state: 'ready', summary: 'done', at: at2, revision: 1, document: { kind: 'result', body: text, artifacts: [] } } }],
     inputs: [], undelivered: [], createdAt: T0, updatedAt: T0,
     origin: { triggerId: trigger.id, triggerIds: [trigger.id] }, ledgerRevision: 1,
+    ...(opts.deliveryMode === undefined ? {} : { deliveryMode: opts.deliveryMode }),
     ...(group ? {} : { taskChannel: QQ_PRIVATE_CHANNEL }),
     execution: ticketExecution(current),
     ended: { at: at2, by: 'executor', outcome: 'completed' },
@@ -191,7 +192,7 @@ describe('#57 Brain callback turns and durable pending triggers', () => {
   it('leaves no pending origin after a file-gated callback completes', async () => {
     host = await startRuntime(undefined, { local: true })
     setRoleCore(host)
-    const seeded = seedReadyTicket(host, 'gated-callback', '结'.repeat(1500))
+    const seeded = seedReadyTicket(host, 'gated-callback', '结'.repeat(1500), { deliveryMode: 'file' })
     const callback = await callbackSession(host, seeded.ticketId)
     expect(callback.prompt).toContain('"gated_file":true')
     await finishCallback(host, callback.session, callback.eventId, 'silent')
@@ -355,7 +356,7 @@ describe('#61 result_delivery sanitization', () => {
     setRoleCore(host)
     const apiKey = ['sk', 'demo0123456789'].join('-')
     const text = '设备 `nas-2` 检查完成，令牌 `' + apiKey + '`。' + '结'.repeat(1200)
-    const seeded = seedReadyTicket(host, 'gated-sanitize', text)
+    const seeded = seedReadyTicket(host, 'gated-sanitize', text, { deliveryMode: 'file' })
     const callback = await callbackSession(host, seeded.ticketId)
     expect(callback.prompt).toContain('"gated_file":true')
     expect(callback.prompt).toContain('nas-2')
