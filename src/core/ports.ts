@@ -1,5 +1,5 @@
 /** Ports the core depends on. Sources, policies, assessors, executors, and channels are project-specific. */
-import type { Assignment, ChannelRef, Decision, DecisionKind, ExecutionRef, Mandate, MandateBasis, ReportState, Strength, Thread, Ticket, TicketEndBy, TicketOutcome, Trigger }
+import type { Assignment, ChannelRef, Decision, DecisionKind, ExecutionRef, Mandate, MandateBasis, ReportState, Strength, Thread, Ticket, TicketDeliveryMode, TicketEndBy, TicketOutcome, Trigger }
   from './model.ts'
 import type { Reason } from './reasons.ts'
 
@@ -43,6 +43,11 @@ export type AssessmentOutcome =
   /** An accept: `rules` the assessment matched, `name` the ticket's requested short name, and `note` a routing note for its worker. */
   | { kind: 'accept'; title: string; scope: string; reason: string | Reason; rules?: string[]; audit?: Record<string, unknown>;
     name?: string; note?: string; project?: string;
+    /**
+     * D3 (#58): how the ticket's result is delivered. Absent means `'chat'`; only `'file'` when the user explicitly
+     * asked for a report, an exported document or a sent file.
+     */
+    deliveryMode?: TicketDeliveryMode;
     /**
      * R3 §3.1: the Router's trusted execution mode for the first Assignment. Absent defaults to `delegated` (the
      * classic Worker launch); the QQ Router fixes `direct` for its accepted short tasks — the deciding model cannot

@@ -58,6 +58,9 @@ export class Tickets extends EnginePart {
     // snapshotted immutably; the ArtifactPort later narrows them with the current settings but never widens them.
     const limits = this.options.deliveryLimits?.()
     if (limits !== undefined) ticket.deliveryConstraints = { ...limits }
+    // D3 (#58): persist the accept's delivery mode. Absent means `'chat'`; recording it explicitly keeps chat delivery,
+    // silent sealing and file approval on one trusted value, while historical tickets default through `ticketDeliveryMode`.
+    ticket.deliveryMode = outcome.deliveryMode ?? 'chat'
     for (const triggerId of triggerIds) {
       const channel = this.repo.triggers.get(triggerId)?.channel
       if (channel && !ticket.channels.some(item => sameChannel(item, channel))) ticket.channels.push(channel)
