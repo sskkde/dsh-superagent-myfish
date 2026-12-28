@@ -16,7 +16,7 @@ import { dirname, join } from 'node:path'
 import { lockSync } from 'proper-lockfile'
 import {
     executionRefOf, executionMatches, Engine, key, liveTicket, runningAssignment, latestAssignment, latestReport, reasonText, threadKey, DIRECT_MAX_DISPATCHES, DIRECT_MAX_TOOL_MS,
-    type ChannelRef, type DialogueRoleDeliveryBinding, type EngineForSettings, type OutboundMessage, type ReceiveResult, type RoutePlan, type Ticket, type Trigger, UserError
+    type ChannelRef, type DialogueRoleDeliveryBinding, type EngineForSettings, type OutboundMessage, type ReceiveResult, type RoutePlan, type Ticket, type Trigger, type TriggerDisposition, UserError
 } from '../core/index.ts'
 import { allowedSender, policyVersion, ProjectNameSchema, settingsPolicy, type DialogueConfig, type JevSettings, type RoleModel } from '../policy.ts'
 import { SourceRegistry } from '../sources/registry.ts'
@@ -73,6 +73,7 @@ import {
     type OnboardingSessionRecord, type OnboardingStep, type OwnerActorContext,
 } from '../router/onboarding.ts'
 import { Store } from './store.ts'
+import { sanitizeOpenVikingSummary, sanitizeProgressText, sanitizeResultDeliveryText } from './redaction.ts'
 import { evalsHealth } from './views/overview.ts'
 import { TextCache } from './cache.ts'
 import { Effects } from './effects.ts'
@@ -620,21 +621,6 @@ function messageText(content: unknown): string {
         && typeof (block as { text?: unknown }).text === 'string' ? [(block as { text: string }).text] : []).join('\n')
 }
 
-function sanitizeOpenVikingSummary(text: string): string {
-    return text
-        .replace(/\/vol1\/[^\s"'`<>)\]}]*/gu, '[redacted-path]')
-        .replace(/\b(api[_-]?key|token|secret|password|authorization)\b\s*[:=]\s*["']?[^\s"',;)]+/giu, '$1=[redacted]')
-        .replace(/\bBearer\s+[A-Za-z0-9._~+/=-]+/giu, 'Bearer [redacted]')
-        .replace(/\bsk-[A-Za-z0-9_-]{8,}\b/gu, '[redacted]')
-        .replace(/\s+/g, ' ')
-        .trim()
-}
-function sanitizeProgressText(text: string, max: number): string {
-    return sanitizeOpenVikingSummary(text
-        .replace(/`[^`]*`/gu, '[command]')
-        .replace(/(^|\s)\/[A-Za-z0-9._~/-]+/gu, '$1[path]'))
-        .slice(0, max)
-}
 const BRAIN_PROGRESS_FALLBACK = '任务状态有更新，请以任务记录中的最新状态为准。'
 const BRAIN_PROJECT_MISSING_FALLBACK = '这个本地任务没有派发：当前没有可用的已登记本地项目，请先在管理面板登记项目名和绝对目录后重试。'
 /** #48 D10: fixed, de-identified failure notice when a Worker task fails (the owner-private wording names the category). */
@@ -5273,8 +5259,37 @@ export class Runtime extends Service implements SourceHost {
         return Array.isArray(records) ? records.filter(record => record !== null && typeof record === 'object'
             && typeof record.triggerId === 'string' && typeof record.at === 'string' && Number.isSafeInteger(record.attempts)) : []
     }
-    private persistPendingTrigger(logicalSessionId: string, trigger: Trigger): void {
+    /** A handback stays open while the ticket that returned the trigger still exists and has not ended. */
+    private hasUnresolvedHandback(disposition: TriggerDisposition): boolean {
+        const handbacks = disposition.handbacks
+        if (handbacks === undefined || handbacks.length === 0) return false
+        return handbacks.some(item => {
+            const ticket = this.store.tickets.get(item.ticketId)
+            return ticket !== undefined && ticket.ended === undefined
+        })
+    }
+    /**
+     * Whether a stored Decision already settled the trigger: an explicit `requeue` and an unresolved worker `handback`
+     * keep it open, while the decision paths that never write `decisionId` are removed synchronously by
+     * `removePendingTrigger` and so keep their existing handling.
+     */
+    private isSettledDecision(triggerId: string): boolean {
+        const disposition = this.store.triggers.disposition(triggerId)
+        if (disposition?.decisionId === undefined || disposition.requeued === true) return false
+        return !this.hasUnresolvedHandback(disposition)
+    }
+    /** Drop stale pending records for already-settled triggers; delete the key once nothing remains. */
+    private pruneSettledPendingTriggers(logicalSessionId: string): PendingTriggerRecord[] {
         const records = this.pendingTriggerRecords(logicalSessionId)
+        const kept = records.filter(record => !this.isSettledDecision(record.triggerId))
+        if (kept.length === records.length) return records
+        if (kept.length === 0) this.store.delete(KV.router.pendingTriggers(logicalSessionId))
+        else this.store.set(KV.router.pendingTriggers(logicalSessionId), kept)
+        return kept
+    }
+    private persistPendingTrigger(logicalSessionId: string, trigger: Trigger): void {
+        const records = this.pruneSettledPendingTriggers(logicalSessionId)
+        if (this.isSettledDecision(trigger.id)) return
         const existing = records.find(record => record.triggerId === trigger.id)
         if (existing !== undefined) return
         this.store.set(KV.router.pendingTriggers(logicalSessionId), [...records, {
@@ -5329,7 +5344,10 @@ export class Runtime extends Service implements SourceHost {
         for (const key of this.store.keys(KV.router.pendingTriggers.prefix)) {
             const logicalSessionId = key.slice(KV.router.pendingTriggers.prefix.length)
             if (logicalSessionId === '') continue
-            try { this.enqueuePendingBrain(logicalSessionId) } catch (error) {
+            try {
+                this.pruneSettledPendingTriggers(logicalSessionId)
+                this.enqueuePendingBrain(logicalSessionId)
+            } catch (error) {
                 this.traceRouter('brain-pending-recovery-failed', { logicalSessionId, error: taskErrorCode(error) })
             }
         }
@@ -5346,7 +5364,7 @@ export class Runtime extends Service implements SourceHost {
     }
     private enqueuePendingBrain(logicalSessionId: string): void {
         if (this.closing()) return
-        const records = this.pendingTriggerRecords(logicalSessionId)
+        const records = this.pruneSettledPendingTriggers(logicalSessionId)
         const now = Date.now()
         const future = records.map(record => Date.parse(record.nextRetryAt ?? '')).filter(time => Number.isFinite(time) && time > now)
         if (future.length > 0) this.schedulePendingRetry(logicalSessionId, Math.min(...future))
@@ -5741,7 +5759,8 @@ export class Runtime extends Service implements SourceHost {
         this.traceRouter('brain-turn-start', { logicalSessionId: job.logicalSessionId, triggerIds: job.triggers.map(trigger => trigger.id) })
         this.admission.assert(job.scope)
         this.assertSourcesCurrent(job.logicalSessionId, job.generation)
-        for (const trigger of job.triggers) this.persistPendingTrigger(job.logicalSessionId, trigger)
+        // #57 D1: a Worker callback turn reports on an already-decided origin; it must never re-write the pending queue.
+        if (job.callback === undefined) for (const trigger of job.triggers) this.persistPendingTrigger(job.logicalSessionId, trigger)
         // #46 D3: a changed Brain model signature rotates the generation before this turn opens, so the new turn
         // runs on the new model with a lightweight cross-generation handoff seed (a first observation only records it).
         const modelRotated = this.rotateRoleModelIfChanged(job.logicalSessionId, 'brain', 'brain')
@@ -5758,9 +5777,10 @@ export class Runtime extends Service implements SourceHost {
         this.traceRouter('brain-open-start', { logicalSessionId: job.logicalSessionId, generation: job.generation })
         const now = new Date().toISOString()
         const callbackChannel = callback?.channel ?? job.trigger.channel
+        const callbackAudience: 'private' | 'group' = callbackChannel?.address?.kind === 'private' ? 'private' : 'group'
         const handle = await this.roleSessions.open({
             logicalSessionId: job.logicalSessionId, role: 'brain', purpose: 'decision', ...(callback === undefined ? {} : { turn: 'progress' as const }),
-            generation: job.generation, audience: callbackChannel?.address?.kind === 'private' ? 'private' : 'group',
+            generation: job.generation, audience: callbackAudience,
             groupId: callbackChannel?.address?.kind === 'group' ? callbackChannel.thread : null, at: now,
         })
         this.traceRouter('brain-open-done', { logicalSessionId: job.logicalSessionId, agentSessionId: handle.agentSessionId })
@@ -5804,7 +5824,7 @@ export class Runtime extends Service implements SourceHost {
             event_id: callback.eventId, ticket_id: callback.ticketId, assignment_id: callback.assignmentId,
             state: callback.state, summary: callback.summary, next_action: callback.nextAction, document_kind: callback.documentKind,
             ...(callback.failureCategory === undefined ? {} : { failure_category: callback.failureCategory }),
-            ...(callback.resultDeliveryText === undefined ? {} : { result_delivery: true, result_text: sanitizeProgressText(callback.resultDeliveryText, 1000) }),
+            ...(callback.resultDeliveryText === undefined ? {} : { result_delivery: true, result_text: sanitizeResultDeliveryText(callback.resultDeliveryText, 1000, { audience: callbackAudience }) }),
             ...(callback.gatedFile === true ? { gated_file: true } : {}),
         }
         const prompt = callback === undefined
@@ -7217,11 +7237,12 @@ export class Runtime extends Service implements SourceHost {
                 return
             }
             this.store.set(notifyKey, { schema_version: 1, at: new Date().toISOString(), kind: 'notify', receipt_id: receiptId })
-            const safeText = sanitizeProgressText(text, 1000)
+            const safeText = sanitizeResultDeliveryText(text, 1000, { audience })
+            const safeTitle = callback.title === undefined ? undefined : sanitizeResultDeliveryText(callback.title, 120, { audience })
             const payload = {
                 kind: 'result_delivery', ticket_id: callback.ticketId,
                 result_text: safeText,
-                ...(callback.title === undefined ? {} : { title: sanitizeProgressText(callback.title, 120) }),
+                ...(safeTitle === undefined ? {} : { title: safeTitle }),
             }
             const prompt = `${RESULT_DELIVERY_INSTRUCTION}${audience === 'group' ? '群聊结果限制 1–2 条短气泡。' : '私聊结果限制 1–3 条短气泡。'} 可以保留关键数据与来源链接。\n${JSON.stringify(payload)}`
             // R1 §7.2: a ticket-bound Outbox intent must cite its trusted Assignment ref; the Outbox refuses a
@@ -7237,7 +7258,7 @@ export class Runtime extends Service implements SourceHost {
                 // (never a generic "could not reply" line that would drop the result the user asked for).
                 fallbackText: safeText,
                 resultDelivery: { ticketId: callback.ticketId, text: safeText, audience,
-                    ...(callback.title === undefined ? {} : { title: callback.title }) },
+                    ...(safeTitle === undefined ? {} : { title: safeTitle }) },
             }
             this.roleScopes.set(logical, job.scope)
             this.schedule(`dialogue:${logical}`, async () => {
@@ -7258,7 +7279,7 @@ export class Runtime extends Service implements SourceHost {
         const eventId = `file-gated:${ticket.id}:${String(assignment?.report?.revision ?? assignment?.report?.at ?? '')}`
         const key = KV.router.brainWake(eventId)
         if (this.store.get(key) !== undefined) return
-        const summary = sanitizeProgressText(deliveryText, 300)
+        const summary = sanitizeResultDeliveryText(deliveryText, 300, { audience })
         const callback: BrainCallback = {
             eventId, ticketId: ticket.id, ...(assignment === undefined ? {} : { assignmentId: assignment.id }), state: 'gated',
             summary: summary !== '' ? summary : '完整文档或附件已封存在控制台。', channel, gatedFile: true, title: ticket.title,
