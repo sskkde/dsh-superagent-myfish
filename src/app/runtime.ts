@@ -546,6 +546,8 @@ interface DialogueJob {
     /** Where the message is sent; an acknowledged group task's acknowledgement goes to the owner's private channel. */
     readonly channel?: ChannelRef
     readonly ticketId?: string
+    /** #79 T04/D4: the same-audience human ticket whose first Dialogue user message binds its origin's inbound capture. */
+    readonly captureOriginTicketId?: string
     readonly execution?: { ticketId: string; assignmentId: string; ownerEpoch: number }
     /** B04: only a genuine mouth failure uses this fixed desensitized text; the composed output always wins. */
     readonly fallbackText?: string
@@ -2392,6 +2394,30 @@ export class Runtime extends Service implements SourceHost {
         const currentKey = `${CAPTURE_INBOUND_PREFIX}${messageId}`
         return this.store.keys(CAPTURE_INBOUND_PREFIX).some(key => {
             if (key === currentKey) return false
+            const row = this.store.get<InboundCaptureRow>(key)
+            return row?.schema_version === 1 && row.inbound_id === inboundId
+        })
+    }
+
+    /**
+     * #79 T04/D4: the origin and the replying channel are the same audience only for a private self-ticket or a
+     * same-group reply. A group-origin ticket whose verified `taskChannel` is the owner's private chat is
+     * cross-audience: its group words must never enter the private Dialogue history or private inbound capture.
+     */
+    private sameAudienceTicketReply(origin: Trigger | undefined, ticket: Ticket | undefined, channel: ChannelRef | undefined): boolean {
+        if (origin === undefined || ticket === undefined || channel === undefined) return false
+        if (ticket.taskChannel !== undefined) return false
+        const originChannel = origin.channel
+        if (originChannel === undefined) return false
+        const kind = originChannel.address.kind
+        if (kind === 'private') return channel.address.kind === 'private' && channel.thread === originChannel.thread
+        if (kind === 'group') return channel.address.kind === 'group' && channel.thread === originChannel.thread
+        return false
+    }
+
+    /** #79 T04/D4: whether one origin already owns any durable inbound capture binding (at most one is ever bound). */
+    private inboundCaptureBound(inboundId: string): boolean {
+        return this.store.keys(CAPTURE_INBOUND_PREFIX).some(key => {
             const row = this.store.get<InboundCaptureRow>(key)
             return row?.schema_version === 1 && row.inbound_id === inboundId
         })
@@ -4871,6 +4897,17 @@ export class Runtime extends Service implements SourceHost {
         job.decisionKind = effectiveKind
         if (ticketId !== undefined) job.ticketId = ticketId
         this.removePendingTrigger(job.logicalSessionId, trigger.id)
+        if (ticketId !== undefined && trigger.human === true && (effectiveKind === 'accept' || effectiveKind === 'attach')) {
+            // #79 T04/D4: the accepted/attached person's own words belong to the same-audience Dialogue history,
+            // independently of a <10s fast task (no ack turn) and of Dialogue generation rotation.
+            const ticket = this.store.tickets.get(ticketId)
+            const channel = trigger.channel
+            if (ticket !== undefined && channel !== undefined && this.sameAudienceTicketReply(trigger, ticket, channel)) {
+                this.recordRoleHistory(`dialogue:${channel.address.kind}:${channel.thread}`, {
+                    id: trigger.id, at: trigger.at, kind: 'user', text: trigger.text,
+                })
+            }
+        }
         if (ticketId !== undefined) {
             const consumer = `ticket:${ticketId}`
             try { this.rememberSourceConsumer(trigger.id, consumer) } catch (error) {
@@ -5663,7 +5700,7 @@ export class Runtime extends Service implements SourceHost {
      */
     private async observeOwnerDiary(job: DialogueJob, inboundMessageId: string | null): Promise<void> {
         try {
-            if (inboundMessageId === null || job.captureInbound !== true || job.kind !== 'reply') return
+            if (inboundMessageId === null || job.captureInbound !== true || job.kind !== 'reply' || job.resultDelivery !== undefined) return
             if (job.audience !== 'private' || job.trigger.human !== true || job.trigger.meta?.control === true) return
             const owner = this.managementOwnerId()
             if (owner === '' || job.trigger.actor.id !== owner) return
@@ -6333,7 +6370,7 @@ export class Runtime extends Service implements SourceHost {
             const dialogueJob: DialogueJob = {
                 trigger: job.trigger, logicalSessionId: logical, scope: job.scope, audience,
                 generation: this.sessionGeneration(logical), prompt, receiptId, kind: 'notice',
-                channel: callback.channel, fallbackText,
+                channel: callback.channel, fallbackText, captureOriginTicketId: callback.ticketId,
             }
             this.roleScopes.set(logical, job.scope)
             this.schedule(`dialogue:${logical}`, async () => {
@@ -7065,6 +7102,8 @@ export class Runtime extends Service implements SourceHost {
         if (inbound && job.captureInbound === true) {
             this.recordInboundCapture(message.id, job.trigger, job.audience)
             inboundRef.id = message.id
+        } else if (inbound) {
+            this.bindTicketDialogueInbound(job, message.id)
         }
         const watchdog = this.armIdleWatchdog('dialogue', job, agent)
         try {
@@ -7072,6 +7111,30 @@ export class Runtime extends Service implements SourceHost {
             await agent.whenIdle()
         } finally { clearTimeout(watchdog) }
         return assistantMessageSince(agent, from)
+    }
+    /**
+     * #79 T04/D4: the first Dialogue user message of a same-audience human ticket (delayed ack, fast-path
+     * result_delivery or a same-audience task notice) becomes that origin's canonical inbound binding exactly once.
+     * Cross-audience `taskChannel` tickets are skipped, and this never uses `captureInbound`, so owner-diary
+     * observation stays limited to plain `reply` chat turns.
+     */
+    private bindTicketDialogueInbound(job: DialogueJob, messageId: string): void {
+        try {
+            const ticketId = job.captureOriginTicketId ?? job.ticketId
+            if (ticketId === undefined) return
+            const ticket = this.store.tickets.get(ticketId)
+            if (ticket === undefined) return
+            const origin = this.store.triggers.get(ticket.origin.triggerId)
+            if (origin === undefined || origin.human !== true) return
+            const channel = job.channel ?? origin.channel
+            if (!this.sameAudienceTicketReply(origin, ticket, channel)) return
+            const audience = origin.channel?.address.kind
+            if (audience !== 'group' && audience !== 'private') return
+            if (this.inboundCaptureBound(origin.id)) return
+            this.recordInboundCapture(messageId, origin, audience)
+        } catch (error) {
+            this.traceRouter('ticket-inbound-capture-failed', { triggerId: job.trigger.id, error: taskErrorCode(error) })
+        }
     }
     /** D9 one-click fallback: the legacy single-text Dialogue path, byte-for-byte behavior when `toolLoopEnabled === false`. */
     private async dialogueLegacyTurn(
@@ -7644,7 +7707,7 @@ export class Runtime extends Service implements SourceHost {
             scope: ticket.taskChannel === undefined ? this.roleScope(origin) : `qq:private:${channel.thread}`,
             audience: channel.address.kind === 'private' ? 'private' : 'group',
             prompt: this.ticketAckPrompt(ticket, origin),
-            receiptId, kind: 'acknowledgement', ticketId: ticket.id, channel,
+            receiptId, kind: 'acknowledgement', ticketId: ticket.id, captureOriginTicketId: ticket.id, channel,
             ...(assignment === undefined ? {} : { execution: { ticketId: ticket.id, assignmentId: assignment.id, ownerEpoch: ticket.assignments.length } })
         }
         this.roleScopes.set(job.logicalSessionId, job.scope)
@@ -7683,6 +7746,7 @@ export class Runtime extends Service implements SourceHost {
                 logicalSessionId: logical, scope: `qq:${audience}:${message.channel.thread}`, audience, generation: this.sessionGeneration(logical),
                 prompt: `用一句自然的日常口语（跟对方说同一种语言）把下面这件事的状态告诉对方，就像顺手说一声那样。${DIALOGUE_NOTICE_CONSTRAINTS}不要编造链接。\n${JSON.stringify(notice)}`,
                 receiptId: message.id, kind: 'notice', fallbackText: message.text, channel: message.channel, ticketId,
+                captureOriginTicketId: ticketId,
                 ...(message.execution === undefined ? {} : { execution: message.execution })
             }
             this.roleScopes.set(logical, job.scope)
@@ -8150,7 +8214,7 @@ export class Runtime extends Service implements SourceHost {
             const dialogueJob: DialogueJob = {
                 trigger: job.trigger, logicalSessionId: logical, scope: job.scope, audience,
                 generation: this.sessionGeneration(logical), prompt, receiptId, kind: 'reply',
-                channel: callback.channel,
+                channel: callback.channel, captureOriginTicketId: callback.ticketId,
                 ...(execution === undefined ? {} : { ticketId: callback.ticketId, execution }),
                 // D7: if the Dialogue turn fails or ends empty, the fallback bubble is the faithful result text itself
                 // (never a generic "could not reply" line that would drop the result the user asked for).
@@ -8231,7 +8295,8 @@ export class Runtime extends Service implements SourceHost {
             const prompt = `${BRAIN_DELIVERY_FAILED_FALLBACK} 请用一条自然的短句把它告诉主人（脱敏原因代码：${reason}）。不要输出原始错误、路径或密钥。`
             const dialogueJob: DialogueJob = {
                 trigger: origin, logicalSessionId: logical, scope: this.roleScope({ ...origin, channel }), audience,
-                generation: this.sessionGeneration(logical), prompt, receiptId, kind: 'notice', channel, fallbackText: BRAIN_DELIVERY_FAILED_FALLBACK,
+                generation: this.sessionGeneration(logical), prompt, receiptId, kind: 'notice', channel,
+                fallbackText: BRAIN_DELIVERY_FAILED_FALLBACK, captureOriginTicketId: ticket.id,
             }
             this.roleScopes.set(logical, dialogueJob.scope)
             this.schedule(`dialogue:${logical}`, async () => {
@@ -8368,7 +8433,7 @@ export class Runtime extends Service implements SourceHost {
             generation: this.sessionGeneration(logical),
             prompt: `用一句自然的日常口语（跟对方说同一种语言）把下面这份通知告诉对方，就像顺手说一声那样。${DIALOGUE_NOTICE_CONSTRAINTS}不要编造结论；文件名可以自然带过。\n${JSON.stringify(notice)}`,
             receiptId: key('artifact-notice', intentId), kind: 'notice', fallbackText: '任务文档已生成，文件将单独发送。',
-            ticketId: ticket.id, channel,
+            ticketId: ticket.id, captureOriginTicketId: ticket.id, channel,
             ...((() => {
                 const assignment = runningAssignment(ticket) ?? latestAssignment(ticket)
                 return assignment === undefined ? {} : { execution: { ticketId: ticket.id, assignmentId: assignment.id, ownerEpoch: ticket.assignments.length } }
