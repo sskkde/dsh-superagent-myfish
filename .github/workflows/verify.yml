@@ -181,7 +181,11 @@ jobs:
             tests/runtime-chat-delivery-and-summary.spec.ts \
             tests/runtime-brain-memory-tools.spec.ts \
             tests/dialogue-session-unification.spec.ts \
-            tests/dialogue-natural-ack.spec.ts
+            tests/dialogue-natural-ack.spec.ts \
+            tests/worker-report-conclude-turn.spec.ts \
+            tests/myfish-suppress-legacy-orchestrator.spec.ts \
+            tests/failed-ticket-startup-reconcile.spec.ts \
+            tests/accepted-inbound-dialogue-capture.spec.ts
 
       - name: Build
         run: pnpm build
