@@ -143,13 +143,13 @@ export function executorTools(host: ExecutorToolsHost, ticket: Ticket, execution
                 }).strict()).max(64).optional()
                     .describe('Machine-enforced form of the same effects: a later owner matching this call is refused; verify, never redo.'),
             }).strict(),
-            execute: async (args, signal) => {
+            execute: async (args, signal, exec) => {
                 if (execution === undefined) throw new Error('This worker session has no trusted ExecutionRef; reporting is unavailable')
                 const current = host.store.tickets.get(ticketId)
                 if (!current || !liveTicket(current)) throw new Error('Ticket ended (PR was closed or work finished); do not resume it')
                 const pull = args.pr_number != null ? await readPull(host.github, args.pr_number, signal) : undefined
                 // Claim the PR, record the report, and queue the relay atomically so a rejected PR claim or invalid report leaves no partial state, and a recorded report always reaches the main Session.
-                return host.store.atomic(() => {
+                const result = host.store.atomic(() => {
                     const refused = pull && claimPull(host.github, ticketId, pull)
                     if (refused) throw new Error(refused)
                     const report = {
@@ -172,6 +172,12 @@ export function executorTools(host: ExecutorToolsHost, ticket: Ticket, execution
                     const notification = relay ? 'orchestrator' : 'internal_only'
                     return { reported: true, notification, ...(updated.attention ? { attention: updated.attention } : {}) }
                 })
+                // D1 (#77): a handoff or terminal report ends the Worker turn immediately. Progress, and every rejected
+                // report that threw above (validation, PR claim, ended ticket, transaction rollback), leave the turn running.
+                if (args.state !== 'progress') {
+                    try { exec?.concludeTurn?.() } catch { /* a concluded turn must not throw from plumbing */ }
+                }
+                return result
             },
         }),
     ]

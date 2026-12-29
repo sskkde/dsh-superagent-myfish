@@ -421,7 +421,8 @@ export class Sessions {
             const refusal = this.host.bindingRefusal?.(ticketId, name, digestOf(parsed))
             if (refusal !== undefined) throw new Error(refusal)
           }
-          return execute(parsed, execution.signal)
+          // Pass the DSH execution context through so a tool can conclude the turn itself; older hosts may lack concludeTurn.
+          return execute(parsed, execution.signal, execution)
         } }))
     }
   }
