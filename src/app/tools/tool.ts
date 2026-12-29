@@ -7,7 +7,11 @@ export interface Tool<S extends z.ZodType = z.ZodType> {
   name: string
   description: string
   schema: S
-  execute: (args: z.infer<S>, signal: AbortSignal) => Promise<unknown>
+  /**
+   * `exec` is the host's optional execution context: DSH's `concludeTurn` marks a successful result as terminal for the
+   * current turn. A tool that still accepts only `(args, signal)` remains assignable.
+   */
+  execute: (args: z.infer<S>, signal: AbortSignal, exec?: { concludeTurn?: () => void }) => Promise<unknown>
 }
 export type RegisterTool = <S extends z.ZodType>(name: string, description: string, schema: S, execute: Tool<S>['execute']) => void
 export const tool = <S extends z.ZodType>(definition: Tool<S>): Tool => definition as unknown as Tool
