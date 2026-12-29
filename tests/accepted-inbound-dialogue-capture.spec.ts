@@ -255,11 +255,14 @@ describe('same-audience accepted ticket capture (#79 T04/D4)', () => {
     const { host } = await makeHost()
     const original = '换代之后也要记得我的原话'
     const trigger = privateTrigger('rotate-1', original)
-    await acceptThroughBrain(host, trigger, original)
+    // Mark the Dialogue role cold BEFORE accepting: ackEmojiEnabled=false schedules the ack Dialogue turn as a
+    // microtask inside acceptThroughBrain, and its rotateColdRole runs as soon as that turn starts. Writing the old
+    // activity after accept would race the already-rotated (or about-to-rotate) turn and miss the rotation.
     host.runtime.store.set(KV.router.roleActivity(LOGICAL_PRIVATE), {
       lastActivityAt: new Date(Date.now() - 9 * 60 * 60_000).toISOString(),
     })
     const before = host.runtime.sessionGenerationOf(LOGICAL_PRIVATE)
+    await acceptThroughBrain(host, trigger, original)
     await driveDialogue(host, `ack:${trigger.id}`)
     expect(host.runtime.sessionGenerationOf(LOGICAL_PRIVATE)).toBe(before + 1)
     const seeded = deliveries(host).find(call => call.text.includes('Recent conversation handoff seed'))

@@ -1388,7 +1388,10 @@ export class Runtime extends Service implements SourceHost {
             this.assessor = new MasterAssessor({
                 get engine() { return runtime.engine }, commands, get deployment() { return setup.deployment }, effects,
                 settings: () => store.settings(), paused: () => this.paused(), threadContext: trigger => sources.threadContext(trigger),
-                deliver: (id, text) => sessions.prompt(masterId, id, text, 'steer'), candidateCard: candidate => candidateCard(links, candidate)
+                // #82: in MyFish Router takeover (local deployment) the legacy main Session is suppressed, including
+                // leftover assessment candidate cards, so this last direct-prompt path must not wake it either.
+                deliver: (id, text) => local() ? Promise.resolve() : sessions.prompt(masterId, id, text, 'steer'),
+                candidateCard: candidate => candidateCard(links, candidate)
             })
             const fileGate = createMyFishFileGate(store, {
                 ownerId: () => runtime.managementOwnerId(), policy: () => runtime.channelPolicySource?.(),
