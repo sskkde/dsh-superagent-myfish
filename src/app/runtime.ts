@@ -3115,6 +3115,8 @@ export class Runtime extends Service implements SourceHost {
         for (const id of this.settings.syncable()) await this.settings.sync(id).catch(() => { /* sync() records its failure in health. */ })
         // If stop() was called while awaiting setup, session creation, or policy sync, do not start background loops.
         if (this.closing()) return
+        // #78 T03 (D3): end historical local delegated failed zombies before recovery or background dispatch touches them.
+        this.reconcileStaleFailedLocalTickets()
         this.executor.resume()
         this.recoverPendingBrain()
         this.passes.start()
@@ -5616,9 +5618,11 @@ export class Runtime extends Service implements SourceHost {
     private attachTargetFor(trigger: Trigger): string | undefined {
         const channel = trigger.channel
         if (channel === undefined) return undefined
-        const matches = this.store.tickets.active().filter(ticket => ticket.channels.some(item =>
-            item.source === channel.source && item.thread === channel.thread
-            && item.address.kind === channel.address.kind && item.address.conversation_id === channel.address.conversation_id))
+        // #78 T03 (D3): an abnormal/failed latest report must never become a follow-up attach candidate.
+        const matches = this.store.tickets.active().filter(ticket => ticket.assignments.at(-1)?.report?.state !== 'failed'
+            && ticket.channels.some(item =>
+                item.source === channel.source && item.thread === channel.thread
+                && item.address.kind === channel.address.kind && item.address.conversation_id === channel.address.conversation_id))
         if (matches.length === 0) return undefined
         // 2026-11-22 restore (P1-1): the private-chat guard verified by the 2026-11-21/22 real run. An ordinary owner
         // message on a QQ private channel (no explicit reply_to) is a NEW intent, not a follow-up to whatever ticket
@@ -5950,6 +5954,29 @@ export class Runtime extends Service implements SourceHost {
                 this.enqueuePendingBrain(logicalSessionId)
             } catch (error) {
                 this.traceRouter('brain-pending-recovery-failed', { logicalSessionId, error: taskErrorCode(error) })
+            }
+        }
+    }
+    /**
+     * #78 T03 (D3): before #47 D5, a local delegated Worker that reported `failed` could leave its ticket open forever
+     * (`person/failed` waiting state) and occupy later private-conversation routing. In local deployment mode only, end
+     * those historical zombies as the executor's `failed` outcome, like a new failed local report (D5): the failed end
+     * neither wakes Brain nor queues a stale user notice or status_only seal, and a repository ticket or direct owner
+     * keeps its old failure/retry semantics. Idempotent: ended tickets leave `open()`, so a repeated start does nothing.
+     */
+    private reconcileStaleFailedLocalTickets(): void {
+        if (!this.setup.configured() || this.setup.deployment.mode !== 'local') return
+        for (const ticket of this.store.tickets.open()) {
+            if (ticket.ended !== undefined || ticket.execution?.backend !== 'local') continue
+            const latest = ticket.assignments.at(-1)
+            if (latest === undefined || (latest.mode ?? 'delegated') !== 'delegated' || latest.report?.state !== 'failed') continue
+            try {
+                this.engine.endTicketByExecutor(ticket.id, 'failed', 'staleLocalWorkerFailure')
+                this.traceRouter('stale-failed-ticket-reconciled', {
+                    ticketId: ticket.id, assignmentId: latest.id, backend: 'local', outcome: 'failed',
+                })
+            } catch (error) {
+                this.traceRouter('stale-failed-ticket-reconcile-failed', { ticketId: ticket.id, code: taskErrorCode(error) })
             }
         }
     }
