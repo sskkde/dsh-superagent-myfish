@@ -1342,6 +1342,8 @@ export class Runtime extends Service implements SourceHost {
                 context: ctx, store, prompts, effects, health: board.claim('models'), masterId,
                 lifetime: this.lifetime,
                 closing: () => this.closing(), environment,
+                // #82: the MyFish Router owns the local deployment; never wake or inject the legacy orchestrator Session.
+                suppressLegacyMainSession: () => local(),
                 tools: (agent, ticket, execution) => ticket ? executorTools(this.toolHost, ticket, execution) : mainTools(this.toolHost, agent),
                 get approvalChannel() { return runtime.toolApprovals },
                 tierFor: ticketId => this.tierFor(ticketId),
