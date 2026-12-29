@@ -7,7 +7,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { existsSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
-import { executionRefOf, type Trigger } from '../src/core/index.ts'
+import { executionRefOf, key, type Trigger } from '../src/core/index.ts'
 import { AdmissionBarrier } from '../src/router/admission.ts'
 import { Approvals } from '../src/router/approval.ts'
 import { RoleQueues } from '../src/router/role-queues.ts'
@@ -421,13 +421,20 @@ describe('R2 product Runtime composition', () => {
     await h.runtime.idle()
     // The ticket ended through its PR; the terminal status goes through the Dialogue role, never a direct send.
     expect(h.runtime.store.tickets.get(ticket.id)!.ended).toBeDefined()
-    await until(() => [...h.deliveries.mock.calls].some(([call]) => String(call.text).includes('task status notice') || String(call.text).includes('task_terminal')))
-    const role = roleSessions().at(-1)!
+    await until(() => [...h.deliveries.mock.calls].some(([call]) => String(call.text).includes('"noticeKind":"terminal"')))
+    const terminalCall = h.deliveries.mock.calls.find(([call]) => String(call.text).includes('"noticeKind":"terminal"'))!
+    const role = terminalCall[0].sessionId
+    // #71: the terminal notice reuses the same unified Dialogue session as the creation acknowledgement.
+    expect(role).toBe(ackRole)
+    const terminalAskIndex = h.deliveries.mock.calls.length
     endTurn(role)
-    await until(() => [...h.deliveries.mock.calls.filter(([call]) => call.sessionId === role)].length >= 2)
+    await until(() => [...h.deliveries.mock.calls].some(([call], index) => index >= terminalAskIndex
+      && call.sessionId === role && String(call.text).includes('Your previous answer was not acceptable')))
     endTurn(role)
-    const receiptId = `dialogue:pr-terminal-4321:qq:owner-1:${ticket.id}`
-    const receipt = [...h.runtime.store.receipts.waiting()].find(item => item.id.startsWith('pr-terminal') || item.id.includes('pr-terminal'))
+    const endedOutcome = h.runtime.store.tickets.get(ticket.id)!.ended!.outcome
+    const receiptId = key('pr-terminal', '4321', 'qq', JSON.stringify({ conversation_id: 'owner-1', kind: 'private' }), endedOutcome)
+    await until(() => h.runtime.store.receipts.get(receiptId) !== undefined)
+    const receipt = h.runtime.store.receipts.get(receiptId)!
     expect(receipt).toBeDefined()
     // The fallback (or composed) text carries no PR URL, number or body — and never reaches the group.
     expect(String(receipt!.text)).not.toContain('4321')
