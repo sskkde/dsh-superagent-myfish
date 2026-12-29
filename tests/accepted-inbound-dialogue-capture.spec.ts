@@ -167,7 +167,7 @@ async function acceptThroughBrain(host: Host, trigger: Trigger, text: string): P
   admitChannelReceive(host, trigger)
   const brain = await startBrain(host, trigger)
   const result = await runTool(host, brain, 'brain_decide', {
-    trigger_id: trigger.id, kind: 'accept', title: text.slice(0, 30), scope: text.slice(0, 60), worktree_name: 't04-capture',
+    trigger_id: trigger.id, kind: 'accept', title: text.slice(0, 30), scope: text.slice(0, 60), worktree_name: 'dialog-capture',
   })
   expect(result.decision).toBe('accept')
   if (typeof result.ticket !== 'string') throw new Error('brain_decide accept returned no ticket')
