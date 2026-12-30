@@ -219,7 +219,7 @@ const DIALOGUE_RUNTIME_DEFAULTS: DialogueConfig = {
     toolLoopEnabled: true, maxBubblesPrivate: 4, maxBubblesGroup: 2, maxBubbleChars: 500,
     debounceCoalesceMs: 1500, debounceMaxWaitMs: 5000, typingEnabled: true,
     typingDebounceExtendEnabled: true, typingExtendMs: 1500,
-    ackEmojiEnabled: true, ackDelayMs: 10_000,
+    ackEmojiEnabled: false, ackDelayMs: 0,
 }
 
 /** Parse the Router's own conversation scope (`qq:<group|private>:<thread>`); anything else is not a revocable scope. */
@@ -671,16 +671,20 @@ export function resolveDialogueReaction(value: unknown): { emoji: ReactEmoji; em
 }
 
 /** D1: every tool-loop Dialogue turn carries the same closed expression protocol (notices are stricter). */
-function dialogueToolProtocol(dialogue: DialogueConfig, notice: boolean, resultDelivery = false): string {
+function dialogueToolProtocol(dialogue: DialogueConfig, notice: boolean, resultDelivery = false, group = false): string {
     if (notice) {
         return '\n本轮是任务通知：必须使用 send_bubble 工具发送恰好 1 条完整短句；禁止 finish_turn({mode:"silent"})；不要直接输出裸文本。'
     }
     if (resultDelivery) {
         const maxPrivate = Math.min(3, dialogue.maxBubblesPrivate)
         const maxGroup = Math.min(2, dialogue.maxBubblesGroup)
-        return `\n本轮是任务结果交付：请用 send_bubble({text, pause_ms?}) 分条自然口语化转述给定结果（私聊 1–${maxPrivate} 条、群聊 1–${maxGroup} 条，每条不超过 ${dialogue.maxBubbleChars} 字）；忠实转述要点、关键数据和来源链接，不编造事实或链接。结束时调用 finish_turn({mode:'done'})。不要直接输出裸文本。`
+        return `\n本轮是任务结果交付：请用 send_bubble({text}) 分条自然口语化转述给定结果（私聊 1–${maxPrivate} 条、群聊 1–${maxGroup} 条，每条不超过 ${dialogue.maxBubbleChars} 字）；忠实转述要点、关键数据和来源链接，不编造事实或链接。结束时调用 finish_turn({mode:'done'})。不要直接输出裸文本。`
     }
-    return `\n本轮必须使用工具表达：用 send_bubble({text, pause_ms?}) 分条回复（普通闲聊私聊最多 ${dialogue.maxBubblesPrivate} 条、群聊最多 ${dialogue.maxBubblesGroup} 条，每条不超过 ${dialogue.maxBubbleChars} 字）；可先 react_emoji 再 send_bubble，或 react_emoji + finish_turn({mode:'silent'}) 只贴表情；结束时调用 finish_turn({mode:'done'|'silent'})。不要直接输出裸文本。`
+    // #94 D3: `react_emoji` is a group-only expression; private chats always answer with natural text bubbles.
+    if (group) {
+        return `\n本轮必须使用工具表达：用 send_bubble({text}) 分条回复（普通闲聊私聊最多 ${dialogue.maxBubblesPrivate} 条、群聊最多 ${dialogue.maxBubblesGroup} 条，每条不超过 ${dialogue.maxBubbleChars} 字）；可先 react_emoji 再 send_bubble，或 react_emoji + finish_turn({mode:'silent'}) 只贴表情；结束时调用 finish_turn({mode:'done'|'silent'})。不要直接输出裸文本。`
+    }
+    return `\n本轮必须使用工具表达：用 send_bubble({text}) 分条回复（普通闲聊私聊最多 ${dialogue.maxBubblesPrivate} 条、群聊最多 ${dialogue.maxBubblesGroup} 条，每条不超过 ${dialogue.maxBubbleChars} 字）；直接使用 send_bubble 回复，结束时调用 finish_turn({mode:'done'})。不要直接输出裸文本。`
 }
 
 /** Invoke DSH's native `exec.concludeTurn()` when the host provides it (older harnesses and fixtures may not). */
@@ -1268,10 +1272,6 @@ export class Runtime extends Service implements SourceHost {
     private dialoguePending = new Map<string, Map<string, DialogueQueueInput>>()
     /** T05/D6: one wake-up timer per logical session for the debounced queue readiness instant. */
     private readonly dialogueDrainTimers = new Map<string, NodeJS.Timeout>()
-    /** #70 D4: in-memory delayed text acknowledgements per ticket; never persisted, cleared on shutdown. */
-    private readonly pendingAckTimers = new Map<string, ReturnType<typeof setTimeout>>()
-    /** #70 D4: alternate `ok` and `thumbs_up` between successive owner-private acknowledgements. */
-    private ackEmojiToggle = false
     /** T05/D3/D4/D5: live tool-turn state, barge-in controller and bridge ports (private chat typing + emoji reaction). */
     private readonly dialogueToolTurns = new Map<string, DialogueToolTurnState>()
     /** D9: last observed tool-loop mode per logical Dialogue session; a hot change fences the reused Session profile. */
@@ -1545,7 +1545,6 @@ export class Runtime extends Service implements SourceHost {
                     // E03: revoke the exact source id/revision/generation through the durable tombstone chain, and fence EVERY
                     // real consumer (other Sessions included) — not only the ticket's own conversation.
                     if (event.type === 'ticket.ended') {
-                        runtime.cancelPendingTicketAck(String(event.data.ticketId))
                         const id = `ticket:${event.data.ticketId}`
                         const roundAgent = runtime.taskSessions.get(event.data.ticketId)
                         runtime.taskSessions.delete(event.data.ticketId)
@@ -4659,10 +4658,9 @@ export class Runtime extends Service implements SourceHost {
             }) as never
         }
         register('send_bubble',
-            'Send one natural short chat bubble to the user. Call this once per bubble; parallel calls in one step are allowed up to the turn limit. The first bubble is sent immediately; later bubbles wait a natural typing pause. Use pause_ms only to tune that pause.',
+            'Send one natural short chat bubble to the user. Call this once per bubble; parallel calls in one step are allowed up to the turn limit. The first bubble is sent immediately; later bubbles wait a natural typing pause.',
             z.object({
                 text: z.string().trim().min(1).max(2000).describe('One short natural sentence for this bubble.'),
-                pause_ms: z.number().int().min(0).max(2800).optional().describe('Optional pause before this bubble, after the first, in milliseconds.'),
             }).strict(),
             (args, exec) => this.dialogueSendBubble(session, args, exec)) as never
         register('react_emoji',
@@ -6323,7 +6321,6 @@ export class Runtime extends Service implements SourceHost {
         fallbackTrace?: string): void {
         const callback = job.callback
         if (callback === undefined) return
-        this.cancelPendingTicketAck(callback.ticketId)
         const key = KV.router.brainNotify(callback.eventId)
         if (this.store.get(key) !== undefined) {
             this.traceRouter('brain-progress-duplicate', { logicalSessionId: job.logicalSessionId, eventId: callback.eventId })
@@ -7240,7 +7237,8 @@ export class Runtime extends Service implements SourceHost {
         const inboundRef: { id: string | null } = { id: null }
         try {
             const seed = rotated ? this.roleHandoffSeed(job.logicalSessionId, 'dialogue') : ''
-            let reply = await this.askDialogue(job, agent, `${job.prompt}${dialogueToolProtocol(dialogue, notice, resultDelivery)}${seed}\n\n现在时间：${now}`, true, inboundRef)
+            const group = job.audience === 'group'
+            let reply = await this.askDialogue(job, agent, `${job.prompt}${dialogueToolProtocol(dialogue, notice, resultDelivery, group)}${seed}\n\n现在时间：${now}`, true, inboundRef)
             if (controller.signal.aborted) state.interrupted = true
             // D7: no tool call + a non-empty bare text -> one short correction round; never silently lose a real
             // sentence. The first text need not already pass validation: any direct text is the wrong protocol.
@@ -7248,8 +7246,9 @@ export class Runtime extends Service implements SourceHost {
                 this.traceRouter('dialogue-tool-loop-bare-text', {
                     logicalSessionId: job.logicalSessionId, triggerId: job.trigger.id, messageId: reply.messageId,
                 })
+                const correctionTools = group ? 'send_bubble / react_emoji / finish_turn' : 'send_bubble / finish_turn'
                 reply = await this.askDialogue(job, agent,
-                    '你刚才直接输出了文本。请改用 send_bubble / react_emoji / finish_turn 工具完成本轮回复；不要再输出裸文本。', false, inboundRef)
+                    `你刚才直接输出了文本。请改用 ${correctionTools} 工具完成本轮回复；不要再输出裸文本。`, false, inboundRef)
                 if (controller.signal.aborted) state.interrupted = true
             }
             if (!state.interrupted && state.steps === 0) {
@@ -7407,7 +7406,7 @@ export class Runtime extends Service implements SourceHost {
         return typeof id === 'string' && id !== '' ? id : null
     }
     /** T05/D4: `send_bubble` tool body. */
-    private async dialogueSendBubble(logicalSessionId: string, args: { text: string; pause_ms?: number }, exec: ToolRunContext): Promise<Record<string, unknown>> {
+    private async dialogueSendBubble(logicalSessionId: string, args: { text: string }, exec: ToolRunContext): Promise<Record<string, unknown>> {
         const state = this.dialogueToolTurns.get(logicalSessionId)
         const refused = this.dialogueToolGuard(state, exec)
         if (refused !== undefined || state === undefined) return { ok: false, code: refused ?? 'DIALOGUE_TURN_NOT_ACTIVE' }
@@ -7440,7 +7439,7 @@ export class Runtime extends Service implements SourceHost {
             }
             if (state.concluded) return { ok: false, code: 'TURN_CONCLUDED', sent: state.bubbles }
             if (index > 0) {
-                const delay = computeBubbleDelayMs(checked.value.text, { index, ...(args.pause_ms === undefined ? {} : { pause_ms: args.pause_ms }) })
+                const delay = computeBubbleDelayMs(checked.value.text, { index })
                 if (delay > 0) {
                     await this.dialogueTyping(state, 'typing')
                     const aborted = await this.waitForDialogueDelay(delay, state.controller.signal)
@@ -7469,6 +7468,8 @@ export class Runtime extends Service implements SourceHost {
         const state = this.dialogueToolTurns.get(logicalSessionId)
         const refused = this.dialogueToolGuard(state, exec)
         if (refused !== undefined || state === undefined) return { ok: false, code: refused ?? 'DIALOGUE_TURN_NOT_ACTIVE' }
+        // #94 D3: QQ private chats cannot take `set_msg_emoji_like`; refuse before touching the quota or the bridge.
+        if (state.job.audience !== 'group') return { ok: false, code: 'PRIVATE_EMOJI_UNSUPPORTED' }
         if (state.emojis >= 1) return { ok: false, code: 'EMOJI_LIMIT' }
         const reaction = resolveDialogueReaction(args.emoji)
         if (reaction === undefined) return { ok: false, code: 'UNKNOWN_EMOJI' }
@@ -7513,8 +7514,9 @@ export class Runtime extends Service implements SourceHost {
      * A non-human test-directory event is the bounded exception: its queue acknowledgement is the deterministic text
      * (round-2 B6), and it NEVER falls through to the Dialogue path — an invalid/changed owner target or a stale
      * Assignment fails closed instead (no send, no re-target, no model-composed ack).
-     * #70 D4: an owner-private human ticket first reacts to the original message, then waits out the bounded ack delay
-     * (short-circuited when the worker pool is really busy or the bridge is unavailable) before the text confirmation.
+     * #94 D3: an owner-private human ticket acknowledges directly with natural spoken text — QQ private chats cannot
+     * take `set_msg_emoji_like`, so there is no reaction and no delayed-text timer. Legacy persisted `ackEmojiEnabled` /
+     * `ackDelayMs` values are ignored; a group task still acknowledges only in its verified owner-private task channel.
      */
     private enqueueTicketAck(ticketId: string): void {
         const ticket = this.store.tickets.get(ticketId)
@@ -7551,31 +7553,7 @@ export class Runtime extends Service implements SourceHost {
             this.traceRouter('environment-ack', { ticketId: ticket.id, receiptId })
             return
         }
-        this.cancelPendingTicketAck(ticketId)
-        const ownerPrivate = origin.channel?.address?.kind === 'private' && ticket.taskChannel === undefined
-        if (!ownerPrivate || origin.human === false || origin.source === MYFISH_TEST_DIRECTORY) {
-            // B03: a group-origin task confirms only in the owner's private task channel and immediately; it never reacts
-            // in the group and never includes group context.
-            this.emitTicketAck(ticketId)
-            return
-        }
-        const dialogue = this.dialogueConfig()
-        const sourceEventId = origin.meta?.source_event_id
-        const conversationId = channel.address.conversation_id
-        if (!dialogue.ackEmojiEnabled || typeof sourceEventId !== 'string' || sourceEventId.trim() === ''
-            || typeof conversationId !== 'string' || conversationId.trim() === '') {
-            this.traceRouter('ack-emoji-fallback', {
-                ticketId,
-                reason: !dialogue.ackEmojiEnabled ? 'ACK_EMOJI_DISABLED'
-                    : (typeof sourceEventId !== 'string' || sourceEventId.trim() === '') ? 'SOURCE_EVENT_UNAVAILABLE'
-                        : 'CONVERSATION_UNAVAILABLE',
-            })
-            this.emitTicketAck(ticketId)
-            return
-        }
-        const emoji: ReactEmoji = this.ackEmojiToggle ? 'thumbs_up' : 'ok'
-        this.ackEmojiToggle = !this.ackEmojiToggle
-        void this.sendAckEmoji(ticketId, conversationId, sourceEventId, emoji)
+        this.emitTicketAck(ticketId)
     }
     /**
      * #70 D3/D4: the acknowledgement prompt. Only the SAME private audience receives the clipped original words and
@@ -7613,90 +7591,13 @@ export class Runtime extends Service implements SourceHost {
             return queued > 0
         } catch { return false }
     }
-    /** #70 D4: an owner-private acknowledgement may still be spoken only while the ticket is live and un-superseded. */
-    private shouldEmitDeferredAck(ticketId: string): boolean {
-        if (this.closingFlag) return false
-        const ticket = this.store.tickets.get(ticketId)
-        if (ticket === undefined || ticket.ended !== undefined) return false
-        if (ticket.attention !== undefined || ticket.delivery !== undefined) return false
-        const state = executionStateProjection(ticket)
-        if (state === 'waiting_input' || state === 'waiting_approval' || state === 'completed' || state === 'failed' || state === 'cancelled') return false
-        // Any report, text delivery, gated-file notice or Brain callback notice already supersedes the greeting.
-        if (ticket.assignments.some(assignment => assignment.report !== undefined)) return false
-        if (this.store.get(`myfish:text-delivery:${ticketId}`) !== undefined) return false
-        if (this.store.get(`myfish:file-gated:${ticketId}`) !== undefined) return false
-        try {
-            if (this.store.keys('myfish:brain:notify:').some(key => key.includes(`:${ticketId}:`) || key.endsWith(`:${ticketId}`))) return false
-        } catch { return false }
-        return true
-    }
-    /** #70 D4: drop one pending delayed text ack (idempotent); traces only when a timer really existed. */
-    private cancelPendingTicketAck(ticketId: string): void {
-        const timer = this.pendingAckTimers.get(ticketId)
-        if (timer === undefined) return
-        clearTimeout(timer)
-        this.pendingAckTimers.delete(ticketId)
-        this.traceRouter('ack-deferred-cancelled', { ticketId, reason: 'superseded' })
-    }
-    /** #70 D4: after the reaction, either wait out the bounded delay or emit the text confirmation immediately. */
-    private scheduleOrEmitTicketAck(ticketId: string): void {
-        if (this.closingFlag) return
-        if (!this.shouldEmitDeferredAck(ticketId)) {
-            this.cancelPendingTicketAck(ticketId)
-            this.traceRouter('ack-deferred-cancelled', { ticketId, reason: 'state-changed' })
-            return
-        }
-        const delayMs = this.dialogueConfig().ackDelayMs
-        if (delayMs <= 0 || this.isWorkerQueueBusy(ticketId)) {
-            this.traceRouter('ack-deferred-skipped', { ticketId, reason: delayMs <= 0 ? 'delay-disabled' : 'queue-busy' })
-            this.emitTicketAck(ticketId)
-            return
-        }
-        const timer = setTimeout(() => {
-            this.pendingAckTimers.delete(ticketId)
-            if (!this.shouldEmitDeferredAck(ticketId)) {
-                this.traceRouter('ack-deferred-cancelled', { ticketId, reason: 'state-changed' })
-                return
-            }
-            this.emitTicketAck(ticketId)
-        }, delayMs)
-        timer.unref?.()
-        this.pendingAckTimers.set(ticketId, timer)
-        this.traceRouter('ack-deferred-scheduled', { ticketId, delayMs })
-    }
-    /** #70 D4: react on the original message; any refusal, limit or missing bridge falls back to an immediate text ack. */
-    private async sendAckEmoji(ticketId: string, conversationId: string, messageId: string, emoji: ReactEmoji): Promise<void> {
-        let ok = false
-        let code: string | undefined
-        try {
-            const result = await this.dialogueBridgePorts.sendEmojiLike({
-                channel: 'private', conversation_id: conversationId, message_id: messageId, emoji_id: REACT_EMOJI_MAP[emoji],
-            })
-            ok = result.ok === true
-            code = result.code
-        } catch (error) {
-            code = taskErrorCode(error)
-        }
-        if (this.closingFlag) return
-        if (!ok) {
-            this.traceRouter('ack-emoji-fallback', { ticketId, emoji, code: code ?? 'EMOJI_UNAVAILABLE' })
-            if (!this.shouldEmitDeferredAck(ticketId)) {
-                this.traceRouter('ack-deferred-cancelled', { ticketId, reason: 'state-changed' })
-                return
-            }
-            this.emitTicketAck(ticketId)
-            return
-        }
-        this.traceRouter('ack-emoji-sent', { ticketId, emoji })
-        this.scheduleOrEmitTicketAck(ticketId)
-    }
     /** #70: enqueue the one Dialogue acknowledgement turn for a ticket; the text is composed from the closed notice. */
     private emitTicketAck(ticketId: string): void {
         const ticket = this.store.tickets.get(ticketId)
         if (ticket === undefined) return
         const origin = this.store.triggers.get(ticket.origin.triggerId)
         if (origin === undefined) return
-        // B03 outbound invariant (re-checked for a delayed emission).
+        // B03 outbound invariant: a group task's acknowledgement belongs to its verified private task channel.
         const groupOrigin = origin.channel?.address?.kind === 'group'
         if (groupOrigin && ticket.taskChannel === undefined) return
         const channel = ticket.taskChannel ?? origin.channel
@@ -7730,7 +7631,6 @@ export class Runtime extends Service implements SourceHost {
         const ticket = this.store.tickets.get(ticketId)
         const origin = ticket === undefined ? undefined : this.store.triggers.get(ticket.origin.triggerId)
         if (ticket === undefined || origin === undefined) return
-        this.cancelPendingTicketAck(ticketId)
         // Round-2 B6: a non-human directory ticket's only owner-facing terminal expression is its deterministic metadata
         // report (`onArtifactPublished`). Its ended path (`pullEndNotices` over a directory ticket's source threads) yields
         // no pull message today; this guard keeps every future terminal path from adding a second Dialogue text.
@@ -7932,7 +7832,6 @@ export class Runtime extends Service implements SourceHost {
     private deliverShortResult(ticket: Ticket, channel: ChannelRef, origin: Trigger | undefined,
         assignment: Ticket['assignments'][number] | undefined, report: NonNullable<Ticket['assignments'][number]['report']>,
         deliveryText: string, forceText = false): void {
-        this.cancelPendingTicketAck(ticket.id)
         const textIntentId = key('text-delivery', ticket.id, report.at ?? '', String(report.revision ?? ''))
         this.store.set(`myfish:text-delivery:${ticket.id}`, { intentId: textIntentId, at: report.at ?? new Date().toISOString() })
         this.traceRouter('task-text-delivery', { ticketId: ticket.id, intentId: textIntentId, chars: deliveryText.length })
@@ -7955,7 +7854,6 @@ export class Runtime extends Service implements SourceHost {
     private onArtifactPublished(info: { ticketId: string; manifestId: string; manifestRevision: number; filename: string; bytes: number; packageSha256: string }): void {
         const ticket = this.store.tickets.get(info.ticketId)
         if (ticket === undefined) return
-        this.cancelPendingTicketAck(ticket.id)
         const origin = this.store.triggers.get(ticket.origin.triggerId)
         const channel = ticket.taskChannel ?? origin?.channel
         if (channel === undefined) return
@@ -8147,7 +8045,6 @@ export class Runtime extends Service implements SourceHost {
      */
     private enqueueResultDelivery(ticket: Ticket, channel: ChannelRef, origin: Trigger | undefined, assignment: Ticket['assignments'][number] | undefined,
         text: string): void {
-        this.cancelPendingTicketAck(ticket.id)
         if (origin === undefined) return
         const audience: 'group' | 'private' = channel.address.kind === 'private' ? 'private' : 'group'
         const logical = `brain:${audience}:${channel.thread}`
@@ -8238,7 +8135,6 @@ export class Runtime extends Service implements SourceHost {
     /** #48 D10: file-capability-gated long document/attachment — Brain → Dialogue sends a summary + enable-upload guidance. */
     private enqueueGatedFileNotice(ticket: Ticket, channel: ChannelRef, origin: Trigger | undefined,
         assignment: Ticket['assignments'][number] | undefined, deliveryText: string): boolean {
-        this.cancelPendingTicketAck(ticket.id)
         if (origin === undefined) return false
         const audience: 'group' | 'private' = channel.address.kind === 'private' ? 'private' : 'group'
         const logical = `brain:${audience}:${channel.thread}`
@@ -8282,7 +8178,6 @@ export class Runtime extends Service implements SourceHost {
             const reason = String(info.reason ?? '').replace(/[^A-Z0-9_]/g, '').slice(0, 48) || 'DELIVERY_FAILED'
             const ticket = info.ticketId === undefined ? undefined : this.store.tickets.get(info.ticketId)
             if (ticket === undefined) return
-            this.cancelPendingTicketAck(ticket.id)
             const origin = this.store.triggers.get(ticket.origin.triggerId)
             const channel = ticket.taskChannel ?? origin?.channel
             if (origin === undefined || channel === undefined || channel.address.kind !== 'private' || channel.source !== QQ_SOURCE) return
@@ -8319,7 +8214,6 @@ export class Runtime extends Service implements SourceHost {
     private requestArtifactFileApproval(ticket: Ticket, channel: ChannelRef, info: {
         ticketId: string; manifestId: string; manifestRevision: number; filename: string; bytes: number; packageSha256: string
     }, intentId: string): boolean {
-        this.cancelPendingTicketAck(ticket.id)
         // #48 D10: the QQ private file capability must still be enabled/verified immediately before the pending card is issued.
         if (!this.qqFileCapabilityEnabled()) {
             this.traceRouter('file-approval-gated', { ticketId: ticket.id, intentId, code: 'FILE_CAPABILITY_NOT_ENABLED' })
@@ -8416,7 +8310,6 @@ export class Runtime extends Service implements SourceHost {
      * its prompt never carries the document body, conclusions, numbers or commands.
      */
     private enqueueTaskNotice(ticket: Ticket, channel: ChannelRef, filename: string, intentId: string): void {
-        this.cancelPendingTicketAck(ticket.id)
         const origin = this.store.triggers.get(ticket.origin.triggerId)
         if (origin === undefined) return
         const audience: 'group' | 'private' = channel.address.kind === 'private' ? 'private' : 'group'
@@ -8457,8 +8350,6 @@ export class Runtime extends Service implements SourceHost {
         this.closingFlag = true; this.environmentWatcher?.stop(); const passes = this.passes.stop(); this.stopped.abort()
         for (const timer of this.dialogueDrainTimers.values()) clearTimeout(timer)
         this.dialogueDrainTimers.clear()
-        for (const timer of this.pendingAckTimers.values()) clearTimeout(timer)
-        this.pendingAckTimers.clear()
         this.dialoguePending.clear()
         try {
             this.assessor.stop()

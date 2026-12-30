@@ -41,10 +41,6 @@ const MAX_JITTER_MS = 250
 export interface BubbleDelayOptions {
   /** 0-based bubble index: 0 (the default) is the first bubble and always returns 0. */
   readonly index?: number
-  /** Optional model-provided pause in milliseconds for bubbles after the first; clamped to the safe 0..2800 range. */
-  readonly pause_ms?: number
-  /** CamelCase alias for `pause_ms`, convenient for host-side callers. */
-  readonly pauseMs?: number
   /** Uniform random source in `[0, 1)`; inject it in tests and leave it unset in production. */
   readonly rng?: () => number
 }
@@ -60,15 +56,12 @@ function jitterMs(rng: (() => number) | undefined): number {
 
 /**
  * D4: the in-tool typing pause before emitting one bubble. The first bubble is direct (`0ms`); later bubbles use
- * `clamp(450 + chars * 55 + jitter(-150..250), 600, 2800)`. An explicit `pause_ms` replaces that curve and is itself
- * clamped to `0..2800ms` (a negative or absurd model value can neither rush nor stall a turn).
+ * `clamp(450 + chars * 55 + jitter(-150..250), 600, 2800)` and nothing else (a model can neither rush nor stall a turn).
  */
 export function computeBubbleDelayMs(text: string, options: BubbleDelayOptions = {}): number {
   const rawIndex = options.index
   const index = rawIndex === undefined || !Number.isFinite(rawIndex) ? 0 : Math.max(0, Math.floor(rawIndex))
   if (index === 0) return FIRST_BUBBLE_DELAY_MS
-  const pause = options.pause_ms ?? options.pauseMs
-  if (pause !== undefined && Number.isFinite(pause)) return clamp(Math.floor(pause), 0, MAX_BUBBLE_DELAY_MS)
   const length = typeof text === 'string' ? text.length : 0
   return clamp(BASE_BUBBLE_DELAY_MS + length * PER_CHAR_DELAY_MS + jitterMs(options.rng), MIN_BUBBLE_DELAY_MS, MAX_BUBBLE_DELAY_MS)
 }
