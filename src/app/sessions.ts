@@ -70,6 +70,11 @@ export interface SessionsHost {
   bindingRefusal?(ticketId: string, tool: string, argsDigest: string): string | undefined
   /** Optional composition-root hook after a ticket's loaded parent and child Worker masks have been refreshed. */
   onWorkerToolsRefreshed?(ticketId: string): void
+  /**
+   * MyFish Router takeover: when this returns true, legacy relays and notices are not queued and any still-pending
+   * ones are discarded without waking or injecting the old orchestrator main Session.
+   */
+  suppressLegacyMainSession?: () => boolean
 }
 
 /**
@@ -166,8 +171,14 @@ export class Sessions {
     this.ctx = host.context
     this.agentDelivery = new AgentDelivery(host.context)
     // Deliver relays and notices to the main Session in the order they were queued.
-    host.effects.handle('relay', ({ text }, requestId) => this.prompt(host.masterId, requestId, text, 'steer'), { ordered: true })
-    host.effects.handle('notice', ({ value, summary }, name) => this.inject(name, value, summary), { ordered: true })
+    host.effects.handle('relay', async ({ text }, requestId) => {
+      if (this.suppressLegacyMainSession()) return
+      await this.prompt(host.masterId, requestId, text, 'steer')
+    }, { ordered: true })
+    host.effects.handle('notice', async ({ value, summary }, name) => {
+      if (this.suppressLegacyMainSession()) return
+      await this.inject(name, value, summary)
+    }, { ordered: true })
   }
   /** Subscribes to host agent and session events so newly created sessions are decorated and model-budget retries are reflected in health. Call once at startup. */
   install(): void {
@@ -367,10 +378,18 @@ export class Sessions {
   }
   /** The id of the message `prompt` delivers under `requestId`, which DSH's inbox events name it by. */
   promptedId(requestId: string): MessageId { return messageId(key(requestId)) }
+  /** Whether the MyFish Router owns the main Session, so legacy relay/notice delivery through it is suppressed. */
+  private suppressLegacyMainSession(): boolean { return this.host.suppressLegacyMainSession?.() === true }
   /** Enqueues a steering relay to the main Session; relays are durable and retried by `Effects` until delivered, at most once per `requestId`. */
-  relay(requestId: string, text: string): void { this.host.effects.enqueue('relay', requestId, { text }) }
+  relay(requestId: string, text: string): void {
+    if (this.suppressLegacyMainSession()) return
+    this.host.effects.enqueue('relay', requestId, { text })
+  }
   /** Enqueues a durable background notice for injection into the main Session; a new notice with the same `name` replaces a still-waiting notice of that `name`. */
-  notify(name: string, value: Record<string, unknown>, summary: string): void { this.host.effects.enqueue('notice', name, { value, summary }) }
+  notify(name: string, value: Record<string, unknown>, summary: string): void {
+    if (this.suppressLegacyMainSession()) return
+    this.host.effects.enqueue('notice', name, { value, summary })
+  }
   /** Waits for currently runnable `notice` effects to settle and returns `'injected'` if notice `name` has reached the main Session or `'pending'` if it is still queued. */
   async delivery(name: string): Promise<'injected' | 'pending'> {
     await this.host.effects.idle('notice')
@@ -421,7 +440,8 @@ export class Sessions {
             const refusal = this.host.bindingRefusal?.(ticketId, name, digestOf(parsed))
             if (refusal !== undefined) throw new Error(refusal)
           }
-          return execute(parsed, execution.signal)
+          // Pass the DSH execution context through so a tool can conclude the turn itself; older hosts may lack concludeTurn.
+          return execute(parsed, execution.signal, execution)
         } }))
     }
   }
