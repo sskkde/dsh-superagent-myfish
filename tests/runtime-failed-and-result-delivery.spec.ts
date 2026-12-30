@@ -10,7 +10,7 @@ import { classifyWorkerFailure, resolveReportDeliveryText } from '../src/app/int
 import { startRuntime, type Host } from './fixtures/host.ts'
 
 let h: Host | undefined
-afterEach(async () => { await h?.stop(); h = undefined; vi.restoreAllMocks() })
+afterEach(async () => { vi.useRealTimers(); await h?.stop(); h = undefined; vi.restoreAllMocks() })
 
 const OWNER = '10001'
 const QQ_PRIVATE_CHANNEL = { source: 'qq', thread: OWNER, address: { conversation_id: OWNER, kind: 'private' as const } }
@@ -190,7 +190,7 @@ describe('Worker failed notification closure (D5/D6)', () => {
     const dialoguePrompt = dialogueCall.text
     expect(dialoguePrompt).toContain('模型鉴权未配置')
     expect(dialoguePrompt).not.toContain('sk-SECRET-value')
-    await host.runTool(dialogue, 'send_bubble', { text: '任务没有完成：模型鉴权未配置。', pause_ms: 0 })
+    await host.runTool(dialogue, 'send_bubble', { text: '任务没有完成：模型鉴权未配置。' })
     await host.runTool(dialogue, 'finish_turn', { mode: 'done' })
     host.agents.get(dialogue)!.status = 'idle'
     await until(() => host.runtime.store.receipts.list().some(r => r.id.startsWith(`brain-progress:${eventId}`)))
@@ -256,9 +256,16 @@ describe('short-result natural delivery and status_only zero approval (D7/D8)', 
     expect(dprompt).toContain('result_text')
     expect(dprompt).toContain('结论：测试通过。')
     // A result_delivery turn may split into 1–3 private bubbles (not capped at 1 like a notice).
-    expect(await host.runTool(dialogue, 'send_bubble', { text: '结论：测试通过。', pause_ms: 0 })).toMatchObject({ ok: true })
-    expect(await host.runTool(dialogue, 'send_bubble', { text: '数据见上。', pause_ms: 0 })).toMatchObject({ ok: true })
-    expect(await host.runTool(dialogue, 'finish_turn', { mode: 'done' })).toMatchObject({ ok: true, bubbles: 2 })
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] })
+    try {
+      expect(await host.runTool(dialogue, 'send_bubble', { text: '结论：测试通过。' })).toMatchObject({ ok: true })
+      const second = host.runTool(dialogue, 'send_bubble', { text: '数据见上。' })
+      await vi.advanceTimersByTimeAsync(5_000)
+      expect(await second).toMatchObject({ ok: true })
+      expect(await host.runTool(dialogue, 'finish_turn', { mode: 'done' })).toMatchObject({ ok: true, bubbles: 2 })
+    } finally {
+      vi.useRealTimers()
+    }
     host.agents.get(dialogue)!.status = 'idle'
   })
 

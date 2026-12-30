@@ -18,8 +18,8 @@ const DIALOGUE_DEFAULTS = {
   typingEnabled: true,
   typingDebounceExtendEnabled: true,
   typingExtendMs: 1500,
-  ackEmojiEnabled: true,
-  ackDelayMs: 10_000,
+  ackEmojiEnabled: false,
+  ackDelayMs: 0,
 }
 
 describe('DialogueConfigSchema (D9)', () => {
@@ -54,6 +54,13 @@ describe('DialogueConfigSchema (D9)', () => {
     for (const value of invalid) expect(() => DialogueConfigSchema.parse(value)).toThrow()
     // SettingsSchema is strict too, so a typo cannot ride along beside a valid dialogue block.
     expect(() => SettingsSchema.parse({ dialogue: { ...DIALOGUE_DEFAULTS, extra: true } })).toThrow()
+  })
+
+  it('keeps the legacy persisted ack fields parseable under strict settings', () => {
+    const legacy = { ...DIALOGUE_DEFAULTS, ackEmojiEnabled: true, ackDelayMs: 10_000 }
+    expect(legacy).toMatchObject({ ackEmojiEnabled: true, ackDelayMs: 10_000 })
+    expect(DialogueConfigSchema.parse(legacy)).toEqual(legacy)
+    expect(SettingsSchema.parse({ dialogue: legacy }).dialogue).toEqual(legacy)
   })
 })
 
@@ -126,26 +133,26 @@ describe('REACT_EMOJI_MAP (D3)', () => {
 })
 
 describe('computeBubbleDelayMs (D4)', () => {
-  it('sends the first bubble immediately, even when a pause is supplied', () => {
+  it('sends the first bubble immediately and treats non-positive or invalid indexes as first', () => {
     expect(computeBubbleDelayMs('hello')).toBe(0)
     expect(computeBubbleDelayMs('hello', { index: 0 })).toBe(0)
-    expect(computeBubbleDelayMs('hello', { index: 0, pause_ms: 1200 })).toBe(0)
+    expect(computeBubbleDelayMs('hello', { index: -1, rng: () => 0.5 })).toBe(0)
+    expect(computeBubbleDelayMs('hello', { index: Number.NaN, rng: () => 0.5 })).toBe(0)
   })
 
-  it('applies the character-curve plus deterministic jitter to later bubbles', () => {
+  it('applies only the character curve plus deterministic jitter to later bubbles', () => {
     // floor(0.5 * 401) - 150 = 50; 450 + 5 * 55 + 50 = 775.
     expect(computeBubbleDelayMs('hello', { index: 1, rng: () => 0.5 })).toBe(775)
-    // Minimum jitter would give 355ms, clamped up to the 600ms floor.
+    // Just below the floor: 450 + 5 * 55 - 150 = 575 -> 600; one more character crosses it exactly (630).
+    expect(computeBubbleDelayMs('xxxxx', { index: 1, rng: () => 0 })).toBe(600)
+    expect(computeBubbleDelayMs('xxxxxx', { index: 1, rng: () => 0 })).toBe(630)
     expect(computeBubbleDelayMs('x', { index: 1, rng: () => 0 })).toBe(600)
-    // Maximum jitter on a long text clamps down to the 2800ms ceiling.
+    // Maximum jitter: 38 characters stay below the ceiling (2790ms), 39 clamp to it.
+    expect(computeBubbleDelayMs('x'.repeat(38), { index: 1, rng: () => 1 })).toBe(2790)
+    expect(computeBubbleDelayMs('x'.repeat(39), { index: 1, rng: () => 1 })).toBe(2800)
     expect(computeBubbleDelayMs('x'.repeat(100), { index: 1, rng: () => 1 })).toBe(2800)
-  })
-
-  it('honours and clamps pause_ms / pauseMs overrides', () => {
-    expect(computeBubbleDelayMs('hello', { index: 1, pause_ms: 500 })).toBe(500)
-    expect(computeBubbleDelayMs('hello', { index: 1, pause_ms: 99_999 })).toBe(2800)
-    expect(computeBubbleDelayMs('hello', { index: 1, pause_ms: -20 })).toBe(0)
-    expect(computeBubbleDelayMs('hello', { index: 2, pauseMs: 700 })).toBe(700)
+    // A fractional index floors down; every later bubble still uses the same curve.
+    expect(computeBubbleDelayMs('hello', { index: 2.9, rng: () => 0.5 })).toBe(775)
   })
 })
 

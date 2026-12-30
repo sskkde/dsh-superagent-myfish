@@ -1,12 +1,11 @@
 /**
- * docs #75 (#70): colloquial Chinese notices, and the owner-private "react first, confirm by text after a bounded wait"
- * acknowledgement. Covers the reaction alternation, delay/cancel/short-circuit/fallback paths, the B03 group boundary,
- * the B6 deterministic environment acknowledgement, shutdown cleanup and all six Chinese notice prompts.
+ * docs #75 (#70) and #94 (#87 D3): colloquial Chinese notices, and the owner-private direct acknowledgement — natural
+ * spoken text with no reaction and no delayed-text timer, even when a legacy persisted ack config is still present.
+ * Covers the B03 group boundary, the B6 deterministic environment acknowledgement and all six Chinese notice prompts.
  */
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { ENVIRONMENT_QUEUE_TEXT } from '../src/app/intent.ts'
 import type { DialogueBridgePorts } from '../src/app/runtime.ts'
-import { REACT_EMOJI_MAP } from '../src/router/dialogue-turn-control.ts'
 import { SettingsSchema } from '../src/policy.ts'
 import { MYFISH_TEST_DIRECTORY } from '../src/sources/myfish-test-directory.ts'
 import type { ChannelRef, Ticket, Trigger } from '../src/core/index.ts'
@@ -26,8 +25,6 @@ type Internals = {
   enqueueBrainProgressNotice(job: unknown, summary: string | undefined, nextAction: string | undefined, fallback: boolean): void
   enqueueBrainLocalProjectNotice(job: unknown, code: string): void
   enqueueResultDelivery(ticket: Ticket, channel: ChannelRef, origin: Trigger | undefined, assignment: Ticket['assignments'][number] | undefined, text: string): void
-  pendingAckTimers: Map<string, ReturnType<typeof setTimeout>>
-  shouldEmitDeferredAck(ticketId: string): boolean
 }
 const internals = (host: Host): Internals => host.runtime as unknown as Internals
 
@@ -51,7 +48,6 @@ afterEach(async () => {
 const until = async (predicate: () => boolean): Promise<void> => {
   await vi.waitFor(() => { expect(predicate()).toBe(true) }, { timeout: 5_000, interval: 10 })
 }
-const sleep = (ms: number) => new Promise(resolve => setTimeout(resolve, ms))
 
 const roleCore = (input: { role: 'brain' | 'dialogue'; audience: 'group' | 'private' | 'task'; at: string }) => ({
   revision: `core-${input.role}-${input.audience}`,
@@ -69,7 +65,7 @@ function configureHost(host: Host, dialogue: Record<string, unknown> = {}): void
   host.runtime.store.saveSettings(SettingsSchema.parse({
     ...settings,
     dialogue: { ...settings.dialogue, toolLoopEnabled: false, debounceCoalesceMs: 0, debounceMaxWaitMs: 0,
-      ackDelayMs: 60, ackEmojiEnabled: true, ...dialogue },
+      ackDelayMs: 0, ackEmojiEnabled: false, ...dialogue },
     // The private owner is admitted by the channel policy; no group is ever an outbound target.
     policy: { ...settings.policy, sources: { ...settings.policy.sources, qq: { allowed: [{ id: OWNER, name: 'Owner' }] } } },
   }))
@@ -141,77 +137,18 @@ async function driveLegacyDialogueTurn(host: Host, sessionId: string, receiptId:
   await until(() => host.runtime.store.receipts.get(receiptId) !== undefined)
 }
 
-describe('owner-private natural acknowledgement (#70 D4)', () => {
-  it('reacts with alternating ok / thumbs_up on the original message before any text', async () => {
-    const host = await startHost({ ackDelayMs: 60_000 })
-    const sendEmojiLike = installBridge(host, async () => ({ ok: true }))
-    const api = internals(host)
-    const first = qqTrigger('toggle-1', '帮我看一眼')
-    const second = qqTrigger('toggle-2', '再看一眼')
-    seedTicket(host, 'ticket-toggle-1', first)
-    seedTicket(host, 'ticket-toggle-2', second)
-
-    api.enqueueTicketAck('ticket-toggle-1')
-    await until(() => sendEmojiLike.mock.calls.length === 1)
-    api.enqueueTicketAck('ticket-toggle-2')
-    await until(() => sendEmojiLike.mock.calls.length === 2)
-
-    expect(sendEmojiLike.mock.calls.map(([payload]) => payload)).toEqual([
-      { channel: 'private', conversation_id: OWNER, message_id: 'msg-toggle-1', emoji_id: REACT_EMOJI_MAP.ok },
-      { channel: 'private', conversation_id: OWNER, message_id: 'msg-toggle-2', emoji_id: REACT_EMOJI_MAP.thumbs_up },
-    ])
-    await until(() => api.pendingAckTimers.size === 2)
-    expect(traces(host, 'ack-emoji-sent')).toHaveLength(2)
-    expect(traces(host, 'ack-deferred-scheduled').map(entry => entry.ticketId).sort()).toEqual(['ticket-toggle-1', 'ticket-toggle-2'])
-    expect(promptWith(host, '一句自然的日常口语')).toBeUndefined()
-  })
-
-  it('cancels the deferred text confirmation when the ticket ends inside the delay window', async () => {
-    const host = await startHost({ ackDelayMs: 80 })
-    const sendEmojiLike = installBridge(host, async () => ({ ok: true }))
-    const api = internals(host)
-    const trigger = qqTrigger('end-window', '帮我处理一下')
-    const ticket = seedTicket(host, 'ticket-end-window', trigger)
-
-    api.enqueueTicketAck(ticket.id)
-    await until(() => sendEmojiLike.mock.calls.length === 1 && api.pendingAckTimers.has(ticket.id))
-    host.runtime.engine.endTicketByExecutor(ticket.id, 'completed')
-    expect(api.pendingAckTimers.has(ticket.id)).toBe(false)
-    expect(traces(host, 'ack-deferred-cancelled').some(entry => entry.ticketId === ticket.id)).toBe(true)
-    await sleep(140)
-    expect(host.runtime.store.receipts.get(`ack:${trigger.id}`)).toBeUndefined()
-    expect(delivered(host).some(call => call.text.includes('"noticeKind":"ack"'))).toBe(false)
-    expect(api.shouldEmitDeferredAck(ticket.id)).toBe(false)
-  })
-
-  it('cancels the deferred text confirmation when a result delivery supersedes it', async () => {
-    const host = await startHost({ ackDelayMs: 80 })
-    const sendEmojiLike = installBridge(host, async () => ({ ok: true }))
-    const api = internals(host)
-    const trigger = qqTrigger('result-window', '帮我出个结论')
-    const ticket = seedTicket(host, 'ticket-result-window', trigger)
-
-    api.enqueueTicketAck(ticket.id)
-    await until(() => sendEmojiLike.mock.calls.length === 1 && api.pendingAckTimers.has(ticket.id))
-    api.enqueueResultDelivery(ticket, privateChannel, trigger, ticket.assignments[0], '结果正文')
-    expect(api.pendingAckTimers.has(ticket.id)).toBe(false)
-    expect(traces(host, 'ack-deferred-cancelled').some(entry => entry.ticketId === ticket.id)).toBe(true)
-    await sleep(140)
-    expect(host.runtime.store.receipts.get(`ack:${trigger.id}`)).toBeUndefined()
-    expect(delivered(host).some(call => call.text.includes('"noticeKind":"ack"'))).toBe(false)
-  })
-
-  it('speaks one colloquial confirmation after the delay with clipped original words and no queue wording', async () => {
-    const host = await startHost({ ackDelayMs: 150 })
+describe('owner-private direct acknowledgement (#94 / #87 D3)', () => {
+  it('speaks the colloquial confirmation directly with clipped original words, no reaction and no delay', async () => {
+    // The legacy persisted flags would have delayed the text for 60s; the direct path must ignore them completely.
+    const host = await startHost({ ackEmojiEnabled: true, ackDelayMs: 60_000 })
+    expect(host.runtime.store.settings().dialogue).toMatchObject({ ackEmojiEnabled: true, ackDelayMs: 60_000 })
     const sendEmojiLike = installBridge(host, async () => ({ ok: true }))
     const api = internals(host)
     const original = 'A'.repeat(100) + 'B'.repeat(40) + 'TAIL-UNIQUE'
-    const trigger = qqTrigger('delay-window', original)
-    const ticket = seedTicket(host, 'ticket-delay-window', trigger)
+    const trigger = qqTrigger('direct-ack', original)
+    const ticket = seedTicket(host, 'ticket-direct-ack', trigger)
 
     api.enqueueTicketAck(ticket.id)
-    await until(() => sendEmojiLike.mock.calls.length === 1)
-    expect(promptWith(host, '一句自然的日常口语')).toBeUndefined()
     await until(() => promptWith(host, '一句自然的日常口语') !== undefined)
     const prompt = promptWith(host, '一句自然的日常口语')!
     expect(prompt).toContain('已接手开始处理')
@@ -219,30 +156,16 @@ describe('owner-private natural acknowledgement (#70 D4)', () => {
     expect(prompt).toContain('A'.repeat(100) + 'B'.repeat(20))
     expect(prompt).not.toContain('TAIL-UNIQUE')
     expect(prompt).toContain('"noticeKind":"ack"')
-    expect(traces(host, 'ack-deferred-scheduled').some(entry => entry.ticketId === ticket.id && entry.delayMs === 150)).toBe(true)
+    expect(sendEmojiLike).not.toHaveBeenCalled()
+    expect(traces(host, 'ack-emoji-sent')).toHaveLength(0)
+    expect(traces(host, 'ack-emoji-fallback')).toHaveLength(0)
+    expect(traces(host, 'ack-deferred-scheduled')).toHaveLength(0)
+    expect(traces(host, 'ack-deferred-skipped')).toHaveLength(0)
   })
 
-  it('re-checks liveness when the timer fires and stays silent once a report supersedes the greeting', async () => {
-    const host = await startHost({ ackDelayMs: 50 })
-    installBridge(host, async () => ({ ok: true }))
-    const api = internals(host)
-    const trigger = qqTrigger('timer-guard', '帮我处理')
-    const ticket = seedTicket(host, 'ticket-timer-guard', trigger)
-
-    api.enqueueTicketAck(ticket.id)
-    await until(() => api.pendingAckTimers.has(ticket.id))
-    // Bypass the explicit cancel paths: the timer's own `shouldEmitDeferredAck` re-check must catch the report.
-    host.runtime.store.tickets.save({ ...ticket, assignments: [{ ...ticket.assignments[0]!, report: { state: 'blocked', at: T0, revision: 1, summary: 'blocked' } }] } as unknown as Ticket)
-    await sleep(110)
-    expect(api.pendingAckTimers.has(ticket.id)).toBe(false)
-    expect(host.runtime.store.receipts.get(`ack:${trigger.id}`)).toBeUndefined()
-    expect(delivered(host).some(call => call.text.includes('"noticeKind":"ack"'))).toBe(false)
-    expect(traces(host, 'ack-deferred-cancelled').some(entry => entry.ticketId === ticket.id && entry.reason === 'state-changed')).toBe(true)
-  })
-
-  it('skips the wait and immediately reminds about the queue when the worker pool is busy', async () => {
-    const host = await startHost({ ackDelayMs: 60 })
-    installBridge(host, async () => ({ ok: true }))
+  it('still reminds about the queue when the worker pool is busy, without any delay or reaction', async () => {
+    const host = await startHost()
+    const sendEmojiLike = installBridge(host, async () => ({ ok: true }))
     const api = internals(host)
     const trigger = qqTrigger('busy-ack', '帮我看一下')
     const ticket = seedTicket(host, 'ticket-busy-ack', trigger)
@@ -256,68 +179,12 @@ describe('owner-private natural acknowledgement (#70 D4)', () => {
     const prompt = promptWith(host, '一句自然的日常口语')!
     expect(prompt).toContain('需要排队')
     expect(prompt).not.toContain('已接手开始处理')
-    expect(api.pendingAckTimers.has(ticket.id)).toBe(false)
-    expect(traces(host, 'ack-deferred-skipped').some(entry => entry.ticketId === ticket.id && entry.reason === 'queue-busy')).toBe(true)
-    expect(traces(host, 'ack-deferred-scheduled')).toHaveLength(0)
-  })
-})
-
-describe('acknowledgement fallback and isolation', () => {
-  const fallbackCases: [string, DialogueBridgePorts['sendEmojiLike']][] = [
-    ['refused', async () => ({ ok: false, code: 'ACTION_GATE_RATE_LIMITED' })],
-    ['thrown', async () => { throw new Error('bridge unavailable') }],
-  ]
-  it.each(fallbackCases)('immediately confirms in text when the reaction is %s', async (label, handler) => {
-    const host = await startHost({ ackDelayMs: 60 })
-    installBridge(host, handler)
-    const api = internals(host)
-    const trigger = qqTrigger(`fallback-${label}`, '帮我处理')
-    const ticket = seedTicket(host, `ticket-fallback-${label}`, trigger)
-
-    api.enqueueTicketAck(ticket.id)
-    await until(() => promptWith(host, '一句自然的日常口语') !== undefined)
-    const prompt = promptWith(host, '一句自然的日常口语')!
-    expect(prompt).toContain('已接手开始处理')
-    expect(api.pendingAckTimers.has(ticket.id)).toBe(false)
-    expect(traces(host, 'ack-emoji-fallback').some(entry => entry.ticketId === ticket.id)).toBe(true)
-    expect(traces(host, 'ack-emoji-sent')).toHaveLength(0)
-  })
-
-  it('skips the reaction for a disabled switch, a zero delay and a missing message id', async () => {
-    const disabledHost = await startHost({ ackEmojiEnabled: false })
-    const disabledSpy = installBridge(disabledHost, async () => ({ ok: true }))
-    const disabledApi = internals(disabledHost)
-    const disabledTrigger = qqTrigger('disabled-ack', '帮我处理')
-    const disabledTicket = seedTicket(disabledHost, 'ticket-disabled-ack', disabledTrigger)
-    disabledApi.enqueueTicketAck(disabledTicket.id)
-    await until(() => promptWith(disabledHost, '一句自然的日常口语') !== undefined)
-    expect(disabledSpy).not.toHaveBeenCalled()
-    expect(disabledApi.pendingAckTimers.has(disabledTicket.id)).toBe(false)
-    expect(traces(disabledHost, 'ack-emoji-fallback').some(entry => entry.ticketId === disabledTicket.id && entry.reason === 'ACK_EMOJI_DISABLED')).toBe(true)
-
-    const zeroHost = await startHost({ ackDelayMs: 0 })
-    const zeroSpy = installBridge(zeroHost, async () => ({ ok: true }))
-    const zeroApi = internals(zeroHost)
-    const zeroTrigger = qqTrigger('zero-ack', '帮我处理')
-    const zeroTicket = seedTicket(zeroHost, 'ticket-zero-ack', zeroTrigger)
-    zeroApi.enqueueTicketAck(zeroTicket.id)
-    await until(() => zeroSpy.mock.calls.length === 1 && promptWith(zeroHost, '一句自然的日常口语') !== undefined)
-    expect(zeroApi.pendingAckTimers.has(zeroTicket.id)).toBe(false)
-    expect(traces(zeroHost, 'ack-deferred-skipped').some(entry => entry.ticketId === zeroTicket.id && entry.reason === 'delay-disabled')).toBe(true)
-
-    const missingHost = await startHost({ ackDelayMs: 60 })
-    const missingSpy = installBridge(missingHost, async () => ({ ok: true }))
-    const missingApi = internals(missingHost)
-    const missingTrigger = qqTrigger('missing-ack', '帮我处理', { meta: { event_key: 'missing-ack' } })
-    const missingTicket = seedTicket(missingHost, 'ticket-missing-ack', missingTrigger)
-    missingApi.enqueueTicketAck(missingTicket.id)
-    await until(() => promptWith(missingHost, '一句自然的日常口语') !== undefined)
-    expect(missingSpy).not.toHaveBeenCalled()
-    expect(traces(missingHost, 'ack-emoji-fallback').some(entry => entry.ticketId === missingTicket.id && entry.reason === 'SOURCE_EVENT_UNAVAILABLE')).toBe(true)
+    expect(sendEmojiLike).not.toHaveBeenCalled()
+    expect(traces(host, 'ack-deferred-skipped')).toHaveLength(0)
   })
 
   it('never reacts in a group and confirms a group task only in the owner private channel', async () => {
-    const host = await startHost({ ackDelayMs: 60 })
+    const host = await startHost({ ackEmojiEnabled: true, ackDelayMs: 60_000 })
     const sendEmojiLike = installBridge(host, async () => ({ ok: true }))
     const api = internals(host)
     const groupChannel: ChannelRef = { source: 'qq', thread: `qq:group:${GROUP}`, address: { conversation_id: GROUP, kind: 'group' } }
@@ -365,29 +232,13 @@ describe('acknowledgement fallback and isolation', () => {
     expect(ack).toMatchObject({ kind: 'acknowledgement', text: ENVIRONMENT_QUEUE_TEXT, ticketId: ticket.id })
     expect(ack.channel.address.kind).toBe('private')
     expect(sendEmojiLike).not.toHaveBeenCalled()
-    expect(api.pendingAckTimers.size).toBe(0)
     expect(host.runtime.roleSessions.keys().some(key => key.includes('dialogue:'))).toBe(false)
-  })
-
-  it('clears pending acknowledgement timers on shutdown', async () => {
-    const host = await startHost({ ackDelayMs: 60_000 })
-    const sendEmojiLike = installBridge(host, async () => ({ ok: true }))
-    const api = internals(host)
-    const trigger = qqTrigger('shutdown-ack', '帮我处理')
-    const ticket = seedTicket(host, 'ticket-shutdown-ack', trigger)
-
-    api.enqueueTicketAck(ticket.id)
-    await until(() => sendEmojiLike.mock.calls.length === 1 && api.pendingAckTimers.has(ticket.id))
-    await host.runtime.stop()
-    expect(api.pendingAckTimers.size).toBe(0)
-    await sleep(30)
-    expect(api.pendingAckTimers.size).toBe(0)
   })
 })
 
 describe('colloquial Chinese notices (#70 D3)', () => {
   it('switches all six Dialogue notice prompts to colloquial Chinese while keeping the closed payloads', async () => {
-    const host = await startHost({ ackEmojiEnabled: false })
+    const host = await startHost()
     installBridge(host, async () => ({ ok: true }))
     const api = internals(host)
 
@@ -458,7 +309,7 @@ describe('colloquial Chinese notices (#70 D3)', () => {
   })
 
   it('carries both explicit constraints in every Brain progress/failure/gated prompt branch', async () => {
-    const host = await startHost({ ackEmojiEnabled: false })
+    const host = await startHost()
     const api = internals(host)
     const branches: { marker: string; channel: ChannelRef; callback: Record<string, unknown>; fallback: boolean }[] = [
       { marker: '把下面这件事的进展告诉对方', channel: channelFor('12101'), fallback: false,
@@ -487,20 +338,5 @@ describe('colloquial Chinese notices (#70 D3)', () => {
       const prompt = delivered(host).find(call => call.text.includes(branch.marker))!.text
       expectNoticeConstraints(prompt)
     }
-  })
-
-  it('treats a person decision or an existing report as superseding the delayed confirmation', async () => {
-    const host = await startHost({ ackDelayMs: 60_000 })
-    const api = internals(host)
-    const trigger = qqTrigger('guard-ack', '帮我处理')
-    const ticket = seedTicket(host, 'ticket-guard-ack', trigger)
-    expect(api.shouldEmitDeferredAck(ticket.id)).toBe(true)
-    host.runtime.store.tickets.save({ ...ticket, attention: { id: 'attention-1', question: '需要确认一下' } } as unknown as Ticket)
-    expect(api.shouldEmitDeferredAck(ticket.id)).toBe(false)
-    const blocked = seedTicket(host, 'ticket-guard-report', qqTrigger('guard-report', '另一件事'), {
-      assignments: [{ id: 'assignment-guard', state: 'running', createdAt: T0, startedAt: T0, mode: 'delegated',
-        report: { state: 'blocked', at: T0, revision: 1, summary: 'blocked' } }],
-    })
-    expect(api.shouldEmitDeferredAck(blocked.id)).toBe(false)
   })
 })

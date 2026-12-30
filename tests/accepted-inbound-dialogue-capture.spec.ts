@@ -126,7 +126,6 @@ function admitChannelReceive(host: Host, trigger: Trigger): void {
 
 type Internals = {
   enqueueResultDelivery(ticket: Ticket, channel: ChannelRef, origin: Trigger | undefined, assignment: Ticket['assignments'][number] | undefined, text: string): void
-  pendingAckTimers: Map<string, ReturnType<typeof setTimeout>>
 }
 const internals = (host: Host): Internals => host.runtime as unknown as Internals
 
@@ -209,7 +208,7 @@ async function runResultDelivery(host: Host, trigger: Trigger, ticket: Ticket, t
 }
 
 describe('same-audience accepted ticket capture (#79 T04/D4)', () => {
-  it('records private words and the inbound binding exactly once across a delayed ack and result delivery', async () => {
+  it('records private words and the inbound binding exactly once across a direct ack and result delivery', async () => {
     const { host, observed } = await makeHost()
     const original = '帮我把这个季度的数据整理成结论'
     const trigger = privateTrigger('slow-1', original)
@@ -230,19 +229,20 @@ describe('same-audience accepted ticket capture (#79 T04/D4)', () => {
     expect(observed).toHaveLength(0)
   })
 
-  it('records private words and the inbound binding exactly once when a fast result delivery supersedes the text ack', async () => {
+  it('ignores a legacy ack config and records private words and the inbound binding exactly once for a direct ack followed by result delivery', async () => {
     const { host, observed } = await makeHost({ ackDelayMs: 60_000, ackEmojiEnabled: true })
     const sendEmojiLike = vi.fn(async () => ({ ok: true }))
     host.runtime.setDialogueBridgePorts({ sendInputStatus: async () => ({ ok: true }), sendEmojiLike })
     const original = '快单：直接告诉我结果'
     const trigger = privateTrigger('fast-1', original)
     const ticket = await acceptThroughBrain(host, trigger, original)
-    await until(() => internals(host).pendingAckTimers.has(ticket.id))
+    // The legacy flags would have delayed the text for 60s; the direct acknowledgement is queued immediately.
+    await until(() => deliveries(host).some(call => call.text.includes('"noticeKind":"ack"')))
+    expect(sendEmojiLike).not.toHaveBeenCalled()
+    await driveDialogue(host, `ack:${trigger.id}`)
+    expect(host.runtime.store.receipts.get(`ack:${trigger.id}`)).toBeDefined()
 
     const eventId = await runResultDelivery(host, trigger, ticket, '已完成')
-    expect(internals(host).pendingAckTimers.has(ticket.id)).toBe(false)
-    expect(host.runtime.store.receipts.get(`ack:${trigger.id}`)).toBeUndefined()
-    expect(deliveries(host).some(call => call.text.includes('"noticeKind":"ack"'))).toBe(false)
     expect(host.runtime.store.receipts.get(`result-delivery:${eventId}`)).toBeDefined()
     expect(dialogueHistory(host).filter(entry => entry.id === trigger.id))
       .toEqual([{ id: trigger.id, at: T0, kind: 'user', text: original }])
@@ -255,7 +255,7 @@ describe('same-audience accepted ticket capture (#79 T04/D4)', () => {
     const { host } = await makeHost()
     const original = '换代之后也要记得我的原话'
     const trigger = privateTrigger('rotate-1', original)
-    // Mark the Dialogue role cold BEFORE accepting: ackEmojiEnabled=false schedules the ack Dialogue turn as a
+    // Mark the Dialogue role cold BEFORE accepting: the direct acknowledgement schedules the ack Dialogue turn as a
     // microtask inside acceptThroughBrain, and its rotateColdRole runs as soon as that turn starts. Writing the old
     // activity after accept would race the already-rotated (or about-to-rotate) turn and miss the rotation.
     host.runtime.store.set(KV.router.roleActivity(LOGICAL_PRIVATE), {
