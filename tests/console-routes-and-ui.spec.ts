@@ -1,7 +1,7 @@
 // @vitest-environment jsdom
 /**
- * T07 (#30): six-tab console shell, legacy route migration, orchestration sub-page mapping and the pure UI
- * helpers that encode health, field-limit and degraded-state behavior. No new test dependency is introduced:
+ * T07 (#30): seven-tab console shell, legacy route migration, orchestration sub-page mapping, the sticker library
+ * page (#88) and the pure UI helpers that encode health, field-limit and degraded-state behavior. No new test dependency is introduced:
  * jsdom + react-dom cover the shell, and the rest is plain data.
  */
 import { act, createElement } from 'react'
@@ -14,6 +14,7 @@ import { fieldBudget, profileDraft } from '../src/client/myfish.tsx'
 import { consoleHealthTone } from '../src/client/overview.tsx'
 import { isCredentialKey, publicEntries, qqDraft, qqEntriesFromDraft, qqInstalled, qqPatchFromDraft, qqSyncDraft } from '../src/client/qq.tsx'
 import { HOME, TABS, initialLocation, parseRoute } from '../src/client/route.ts'
+import { parseStickerTagsInput, stickerCapacityPercent, stickerReasonText, stickerUploadRejection } from '../src/client/stickers.tsx'
 import type { T } from '../src/client/text.ts'
 import type { ConsoleMemoryInstalledView, ConsoleMemoryView } from '../src/client/api.ts'
 
@@ -31,13 +32,15 @@ afterEach(() => {
   document.body.replaceChildren()
 })
 
-it('defines exactly the six primary tabs with bilingual labels and the MyFish Console brand', () => {
-  expect(TABS).toEqual(['overview', 'profile', 'qq', 'memory', 'orchestration', 'settings'])
+it('defines exactly the seven primary tabs with bilingual labels and the MyFish Console brand', () => {
+  expect(TABS).toEqual(['overview', 'profile', 'qq', 'memory', 'stickers', 'orchestration', 'settings'])
   for (const tab of TABS) {
     expect(zh[`tab.${tab}` as DshSuperagentKey]).toBeTruthy()
     expect(en[`tab.${tab}` as DshSuperagentKey]).toBeTruthy()
   }
   expect(zh['tab.profile']).toBe('档案与人格')
+  expect(zh['tab.stickers']).toBe('表情包')
+  expect(en['tab.stickers']).toBe('Stickers')
   expect(zh.title).toBe('MyFish 控制台')
   expect(en.title).toBe('MyFish Console')
   expect(zh.panel).toBe('MyFish')
@@ -57,7 +60,8 @@ it('keeps every locale key bilingual with matching placeholders', () => {
   expect(keys.filter(key => placeholders(zh[key]).join() !== placeholders(en[key]).join())).toEqual([])
 })
 
-it('migrates every legacy route to the six-tab shape and drops unknown filters', () => {
+it('migrates every legacy route to the seven-tab shape and drops unknown filters', () => {
+  expect(parseRoute({ page: 'stickers' })).toEqual({ page: 'stickers' })
   expect(parseRoute({ page: 'myfish' })).toEqual({ page: 'profile' })
   expect(parseRoute({ page: 'source' })).toEqual({ page: 'orchestration', query: { tab: 'source' } })
   expect(parseRoute({ page: 'trigger', query: { filter: 'recent' } }))
@@ -201,7 +205,20 @@ it('flattens the redacted memory config with provenance and drops credential-nam
   ])
 })
 
-it('renders the six-tab shell around the unified overview route', async () => {
+it('pre-checks sticker uploads and parses tag drafts for the sticker library page', () => {
+  expect(parseStickerTagsInput('摸鱼, 开心 #摸鱼  大笑，无语 震惊')).toEqual(['摸鱼', '开心', '大笑'])
+  expect(parseStickerTagsInput('')).toEqual([])
+  expect(stickerUploadRejection({ name: 'good.png', size: 1024, type: 'image/png' })).toBeNull()
+  expect(stickerUploadRejection({ name: 'good.webp', size: 1024, type: '' })).toBeNull()
+  expect(stickerUploadRejection({ name: 'notes.txt', size: 1024, type: 'text/plain' })).toBe('invalid_format')
+  expect(stickerUploadRejection({ name: 'huge.png', size: 5 * 1024 * 1024 + 1, type: 'image/png' })).toBe('too_large')
+  expect(stickerCapacityPercent(1, 4)).toBe(25)
+  expect(stickerCapacityPercent(9, 0)).toBe(0)
+  expect(stickerReasonText(translator(zh), 'too_large')).toBe(zh['stickerReject.too_large'])
+  expect(stickerReasonText(translator(zh), 'some_new_code')).toBe('some_new_code')
+})
+
+it('renders the seven-tab shell around the unified overview route', async () => {
   const requests: string[] = []
   vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL) => {
     const path = new URL(String(input), 'http://127.0.0.1').pathname.replace('/orchestrator/api/', '')
@@ -227,6 +244,57 @@ it('renders the six-tab shell around the unified overview route', async () => {
     expect(container.querySelector('h1')?.textContent).toBe(zh.title)
     expect(requests).toContain('console/overview')
     expect(requests).toContain('overview')
+  } finally {
+    await act(async () => { root.unmount() })
+    container.remove()
+  }
+})
+
+it('parses the stickers route, renders the sticker library and loads previews from the controlled route', async () => {
+  sessionStorage.setItem('dsh-superagent/route', JSON.stringify({ route: { page: 'stickers' }, stack: [] }))
+  const requests: string[] = []
+  const list = {
+    installed: true,
+    stickers: [{
+      id: 'sticker-1', filename: '摸鱼.png', mime: 'image/png', bytes: 1024, sha256: 'a'.repeat(64), tags: ['摸鱼'],
+      source: 'user_console', createdAt: '2026-12-30T00:00:00.000Z', lastSentAt: null,
+    }],
+    tags: [
+      { tag: '摸鱼', count: 1, preset: true, fallback: false },
+      { tag: '待整理', count: 0, preset: false, fallback: true },
+    ],
+    presetTags: ['摸鱼'],
+    fallbackTag: '待整理',
+    capacity: { count: 1, maxCount: 500, totalBytes: 1024, maxTotalBytes: 200 * 1024 * 1024, maxImageBytes: 5 * 1024 * 1024 },
+    generatedAt: '2026-12-30T00:00:00.000Z',
+  }
+  vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL) => {
+    const path = new URL(String(input), 'http://127.0.0.1').pathname.replace('/orchestrator/api/', '')
+    requests.push(path)
+    if (path === 'state') return Response.json({ masterId: 'master', setup: undefined,
+      load: { running: 0, queued: 0, maxWorkers: 1 }, paused: false })
+    if (path === 'console/stickers') return Response.json(list)
+    if (path === 'console/stickers/sticker-1/preview') return Response.json({ id: 'sticker-1', mime: 'image/png', bytes: 1024,
+      dataUrl: 'data:image/png;base64,AAAA' })
+    return Response.json({ error: 'unavailable' }, { status: 503 })
+  }))
+  const container = document.createElement('div')
+  document.body.append(container)
+  const root = createRoot(container)
+  try {
+    await act(async () => { root.render(createElement(App, { t: translator(zh), openSession: async () => {}, deploymentForm: undefined })) })
+    await act(async () => { await new Promise(resolve => setTimeout(resolve, 0)) })
+    await vi.waitFor(() => expect(container.textContent).toContain(zh['stickers.capacity']))
+    await vi.waitFor(() => expect(container.querySelector('img')?.getAttribute('src')).toBe('data:image/png;base64,AAAA'))
+    expect([...container.querySelectorAll<HTMLElement>('[role="tab"]')].map(tab => tab.textContent))
+      .toEqual(TABS.map(tab => zh[`tab.${tab}` as DshSuperagentKey]))
+    const text = container.textContent ?? ''
+    expect(text).toContain(zh['stickers.upload'])
+    expect(text).toContain(zh['stickers.all'])
+    expect(text).toContain('待整理')
+    expect(text).toContain('摸鱼.png')
+    expect(requests).toContain('console/stickers')
+    expect(requests).toContain('console/stickers/sticker-1/preview')
   } finally {
     await act(async () => { root.unmount() })
     container.remove()

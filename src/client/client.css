@@ -380,3 +380,23 @@ a.dt-btn, a.dt-btn:hover { text-decoration: none; }
 .dt-admission-slot { display: inline-flex; flex: none; width: 16px; }
 .dt-info-warn { color: var(--dsw-alias-state-warn-primary); }
 .dt-field-segmented { max-width: 240px; }
+/* T06 #88: chat sticker library page. */
+.dt-stickers-meter { position: relative; height: 6px; border-radius: 3px; background: var(--dsw-alias-interactive-bg-hover); overflow: hidden; }
+.dt-stickers-meter-fill { display: block; height: 100%; border-radius: 3px; background: var(--dsw-alias-brand-primary); }
+.dt-stickers-upload { display: flex; flex-direction: column; gap: 12px; }
+.dt-stickers-drop { display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 8px; padding: 16px; border: 1px dashed var(--dsw-alias-border-l3); border-radius: 12px; text-align: center; }
+.dt-stickers-drop-active { border-color: var(--dsw-alias-brand-primary); background: var(--dsw-alias-interactive-bg-hover); }
+.dt-stickers-file { display: none; }
+.dt-stickers-upload-tags { max-width: 420px; }
+.dt-stickers-filters { gap: 6px; }
+.dt-stickers-grid { list-style: none; margin: 0; padding: 0; display: grid; grid-template-columns: repeat(auto-fill, minmax(180px, 1fr)); gap: 12px; }
+.dt-stickers-item { display: flex; flex-direction: column; gap: 8px; min-width: 0; padding: 10px; border: 0.5px solid var(--dsw-alias-border-l3); border-radius: 12px; }
+.dt-stickers-thumb { display: flex; align-items: center; justify-content: center; width: 100%; aspect-ratio: 1 / 1; overflow: hidden; border-radius: 8px; background: var(--dsw-alias-bg-layer-2); color: var(--dsw-alias-label-caption); }
+.dt-stickers-thumb img { display: block; max-width: 100%; max-height: 100%; object-fit: contain; }
+.dt-stickers-thumb-loading { min-height: 96px; }
+.dt-stickers-item-body { display: flex; flex-direction: column; gap: 6px; min-width: 0; }
+.dt-stickers-item-name { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 13px; line-height: 20px; font-weight: 500; }
+.dt-stickers-tags { display: flex; flex-wrap: wrap; align-items: center; gap: 4px; }
+.dt-stickers-edit { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; }
+.dt-stickers-edit .dt-input { flex: 1 1 120px; min-width: 0; }
+.dt-stickers-actions { display: flex; align-items: center; gap: 6px; }
