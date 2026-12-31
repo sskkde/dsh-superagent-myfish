@@ -453,7 +453,7 @@ describe('inbound image attachments and owner-driven ingest tools (#99)', () => 
       readImage: vi.fn(),
     }
     host.ctx.reflect.provide('attachments', attachmentService as never)
-    const llm = host.ctx.get('llm' as never) as {
+    const llm = host.ctx.get('llm' as never) as unknown as {
       prepareCall?: (config: { provider: string; model: string }, signal?: AbortSignal) => Promise<{
         inputModalities: string[]
         config: { provider: string; model: string }
@@ -483,7 +483,7 @@ describe('inbound image attachments and owner-driven ingest tools (#99)', () => 
 
   it('treats a failed model capability lookup as image-capable and only explicit text-only arrays as false', async () => {
     const host = await makeHost()
-    const llm = host.ctx.get('llm' as never) as {
+    const llm = host.ctx.get('llm' as never) as unknown as {
       resolveModelInfo?: (provider: string, model: string, signal?: AbortSignal) => Promise<{ inputModalities?: string[] }>
     }
     const runtime = host.runtime as unknown as { modelSupportsImages(agent: unknown): Promise<boolean> }
