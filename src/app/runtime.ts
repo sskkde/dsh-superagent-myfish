@@ -106,7 +106,7 @@ import { mainTools, type MainToolsHost } from './tools/main.ts'
 import { executorTools, type ExecutorToolsHost, type WorkerToolBundleRequest } from './tools/executor.ts'
 import { issueToolBundleApproval, type ToolBundleApplyResult } from '../router/tool-bundle-management.ts'
 import { classifyBundleRequest } from '../router/tool-bundle-policy.ts'
-import { createUserMessage, type GenerateOptions, type LlmCallConfig, type PreparedLlmCall, type StreamChunk } from '@deepseek-ai/dsh-llm'
+import { createUserMessage, type LlmCallConfig, type PreparedLlmCall } from '@deepseek-ai/dsh-llm'
 import type { ImageAttachmentRef, ImageMediaType } from '@deepseek-ai/dsh-attachment'
 import { z } from 'zod'
 import { validateDialogueFinal, executionStateProjection } from '../core/replies.ts'
@@ -3328,38 +3328,36 @@ export class Runtime extends Service implements SourceHost {
         } catch { return undefined }
     }
     /**
-     * T05 (#99): production sticker reviewer bound to the existing Dialogue lightweight multimodal route. It uses the
-     * host attachment store for a durable image reference and the host LLM stream seam; when either service, the
-     * prepared call's image modality, or the route is unavailable it degrades to undefined/throw so ingest safely
-     * falls back to `待整理` (tag mode) or rejects the candidate (quality mode). No network or model call happens here.
+     * T05 (#99): production sticker reviewer bound to the existing Dialogue lightweight multimodal route. The wrapper
+     * is always returned and resolves the host attachment store and LLM service lazily on every review call, so a
+     * Runtime constructed before those services mount still reviews once they are available. Missing services, the
+     * prepared call's image modality, or the route are surfaced as throws so ingest safely falls back to `待整理`
+     * (tag mode) or rejects the candidate (quality mode). No network or model call happens here.
      */
-    private createStickerReviewer(): StickerVisionReviewer | undefined {
-        const attachments = this.ctx.get('attachments' as never) as
-            | { saveImage?: (input: { data: Buffer; mediaType: ImageMediaType; name: string }) => Promise<ImageAttachmentRef> } | undefined
-        const llm = this.ctx.get('llm' as never) as
-            | {
-                prepareCall?: (config: LlmCallConfig, signal?: AbortSignal) => Promise<PreparedLlmCall>
-                stream?: (options: GenerateOptions) => AsyncIterable<StreamChunk>
-            } | undefined
-        if (attachments === undefined || llm === undefined) return undefined
-        if (typeof attachments.saveImage !== 'function' || typeof llm.prepareCall !== 'function' || typeof llm.stream !== 'function') return undefined
-        const attachmentService = attachments
-        const llmService = llm
-        const saveImage = attachments.saveImage!
-        const prepareCall = llm.prepareCall!
+    private createStickerReviewer(): StickerVisionReviewer {
         const runtime = this
         return {
             async reviewImage(request: StickerVisionReviewRequest): Promise<StickerVisionReview> {
+                const attachments = runtime.ctx.get('attachments' as never) as
+                    | { saveImage?: (input: { data: Buffer; mediaType: ImageMediaType; name: string }) => Promise<ImageAttachmentRef> } | undefined
+                const llm = runtime.ctx.get('llm' as never) as
+                    | { prepareCall?: (config: LlmCallConfig, signal?: AbortSignal) => Promise<PreparedLlmCall> } | undefined
                 const route = runtime.dialogueModelRoute()
                 if (route === undefined) throw new Error('STICKER_REVIEW_ROUTE_UNAVAILABLE')
-                const prepared = await prepareCall.call(llmService, {
-                    provider: route.provider, model: route.model, maxTokens: 200, temperature: 0,
-                    ...(route.reasoningEffort === undefined ? {} : { reasoningEffort: route.reasoningEffort as never }),
+                if (attachments === undefined || llm === undefined) throw new Error('STICKER_REVIEW_SERVICES_UNAVAILABLE')
+                const saveImage = attachments.saveImage
+                const prepareCall = llm.prepareCall
+                if (typeof saveImage !== 'function' || typeof prepareCall !== 'function') {
+                    throw new Error('STICKER_REVIEW_SERVICES_UNAVAILABLE')
+                }
+                const prepared = await prepareCall.call(llm, {
+                    provider: route.provider, model: route.model, maxTokens: 512, temperature: 0,
                 }, request.signal)
                 if (Array.isArray(prepared.inputModalities) && !prepared.inputModalities.includes('image')) {
                     throw new Error('STICKER_REVIEW_MODEL_NO_IMAGE')
                 }
-                const saved = await saveImage.call(attachmentService, {
+                if (typeof prepared.stream !== 'function') throw new Error('STICKER_REVIEW_STREAM_UNAVAILABLE')
+                const saved = await saveImage.call(attachments, {
                     data: Buffer.from(request.image), mediaType: request.mime, name: `sticker-${request.sha256.slice(0, 12)}`,
                 })
                 const instructions = request.mode === 'quality'
@@ -5546,15 +5544,10 @@ export class Runtime extends Service implements SourceHost {
         const data = read.data
         const ingest = this.stickerIngest
         const tags = (args.tags ?? []).map(tag => tag.trim()).filter(tag => tag !== '')
-        let result: Awaited<ReturnType<StickerIngestService['ingestFromConsole']>> | undefined
+        let result: Awaited<ReturnType<StickerIngestService['ingestFromPrivateChat']>> | undefined
         try {
-            if (tags.length > 0) {
-                if (typeof ingest.ingestFromConsole !== 'function') return { ok: false, code: 'STICKER_INGEST_UNAVAILABLE' }
-                result = await ingest.ingestFromConsole({ buffer: data, tags })
-            } else {
-                if (typeof ingest.ingestFromPrivateChat !== 'function') return { ok: false, code: 'STICKER_INGEST_UNAVAILABLE' }
-                result = await ingest.ingestFromPrivateChat({ buffer: data })
-            }
+            if (typeof ingest.ingestFromPrivateChat !== 'function') return { ok: false, code: 'STICKER_INGEST_UNAVAILABLE' }
+            result = await ingest.ingestFromPrivateChat(tags.length > 0 ? { buffer: data, tags } : { buffer: data })
         } catch { return { ok: false, code: 'STICKER_INGEST_FAILED' } }
         if (result === undefined) return { ok: false, code: 'STICKER_INGEST_FAILED' }
         if (!result.ok) return { ok: false, code: 'STICKER_INGEST_REJECTED', reason: result.reason }
@@ -7543,7 +7536,7 @@ export class Runtime extends Service implements SourceHost {
             try {
                 const info = await llm.resolveModelInfo(provider, model, this.lifetime)
                 return !Array.isArray(info?.inputModalities) || info.inputModalities.includes('image')
-            } catch { return false }
+            } catch { return true }
         } catch { return true }
     }
     /**
@@ -7672,9 +7665,13 @@ export class Runtime extends Service implements SourceHost {
         try {
             const seed = rotated ? this.roleHandoffSeed(job.logicalSessionId, 'dialogue') : ''
             const group = job.audience === 'group'
-            let stickerTags: string[] = []
-            try { stickerTags = this.stickerStore.listAvailableTags() } catch { /* a damaged index must not break chatting */ }
-            let reply = await this.askDialogue(job, agent, `${job.prompt}${dialogueToolProtocol(dialogue, notice, resultDelivery, group)}${dialogueStickerTagPrompt(stickerTags)}${seed}\n\n现在时间：${now}`, true, inboundRef)
+            let stickerPrompt = ''
+            if (!notice) {
+                let stickerTags: string[] = []
+                try { stickerTags = this.stickerStore.listAvailableTags() } catch { /* a damaged index must not break chatting */ }
+                stickerPrompt = dialogueStickerTagPrompt(stickerTags)
+            }
+            let reply = await this.askDialogue(job, agent, `${job.prompt}${dialogueToolProtocol(dialogue, notice, resultDelivery, group)}${stickerPrompt}${seed}\n\n现在时间：${now}`, true, inboundRef)
             if (controller.signal.aborted) state.interrupted = true
             // D7: no tool call + a non-empty bare text -> one short correction round; never silently lose a real
             // sentence. The first text need not already pass validation: any direct text is the wrong protocol.
@@ -7700,7 +7697,8 @@ export class Runtime extends Service implements SourceHost {
                 } else {
                     await this.dialogueFallbackOrSilent(state)
                 }
-            } else if (!state.interrupted && state.sent.length === 0
+            } else if (!state.interrupted
+                && (state.notice ? state.bubbles === 0 : state.sent.length === 0)
                 && (state.notice || state.resultDelivery || (state.emojiSuccesses === 0 && !state.concluded))) {
                 // D1: a task notice must always end with its one complete text bubble — even if the model only reacted
                 // with an emoji or finished `done` without text. Ordinary chat may end silently only when it did not
@@ -7910,6 +7908,7 @@ export class Runtime extends Service implements SourceHost {
         const state = this.dialogueToolTurns.get(logicalSessionId)
         const refused = this.dialogueToolGuard(state, exec)
         if (refused !== undefined || state === undefined) return { ok: false, code: refused ?? 'DIALOGUE_TURN_NOT_ACTIVE' }
+        if (state.notice) return { ok: false, code: 'STICKER_NOTICE_FORBIDDEN' }
         if (!Number.isFinite(state.stickers)) state.stickers = 0
         const tag = typeof args.tag === 'string' ? args.tag.trim() : ''
         if (tag === '') return { ok: false, code: 'STICKER_TAG_INVALID' }
@@ -8014,7 +8013,9 @@ export class Runtime extends Service implements SourceHost {
     /** T05 (#99): bounded global/session recent-sticker memory used to avoid consecutive repeats. */
     private rememberStickerSent(logicalSessionId: string, stickerId: string): void {
         const push = (list: string[], id: string, limit: number): void => {
-            if (!list.includes(id)) list.push(id)
+            const existing = list.indexOf(id)
+            if (existing >= 0) list.splice(existing, 1)
+            list.push(id)
             while (list.length > limit) list.shift()
         }
         push(this.stickerRecentIds, stickerId, STICKER_RECENT_GLOBAL_LIMIT)

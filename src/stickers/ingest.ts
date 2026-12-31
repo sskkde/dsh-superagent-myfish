@@ -468,8 +468,15 @@ export class StickerIngestService {
   }
 
   /** Master-private chat image: validate, auto-tag (existing tags first, 1–3, fallback `待整理`), deduplicate and store. */
-  async ingestFromPrivateChat(input: { buffer: Uint8Array; filename?: string; signal?: AbortSignal }): Promise<StickerIngestResult> {
-    return await this.#ingestTagged({ buffer: input.buffer, source: 'qq_private', filename: input.filename, suggestedTags: [], signal: input.signal })
+  async ingestFromPrivateChat(input: { buffer: Uint8Array; filename?: string; tags?: readonly string[]; signal?: AbortSignal }): Promise<StickerIngestResult> {
+    return await this.#ingestTagged({
+      buffer: input.buffer,
+      source: 'qq_private',
+      filename: input.filename,
+      explicitTags: input.tags,
+      suggestedTags: [],
+      signal: input.signal,
+    })
   }
 
   /** Console upload: explicit tags bypass the model; without tags the same auto-tagging/fallback path applies. */

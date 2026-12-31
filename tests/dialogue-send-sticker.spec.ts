@@ -6,12 +6,13 @@
  * All network, reviewer, model and Outbox effects are injected fakes; no test touches the network or a real model.
  */
 import { afterEach, describe, expect, it, vi } from 'vitest'
-import type { ChannelRef, Ticket, Trigger } from '../src/core/index.ts'
+import { key, type ChannelRef, type Ticket, type Trigger } from '../src/core/index.ts'
 import { ALLOWED_LOCAL_TOOLS, assertLocalToolSurface } from '../src/app/sessions.ts'
 import { executorTools } from '../src/app/tools/executor.ts'
 import { SettingsSchema } from '../src/policy.ts'
 import {
   StickerIngestService,
+  StickerStore,
   type StickerFetch,
   type StickerHostResolver,
   type StickerVisionReviewer,
@@ -208,6 +209,41 @@ describe('Dialogue sticker prompt and send_sticker (#99)', () => {
     await finishDialogueTurn(host, state)
   })
 
+  it('never injects sticker tags into a task notice and refuses send_sticker there', async () => {
+    const host = await makeHost()
+    addSticker(host, ['摸鱼'], 15)
+    const trigger = qqTrigger('dialogue-notice-sticker', '审批回来了', privateChannel())
+    const send = vi.spyOn(host.runtime.outbox, 'send').mockImplementation(() => {})
+    const logical = `dialogue:private:${OWNER}`
+    ;(host.runtime as unknown as {
+      enqueueApprovalStatus(trigger: Trigger, channel: ChannelRef, id: string, status: string): void
+    }).enqueueApprovalStatus(trigger, trigger.channel!, 'approval-123', 'approved')
+    await until(() => {
+      const sessionId = host.runtime.roleSessions.agentSessionIdOf(logical)
+      return sessionId !== undefined && host.deliveries.mock.calls.some(([call]) => call.sessionId === sessionId)
+    })
+    const sessionId = host.runtime.roleSessions.agentSessionIdOf(logical)!
+    const initial = host.deliveries.mock.calls.find(([call]) => call.sessionId === sessionId)![0].text
+    expect(initial).not.toContain('当前可用表情包标签')
+    expect(initial).not.toContain('摸鱼')
+    const agent = agentOf(host, sessionId)
+    stateAppendix(agent, 'assistant-notice-sticker')
+    expect(await runDialogueTool(host, sessionId, 'send_sticker', { tag: '摸鱼' }))
+      .toEqual({ ok: false, code: 'STICKER_NOTICE_FORBIDDEN' })
+    expect(send).not.toHaveBeenCalled()
+    expect(host.runtime.stickerStore.list({ tag: '摸鱼' })[0]?.lastSentAt).toBeNull()
+    expect(await runDialogueTool(host, sessionId, 'finish_turn', { mode: 'done' }))
+      .toMatchObject({ ok: true, mode: 'done', bubbles: 0, stickers: 0 })
+    agent.status = 'idle'
+    await until(() => !dialogueToolTurns(host).has(logical))
+    expect(send).toHaveBeenCalledTimes(1)
+    expect(send.mock.calls[0]![0]).toMatchObject({
+      id: `${key('approval-status', 'approval-123', trigger.id)}:b0`,
+      text: '审批已通过。',
+    })
+    expect(send.mock.calls[0]![0].sticker).toBeUndefined()
+  })
+
   it('sends a sticker in private and group chats, rejects a second sticker in the same turn, and finishes with done', async () => {
     const host = await makeHost()
     const record = addSticker(host, ['摸鱼'], 3)
@@ -253,26 +289,30 @@ describe('Dialogue sticker prompt and send_sticker (#99)', () => {
     await until(() => !dialogueToolTurns(host).has(groupTurn.logical))
   })
 
-  it('avoids repeating the same image when a tag has at least two candidates', async () => {
+  it('avoids consecutive repeats across same-tag turns and keeps recent sticker ids in MRU order', async () => {
     const host = await makeHost()
+    host.runtime.stickerStore = new StickerStore({ stateDir: host.directory, random: () => 0.99 })
     addSticker(host, ['摸鱼'], 4)
     addSticker(host, ['摸鱼'], 5)
     vi.spyOn(host.runtime.outbox, 'send').mockImplementation(() => {})
-    const firstTrigger = qqTrigger('dialogue-no-repeat-1', '再来一张', privateChannel())
-    const firstTurn = await startDialogue(host, firstTrigger)
-    stateAppendix(firstTurn.agent, 'assistant-no-repeat-1')
-    const first = await runDialogueTool(host, firstTurn.sessionId, 'send_sticker', { tag: '摸鱼' })
-    expect(first.ok).toBe(true)
-    const firstStickerId = first.sticker_id as string
-    await finishDialogueTurn(host, firstTurn)
-
-    const secondTrigger = qqTrigger('dialogue-no-repeat-2', '再来一张', privateChannel())
-    const secondTurn = await startDialogue(host, secondTrigger)
-    stateAppendix(secondTurn.agent, 'assistant-no-repeat-2')
-    const second = await runDialogueTool(host, secondTurn.sessionId, 'send_sticker', { tag: '摸鱼' })
-    expect(second.ok).toBe(true)
-    expect(second.sticker_id).not.toBe(firstStickerId)
-    await finishDialogueTurn(host, secondTurn)
+    const stickers: string[] = []
+    for (let index = 0; index < 4; index += 1) {
+      const trigger = qqTrigger(`dialogue-no-repeat-${index + 1}`, '再来一张', privateChannel())
+      const turn = await startDialogue(host, trigger)
+      stateAppendix(turn.agent, `assistant-no-repeat-${index + 1}`)
+      const sent = await runDialogueTool(host, turn.sessionId, 'send_sticker', { tag: '摸鱼' })
+      expect(sent.ok).toBe(true)
+      stickers.push(sent.sticker_id as string)
+      await finishDialogueTurn(host, turn)
+      if (index === 2) {
+        expect(stickers[2]).not.toBe(stickers[1])
+        expect((host.runtime as unknown as { stickerRecentIds: string[] }).stickerRecentIds)
+          .toEqual([stickers[1], stickers[2]])
+      }
+    }
+    expect(stickers[3]).not.toBe(stickers[2])
+    expect((host.runtime as unknown as { stickerRecentIds: string[] }).stickerRecentIds)
+      .toEqual([stickers[2], stickers[3]])
   })
 
   it('serializes send_bubble and send_sticker through the same bubbleTail and preserves summary order', async () => {
@@ -404,6 +444,58 @@ describe('owner-private auto-fill and group read-only isolation (#99)', () => {
 })
 
 describe('inbound image attachments and owner-driven ingest tools (#99)', () => {
+  it('reviews a private-chat image after attachments and the prepared LLM call mount lazily', async () => {
+    const host = await makeHost()
+    const attachmentService = {
+      saveImage: vi.fn(async (input: { data: Buffer; mediaType: string; name: string }) => ({
+        attachmentId: 'att-review-1', mediaType: input.mediaType, bytes: input.data.byteLength, width: 64, height: 64,
+      })),
+      readImage: vi.fn(),
+    }
+    host.ctx.reflect.provide('attachments', attachmentService as never)
+    const llm = host.ctx.get('llm' as never) as {
+      prepareCall?: (config: { provider: string; model: string }, signal?: AbortSignal) => Promise<{
+        inputModalities: string[]
+        config: { provider: string; model: string }
+        stream: () => AsyncIterable<{ type: 'text-delta'; text: string }>
+      }>
+    }
+    const prepareCall = vi.fn(async (config: { provider: string; model: string }) => ({
+      inputModalities: ['text', 'image'],
+      config: { provider: config.provider, model: config.model },
+      async *stream() { yield { type: 'text-delta' as const, text: '{"tags":["摸鱼"]}' } },
+    }))
+    llm.prepareCall = prepareCall as never
+
+    const result = await host.runtime.stickerIngest.ingestFromPrivateChat({ buffer: png(64, 64, 70) })
+    expect(result).toMatchObject({ ok: true, status: 'added', tagsApplied: ['摸鱼'], fallbackUsed: false })
+    if (result.ok) {
+      expect(result.record.source).toBe('qq_private')
+      expect(result.record.tags).toEqual(['摸鱼'])
+    }
+    expect(attachmentService.saveImage).toHaveBeenCalledTimes(1)
+    expect(prepareCall).toHaveBeenCalledTimes(1)
+    expect(prepareCall.mock.calls[0]![0]).toMatchObject({
+      provider: 'host-provider', model: 'host-model', maxTokens: 512, temperature: 0,
+    })
+    expect(prepareCall.mock.calls[0]![0]).not.toHaveProperty('reasoningEffort')
+  })
+
+  it('treats a failed model capability lookup as image-capable and only explicit text-only arrays as false', async () => {
+    const host = await makeHost()
+    const llm = host.ctx.get('llm' as never) as {
+      resolveModelInfo?: (provider: string, model: string, signal?: AbortSignal) => Promise<{ inputModalities?: string[] }>
+    }
+    const runtime = host.runtime as unknown as { modelSupportsImages(agent: unknown): Promise<boolean> }
+    const agent = { options: { provider: 'host-provider', model: 'host-model' } }
+    llm.resolveModelInfo = vi.fn(async () => { throw new Error('capability unavailable') })
+    expect(await runtime.modelSupportsImages(agent)).toBe(true)
+    llm.resolveModelInfo = vi.fn(async () => ({ inputModalities: ['text'] }))
+    expect(await runtime.modelSupportsImages(agent)).toBe(false)
+    llm.resolveModelInfo = vi.fn(async () => ({ inputModalities: ['text', 'image'] }))
+    expect(await runtime.modelSupportsImages(agent)).toBe(true)
+  })
+
   it('passes controlled trigger image attachments to Dialogue and Brain model input and ignores malformed refs', async () => {
     const host = await makeHost()
     const image = png(64, 64, 10)
@@ -457,7 +549,9 @@ describe('inbound image attachments and owner-driven ingest tools (#99)', () => 
     const brain = await startBrain(host, trigger)
 
     const stored = await host.runTool(brain.sessionId, 'sticker_ingest_current_image', { tags: ['摸鱼'] })
-    expect(stored).toMatchObject({ ok: true, status: 'added', tagsApplied: ['摸鱼'], fallbackUsed: false })
+    expect(stored).toMatchObject({
+      ok: true, status: 'added', tagsApplied: ['摸鱼'], fallbackUsed: false, sticker: { source: 'qq_private' },
+    })
     expect(attachmentService.readImage).toHaveBeenCalledWith(ref, expect.anything())
     expect(host.runtime.stickerStore.list({ tag: '摸鱼' })).toHaveLength(1)
     expect(JSON.stringify(stored)).not.toContain(host.directory)

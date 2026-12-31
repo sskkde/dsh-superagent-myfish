@@ -476,8 +476,9 @@ export class StickerStore {
 
   /**
    * Pick a random sticker carrying `tag` and stamp its `lastSentAt`.
-   * When at least two candidates exist, recently sent ids are excluded as long as another candidate remains;
-   * a lone candidate may repeat. Returns null for an unknown or empty tag.
+   * When at least two candidates exist, recently sent ids are excluded as long as another candidate remains; if every
+   * candidate was sent recently, the most recently sent one is still excluded so two images never repeat back-to-back.
+   * A lone candidate may repeat. Returns null for an unknown or empty tag.
    */
   pickRandomByTag(tag: string, options: StickerPickOptions = {}): StickerRecord | null {
     const key = tag.trim()
@@ -488,7 +489,32 @@ export class StickerStore {
     if (candidates.length >= 2 && options.recentIds && options.recentIds.length > 0) {
       const recent = new Set(options.recentIds)
       const fresh = candidates.filter(record => !recent.has(record.id))
-      if (fresh.length > 0) candidates = fresh
+      if (fresh.length > 0) {
+        candidates = fresh
+      } else {
+        // Every candidate is recent: never immediately repeat the last one sent. `recentIds` is ordered oldest -> newest
+        // (MRU at the end), so scan backwards for the newest candidate in it; fall back to the newest `lastSentAt`.
+        let latestId: string | undefined
+        for (let index = options.recentIds.length - 1; index >= 0; index -= 1) {
+          const id = options.recentIds[index]
+          if (id !== undefined && candidates.some(record => record.id === id)) {
+            latestId = id
+            break
+          }
+        }
+        if (latestId === undefined) {
+          let latest: StickerRecord | undefined
+          for (const record of candidates) {
+            if (record.lastSentAt === null) continue
+            if (latest === undefined || record.lastSentAt > (latest.lastSentAt ?? '')) latest = record
+          }
+          latestId = latest?.id
+        }
+        if (latestId !== undefined) {
+          const withoutLatest = candidates.filter(record => record.id !== latestId)
+          if (withoutLatest.length > 0) candidates = withoutLatest
+        }
+      }
     }
     const roll = this.#random()
     const bounded = Number.isFinite(roll) ? Math.min(Math.max(roll, 0), 0.999999999) : 0

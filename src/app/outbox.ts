@@ -480,6 +480,7 @@ export class Outbox implements OutboxPort {
         // a crash or timeout conservatively means unknown, whatever the local code believes it "had time to do".
         if (receipt.roleSession !== undefined && (!this.dialogueDeliveryAllowed(receipt)
           || store.receipts.get(id)?.status !== 'pending')) {
+          forgetImage()
           this.dropDialogueReceipt(receipt, attemptId, staged)
           return
         }
@@ -582,6 +583,7 @@ export class Outbox implements OutboxPort {
     }
     if (receipt.roleSession !== undefined && (!this.dialogueDeliveryAllowed(receipt)
       || store.receipts.get(id)?.status !== 'pending')) {
+      forgetImage()
       this.dropDialogueReceipt(receipt)
       return
     }

@@ -601,18 +601,22 @@ export function createQqChannelHost(deps: QqChannelHostDeps): QqChannelHost {
       return { status: 'rejected', code: 'IMAGE_UNREADABLE', field: 'content.images' }
     }
     const attachmentRefs: QqAttachmentRef[] = []
+    const attachmentKinds: ('sticker' | 'image')[] = []
     if (deps.saveImage !== undefined) {
       for (const image of loadedImages) {
         try {
           const ref = await deps.saveImage({ data: image.buffer, mediaType: image.mime, name: image.name })
-          if (isPlainRecord(ref) && typeof ref.attachmentId === 'string' && ref.attachmentId !== '') attachmentRefs.push(ref)
+          if (isPlainRecord(ref) && typeof ref.attachmentId === 'string' && ref.attachmentId !== '') {
+            attachmentRefs.push(ref)
+            attachmentKinds.push(image.sticker ? 'sticker' : 'image')
+          }
         } catch { /* viewing is best effort; the chat still proceeds with the compact summary */ }
       }
     }
-    const imageKinds = loadedImages.map(image => image.sticker ? 'sticker' as const : 'image' as const)
+    const loadedKinds = loadedImages.map(image => image.sticker ? 'sticker' as const : 'image' as const)
     const imageSummary = loadedImages.length === 0 ? ''
-      : imageKinds.every(kind => kind === 'sticker') ? '[表情包]'
-        : imageKinds.some(kind => kind === 'sticker') ? '[表情包][图片]' : '[图片]'
+      : loadedKinds.every(kind => kind === 'sticker') ? '[表情包]'
+        : loadedKinds.some(kind => kind === 'sticker') ? '[表情包][图片]' : '[图片]'
     const triggerText = imageSummary === ''
       ? inbound.content.text
       : inbound.content.text.trim() === '' ? imageSummary : `${inbound.content.text} ${imageSummary}`
@@ -644,7 +648,7 @@ export function createQqChannelHost(deps: QqChannelHostDeps): QqChannelHost {
         injected: inbound.signals.injected,
         replayed: inbound.signals.replayed,
         audience: bound.value.audience,
-        ...(imageKinds.length > 0 ? { image_kinds: imageKinds } : {}),
+        ...(attachmentKinds.length > 0 ? { image_kinds: attachmentKinds } : {}),
         ...(attachmentRefs.length > 0 ? { attachments: attachmentRefs } : {}),
       },
     }

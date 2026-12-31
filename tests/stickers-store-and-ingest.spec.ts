@@ -324,6 +324,18 @@ describe('StickerStore', () => {
     expect(reopened.list({ tag: '摸鱼' }).every(item => item.lastSentAt !== null)).toBe(true)
   })
 
+  it('excludes the most recently sent candidate even when every candidate is recent', () => {
+    const store = new StickerStore({ stateDir: tempDir(), random: () => 0.99 })
+    const first = store.addImage({ buffer: uniqueImage(), source: 'user_console', tags: ['摸鱼'] })
+    const second = store.addImage({ buffer: uniqueImage(), source: 'user_console', tags: ['摸鱼'] })
+    if (!first.ok || !second.ok) throw new Error('expected two stickers')
+    const firstId = first.record.id
+    const secondId = second.record.id
+    // recentIds is ordered oldest -> newest; with every candidate recent, the last one must still be excluded.
+    expect(store.pickRandomByTag('摸鱼', { recentIds: [firstId, secondId] })?.id).toBe(firstId)
+    expect(store.pickRandomByTag('摸鱼', { recentIds: [secondId, firstId] })?.id).toBe(secondId)
+  })
+
   it('exposes a StickerConsolePort shared by the console and runtime', async () => {
     const store = new StickerStore({ stateDir: tempDir() })
     const reviewed = makeReviewer(() => ({ tags: ['摸鱼'] }))
@@ -581,6 +593,19 @@ describe('StickerIngestService review and ingestion', () => {
       expect(unreviewed.fallbackUsed).toBe(true)
     }
     expect(store.list()).toHaveLength(4)
+  })
+
+  it('keeps explicit private-chat tags on the qq_private source without calling the reviewer', async () => {
+    const reviewed = makeReviewer(() => ({ tags: ['大笑'] }))
+    const { store, service } = createIngest({ reviewer: reviewed.reviewer })
+    const result = await service.ingestFromPrivateChat({ buffer: uniqueImage(), tags: [' #摸鱼 ', '摸鱼'] })
+    expect(result).toMatchObject({ ok: true, status: 'added', tagsApplied: ['摸鱼'], fallbackUsed: false })
+    if (result.ok) {
+      expect(result.record.source).toBe('qq_private')
+      expect(result.record.tags).toEqual(['摸鱼'])
+    }
+    expect(reviewed.calls).toHaveLength(0)
+    expect(store.list({ tag: '摸鱼' })).toHaveLength(1)
   })
 
   it('ingests generated stickers through the agent_gen source with validation, dedup and quotas', async () => {

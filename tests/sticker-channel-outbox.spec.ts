@@ -114,6 +114,33 @@ describe('T04 Outbox sticker/image outbound (docs #98)', () => {
     expect(JSON.stringify(receipt)).not.toContain(base64)
     rig.close()
   })
+
+  it('drops a dialogue receipt and forgets its in-memory image bytes when dialogue delivery is not allowed', async () => {
+    const rig = outboxRig()
+    const bytes = pngBytes()
+    const id = 'intent-dialogue-sticker-dropped'
+    rig.outbox.send({
+      id,
+      channel: { source: 'qq', thread: '10001', address: { kind: 'private', conversation_id: '10001' } },
+      text: '', kind: 'reply',
+      sticker: {
+        kind: 'sticker', stickerId: 'sticker-1', tag: '摸鱼', mime: 'image/png',
+        contentBase64: bytes.toString('base64'), subType: 1, summary: '[动画表情]',
+      },
+      roleSession: {
+        role: 'dialogue', logicalSessionId: 'dialogue:private:10001', purpose: 'chat', generation: 1,
+        audience: 'private', agentSessionId: 'dialogue-session-1',
+      },
+    })
+    await rig.outbox.sent()
+
+    expect(rig.outbox.status(id)).toBe('dropped')
+    expect(rig.store.receipts.get(id)?.dropped?.reason).toBe('channelIgnored')
+    expect((rig.outbox as unknown as { imagePayloads: Map<string, unknown> }).imagePayloads.has(id)).toBe(false)
+    expect(rig.imageSends).toHaveLength(0)
+    expect(rig.textSends).toEqual([])
+    rig.close()
+  })
 })
 
 interface InboundRig {
@@ -129,7 +156,7 @@ interface InboundRig {
   close(): void
 }
 
-function inboundRig(): InboundRig {
+function inboundRig(options: { failSaveAt?: number } = {}): InboundRig {
   const dir = mkdtempSync(join(tmpdir(), 'sticker-inbound-'))
   dirs.push(dir)
   const store = new Store(join(dir, 'orchestrator.sqlite'), () => {})
@@ -138,6 +165,7 @@ function inboundRig(): InboundRig {
   const saved: { data: Uint8Array; mediaType: string; name: string }[] = []
   const fetched: string[] = []
   const ingested: { buffer: Uint8Array; filename?: string }[] = []
+  let saveAttempts = 0
   const channel = createQqChannelHost({
     store,
     receive: trigger => { received.push(trigger); return 'stored' },
@@ -146,6 +174,8 @@ function inboundRig(): InboundRig {
     sendViaBridge: async () => ({ status: 'sent' as const, message_id: 'TXT-1' }),
     fetchImage: async url => { fetched.push(url); return { ok: true as const, buffer: imageBytes } },
     saveImage: async input => {
+      saveAttempts += 1
+      if (saveAttempts === options.failSaveAt) throw new Error('saveImage failed')
       saved.push({ data: input.data, mediaType: input.mediaType, name: input.name })
       const ref: QqAttachmentRef = {
         attachmentId: `att-${saved.length}`, mediaType: input.mediaType, bytes: input.data.byteLength, width: 64, height: 64,
@@ -230,6 +260,31 @@ describe('T04 owner-private inbound images (docs #98)', () => {
     expect((trigger.meta.attachments as QqAttachmentRef[])).toHaveLength(1)
     expect(h.saved).toHaveLength(1)
     expect(h.ingested).toEqual([])
+    h.close()
+  })
+
+  it('keeps attachment refs and image kinds aligned when one saveImage call fails', async () => {
+    const h = inboundRig({ failSaveAt: 1 })
+    const receipt = await h.channel.handler(h.inbound('evt-partial-save', {
+      content: {
+        text: '看看这两张图',
+        images: [
+          imageItem({ kind: 'image', sub_type: 1, summary: '[动画表情]' }),
+          imageItem({ kind: 'image', sub_type: 0, url: 'https://example.invalid/b.png', file: 'b.png' }),
+        ],
+      },
+    }), { session_id: h.sessionId })
+    expect(receipt.status).toBe('accepted')
+    await Promise.resolve()
+
+    const trigger = h.received[0]!
+    expect(trigger.text).toBe('看看这两张图 [表情包][图片]')
+    expect(trigger.meta.image_kinds).toEqual(['image'])
+    const attachments = trigger.meta.attachments as QqAttachmentRef[]
+    expect(attachments).toHaveLength(1)
+    expect(attachments[0]?.attachmentId).toBe('att-1')
+    expect(h.saved).toHaveLength(1)
+    expect(h.ingested).toHaveLength(1)
     h.close()
   })
 
