@@ -23,12 +23,13 @@ const DIALOGUE_DEFAULTS = {
   typingEnabled: true,
   typingDebounceExtendEnabled: true,
   typingExtendMs: 1500,
-  ackEmojiEnabled: true,
-  ackDelayMs: 10_000,
+  ackEmojiEnabled: false,
+  ackDelayMs: 0,
 }
 
 let host: Host | undefined
 afterEach(async () => {
+  vi.useRealTimers()
   vi.restoreAllMocks()
   await host?.stop()
   host = undefined
@@ -36,6 +37,18 @@ afterEach(async () => {
 
 const waitFor = async (predicate: () => boolean): Promise<void> => {
   await vi.waitFor(() => { expect(predicate()).toBe(true) }, { timeout: 5_000, interval: 20 })
+}
+
+/** Run multi-bubble tool calls under fake setTimeout so the character-curve typing pause never costs real time. */
+async function withBubbleTimers<T>(work: () => Promise<T>): Promise<T> {
+  vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] })
+  try {
+    const pending = work()
+    await vi.advanceTimersByTimeAsync(5_000)
+    return await pending
+  } finally {
+    vi.useRealTimers()
+  }
 }
 
 async function startDialogueHost(dialogue: Partial<typeof DIALOGUE_DEFAULTS> = {}): Promise<Host> {
@@ -131,11 +144,14 @@ describe('Dialogue tool loop through the host executor (D1/D2/D4/D8)', () => {
     const agent = fakeAgent(h, sessionId)
     const send = vi.spyOn(h.runtime.outbox, 'send')
     agent.session.append('assistant/message', { message: { id: 'assistant-tool-loop', content: [] } })
+    const initial = h.deliveries.mock.calls.find(([call]) => call.sessionId === sessionId)![0].text
+    expect(initial).toContain('react_emoji')
+    expect(initial).toContain('send_bubble({text})')
 
-    const results = await Promise.all([
-      h.runTool(sessionId, 'send_bubble', { text: '第一句。', pause_ms: 0 }),
-      h.runTool(sessionId, 'send_bubble', { text: '第二句。', pause_ms: 0 }),
-    ])
+    const results = await withBubbleTimers(() => Promise.all([
+      h.runTool(sessionId, 'send_bubble', { text: '第一句。' }),
+      h.runTool(sessionId, 'send_bubble', { text: '第二句。' }),
+    ]))
     expect(results.every(result => result.ok === true)).toBe(true)
     expect(await h.runTool(sessionId, 'finish_turn', { mode: 'done' })).toMatchObject({ ok: true, bubbles: 2 })
     expect(send.mock.calls.map(([message]) => ({ id: message.id, text: message.text }))).toEqual([
@@ -157,7 +173,7 @@ describe('Dialogue tool loop through the host executor (D1/D2/D4/D8)', () => {
     const send = vi.spyOn(h.runtime.outbox, 'send')
     agent.session.append('assistant/message', { message: { id: 'assistant-single-bubble', content: [] } })
 
-    expect(await h.runTool(sessionId, 'send_bubble', { text: '单条回复。', pause_ms: 0 })).toMatchObject({ ok: true })
+    expect(await h.runTool(sessionId, 'send_bubble', { text: '单条回复。' })).toMatchObject({ ok: true })
     expect(await h.runTool(sessionId, 'finish_turn', { mode: 'done' })).toMatchObject({ ok: true, bubbles: 1 })
     expect(send.mock.calls.map(([message]) => ({ id: message.id, text: message.text })))
       .toEqual([{ id: `dialogue:${trigger.id}:b0`, text: '单条回复。' }])
@@ -175,11 +191,19 @@ describe('Dialogue tool loop through the host executor (D1/D2/D4/D8)', () => {
     const send = vi.spyOn(h.runtime.outbox, 'send')
     agent.session.append('assistant/message', { message: { id: 'assistant-group-limit', content: [] } })
 
-    expect((await h.runTool(sessionId, 'send_bubble', { text: '一', pause_ms: 0 })).ok).toBe(true)
-    expect((await h.runTool(sessionId, 'send_bubble', { text: '二', pause_ms: 0 })).ok).toBe(true)
-    const third = await h.runTool(sessionId, 'send_bubble', { text: '三', pause_ms: 0 })
-    expect(third.ok).toBe(false)
-    expect(['BUBBLE_LIMIT', 'TURN_CONCLUDED']).toContain(third.code)
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] })
+    let third: Record<string, unknown> | undefined
+    try {
+      expect((await h.runTool(sessionId, 'send_bubble', { text: '一' })).ok).toBe(true)
+      const second = h.runTool(sessionId, 'send_bubble', { text: '二' })
+      await vi.advanceTimersByTimeAsync(5_000)
+      expect((await second).ok).toBe(true)
+      third = await h.runTool(sessionId, 'send_bubble', { text: '三' })
+    } finally {
+      vi.useRealTimers()
+    }
+    expect(third?.ok).toBe(false)
+    expect(['BUBBLE_LIMIT', 'TURN_CONCLUDED']).toContain(third?.code)
     expect(send.mock.calls.map(([message]) => message.id)).toEqual([`dialogue:${trigger.id}:b0`, `dialogue:${trigger.id}:b1`])
     agent.status = 'idle'
   })
@@ -191,12 +215,21 @@ describe('Dialogue tool loop through the host executor (D1/D2/D4/D8)', () => {
     const agent = fakeAgent(h, sessionId)
     const send = vi.spyOn(h.runtime.outbox, 'send')
     agent.session.append('assistant/message', { message: { id: 'assistant-private-limit', content: [] } })
-    for (let index = 0; index < 4; index++) {
-      expect((await h.runTool(sessionId, 'send_bubble', { text: `第${index + 1}条`, pause_ms: 0 })).ok).toBe(true)
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] })
+    let fifth: Record<string, unknown> | undefined
+    try {
+      expect((await h.runTool(sessionId, 'send_bubble', { text: '第1条' })).ok).toBe(true)
+      for (let index = 1; index < 4; index++) {
+        const pending = h.runTool(sessionId, 'send_bubble', { text: `第${index + 1}条` })
+        await vi.advanceTimersByTimeAsync(5_000)
+        expect((await pending).ok).toBe(true)
+      }
+      fifth = await h.runTool(sessionId, 'send_bubble', { text: '第五条' })
+    } finally {
+      vi.useRealTimers()
     }
-    const fifth = await h.runTool(sessionId, 'send_bubble', { text: '第五条', pause_ms: 0 })
-    expect(fifth.ok).toBe(false)
-    expect(['BUBBLE_LIMIT', 'TURN_CONCLUDED']).toContain(fifth.code)
+    expect(fifth?.ok).toBe(false)
+    expect(['BUBBLE_LIMIT', 'TURN_CONCLUDED']).toContain(fifth?.code)
     expect(send.mock.calls.map(([message]) => message.id)).toEqual([
       `dialogue:${trigger.id}:b0`, `dialogue:${trigger.id}:b1`, `dialogue:${trigger.id}:b2`, `dialogue:${trigger.id}:b3`,
     ])
@@ -217,8 +250,8 @@ describe('Dialogue tool loop through the host executor (D1/D2/D4/D8)', () => {
     agent.session.append('assistant/message', { message: { id: 'assistant-notice-limit', content: [] } })
 
     expect(await h.runTool(sessionId, 'finish_turn', { mode: 'silent' })).toMatchObject({ ok: false, code: 'SILENT_FORBIDDEN' })
-    expect((await h.runTool(sessionId, 'send_bubble', { text: '审批已通过。', pause_ms: 0 })).ok).toBe(true)
-    expect((await h.runTool(sessionId, 'send_bubble', { text: '第二条', pause_ms: 0 })).ok).toBe(false)
+    expect((await h.runTool(sessionId, 'send_bubble', { text: '审批已通过。' })).ok).toBe(true)
+    expect((await h.runTool(sessionId, 'send_bubble', { text: '第二条' })).ok).toBe(false)
     expect(send.mock.calls.map(([message]) => ({ id: message.id, text: message.text })))
       .toEqual([{ id: `${receiptId}:b0`, text: '审批已通过。' }])
     agent.status = 'idle'
@@ -226,7 +259,7 @@ describe('Dialogue tool loop through the host executor (D1/D2/D4/D8)', () => {
 })
 
 describe('Dialogue tool-loop serialization, barge-in and end-to-end capture (D1/D4/D6/D7/D8)', () => {
-  it('sends parallel private bubbles strictly in claim order with per-bubble pauses and a final stop', async () => {
+  it('sends parallel private bubbles strictly in claim order with the character-curve pause and a final stop', async () => {
     const h = await startDialogueHost({ debounceCoalesceMs: 0, debounceMaxWaitMs: 0 })
     const typing: string[] = []
     h.runtime.setDialogueBridgePorts({
@@ -241,19 +274,33 @@ describe('Dialogue tool-loop serialization, barge-in and end-to-end capture (D1/
     const sentAt: number[] = []
     const send = vi.spyOn(h.runtime.outbox, 'send').mockImplementation(() => { sentAt.push(Date.now()) })
     agent.session.append('assistant/message', { message: { id: 'assistant-serial', content: [] } })
+    const initial = h.deliveries.mock.calls.find(([call]) => call.sessionId === sessionId)![0].text
+    expect(initial).not.toContain('react_emoji')
+    expect(initial).toContain('send_bubble({text})')
 
-    const results = await Promise.all([
-      h.runTool(sessionId, 'send_bubble', { text: '第一句。', pause_ms: 120 }),
-      h.runTool(sessionId, 'send_bubble', { text: '第二句。', pause_ms: 120 }),
-      h.runTool(sessionId, 'send_bubble', { text: '第三句。', pause_ms: 120 }),
-    ])
-    expect(results.every(result => result.ok === true)).toBe(true)
+    const random = vi.spyOn(Math, 'random').mockReturnValue(0.5)
+    let results: Record<string, unknown>[] | undefined
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'Date'] })
+    try {
+      const pending = Promise.all([
+        h.runTool(sessionId, 'send_bubble', { text: '第一句。' }),
+        h.runTool(sessionId, 'send_bubble', { text: '第二句。' }),
+        h.runTool(sessionId, 'send_bubble', { text: '第三句。' }),
+      ])
+      await vi.advanceTimersByTimeAsync(5_000)
+      results = await pending
+    } finally {
+      random.mockRestore()
+      vi.useRealTimers()
+    }
+    expect(results!.every(result => result.ok === true)).toBe(true)
     expect(send.mock.calls.map(([message]) => message.id)).toEqual([
       `dialogue:${trigger.id}:b0`, `dialogue:${trigger.id}:b1`, `dialogue:${trigger.id}:b2`,
     ])
     expect(sentAt).toHaveLength(3)
-    expect(sentAt[1]! - sentAt[0]!).toBeGreaterThanOrEqual(110)
-    expect(sentAt[2]! - sentAt[1]!).toBeGreaterThanOrEqual(110)
+    // Deterministic jitter 50ms: 450 + 4 chars * 55 + 50 = 720ms for both later bubbles.
+    expect(sentAt[1]! - sentAt[0]!).toBe(720)
+    expect(sentAt[2]! - sentAt[1]!).toBe(720)
     expect(typing).toEqual(['typing', 'stop', 'typing', 'stop'])
     agent.status = 'idle'
     await waitFor(() => !(h.runtime as unknown as { dialogueToolTurns: Map<string, unknown> })
@@ -276,12 +323,18 @@ describe('Dialogue tool-loop serialization, barge-in and end-to-end capture (D1/
     const send = vi.spyOn(h.runtime.outbox, 'send')
     agent.session.append('assistant/message', { message: { id: 'assistant-barge', content: [] } })
 
-    expect(await h.runTool(sessionId, 'send_bubble', { text: '已发第一句。', pause_ms: 0 })).toMatchObject({ ok: true })
-    const second = h.runTool(sessionId, 'send_bubble', { text: '不应发出的第二句。', pause_ms: 500 })
-    await waitFor(() => typing.includes('typing'))
-    h.runtime.noteDialogueInbound({ channel: 'private', conversationId: trigger.channel!.thread,
-      mentionedBot: false, replyToBot: false, human: true })
-    expect(await second).toMatchObject({ ok: false, code: 'USER_INTERRUPTED' })
+    expect(await h.runTool(sessionId, 'send_bubble', { text: '已发第一句。' })).toMatchObject({ ok: true })
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] })
+    try {
+      const second = h.runTool(sessionId, 'send_bubble', { text: '不应发出的第二句。' })
+      for (let round = 0; round < 20 && !typing.includes('typing'); round += 1) await vi.advanceTimersByTimeAsync(0)
+      expect(typing).toContain('typing')
+      h.runtime.noteDialogueInbound({ channel: 'private', conversationId: trigger.channel!.thread,
+        mentionedBot: false, replyToBot: false, human: true })
+      expect(await second).toMatchObject({ ok: false, code: 'USER_INTERRUPTED' })
+    } finally {
+      vi.useRealTimers()
+    }
     agent.status = 'idle'
     const logical = `dialogue:private:${trigger.channel!.thread}`
     await waitFor(() => !(h.runtime as unknown as { dialogueToolTurns: Map<string, unknown> }).dialogueToolTurns.has(logical))
@@ -346,10 +399,10 @@ describe('Dialogue tool-loop serialization, barge-in and end-to-end capture (D1/
     const send = vi.spyOn(h.runtime.outbox, 'send').mockImplementation(() => {})
     agent.session.append('assistant/message', { message: { id: 'assistant-multi', content: [] } })
 
-    const results = await Promise.all([
-      h.runTool(sessionId, 'send_bubble', { text: '第一句。', pause_ms: 0 }),
-      h.runTool(sessionId, 'send_bubble', { text: '第二句。', pause_ms: 0 }),
-    ])
+    const results = await withBubbleTimers(() => Promise.all([
+      h.runTool(sessionId, 'send_bubble', { text: '第一句。' }),
+      h.runTool(sessionId, 'send_bubble', { text: '第二句。' }),
+    ]))
     expect(results.every(result => result.ok === true)).toBe(true)
     expect(await h.runTool(sessionId, 'finish_turn', { mode: 'done' })).toMatchObject({ ok: true, bubbles: 2 })
     agent.status = 'idle'
@@ -401,6 +454,35 @@ describe('react_emoji and bridge ports (D3)', () => {
       .dialogueReactEmoji(state.logicalSessionId, { emoji: '128077' }, exec)).toMatchObject({ ok: false, code: 'UNKNOWN_EMOJI' })
     expect(await (h.runtime as unknown as { dialogueReactEmoji(id: string, args: unknown, exec: unknown): Promise<Record<string, unknown>> })
       .dialogueReactEmoji(state.logicalSessionId, { emoji: 'heart' }, exec)).toMatchObject({ ok: false, code: 'BRIDGE_SEAM_UNAVAILABLE' })
+  })
+
+  it('rejects react_emoji in private chats without consuming quota or calling the bridge', async () => {
+    const h = await startDialogueHost()
+    const sendEmojiLike = vi.fn(async () => ({ ok: true }))
+    h.runtime.setDialogueBridgePorts({
+      sendInputStatus: vi.fn(async () => ({ ok: true })),
+      sendEmojiLike,
+    })
+    const base = toolState(h)
+    const state = toolState(h, {
+      logicalSessionId: 'dialogue:private:tool-owner',
+      job: {
+        ...base.job,
+        logicalSessionId: 'dialogue:private:tool-owner', audience: 'private',
+        channel: { source: 'feishu', thread: 'tool-owner', address: { kind: 'private', conversation_id: 'tool-owner' } },
+      },
+      typingChannel: 'private',
+    })
+    ;(h.runtime as unknown as { dialogueToolTurns: Map<string, unknown> }).dialogueToolTurns.set(state.logicalSessionId as string, state)
+    const exec = { signal: new AbortController().signal }
+    const react = (emoji: string) => (h.runtime as unknown as {
+      dialogueReactEmoji(id: string, args: unknown, exec: unknown): Promise<Record<string, unknown>>
+    }).dialogueReactEmoji(state.logicalSessionId, { emoji }, exec)
+    expect(await react('thumbs_up')).toEqual({ ok: false, code: 'PRIVATE_EMOJI_UNSUPPORTED' })
+    expect(await react('heart')).toEqual({ ok: false, code: 'PRIVATE_EMOJI_UNSUPPORTED' })
+    expect(sendEmojiLike).not.toHaveBeenCalled()
+    expect(state.emojis).toBe(0)
+    expect(state.emojiSuccesses).toBe(0)
   })
 
   it('forbids silent on task notices and permits it for ordinary chat', async () => {
@@ -526,7 +608,7 @@ describe('E03 revocation fence (D4/D8)', () => {
     agent.session.append('assistant/message', { message: { id: 'assistant-revoked', content: [] } })
     const scope = (h.runtime as unknown as { roleScope(trigger: unknown): string }).roleScope(trigger)
     h.runtime.admission.deny(scope, 'test revocation')
-    const refused = await h.runTool(sessionId, 'send_bubble', { text: '不应发送。', pause_ms: 0 })
+    const refused = await h.runTool(sessionId, 'send_bubble', { text: '不应发送。' })
     expect(refused.ok).toBe(false)
     expect(h.runtime.store.receipts.get(`dialogue:${trigger.id}:b0`)).toBeUndefined()
     h.runtime.admission.allow(scope)

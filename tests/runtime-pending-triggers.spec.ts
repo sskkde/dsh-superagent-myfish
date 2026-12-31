@@ -315,7 +315,7 @@ describe('#61 result_delivery sanitization', () => {
     expect(dialogue.prompt).not.toContain(apiKey)
     expect(dialogue.prompt).not.toContain('/srv/demo')
     expect(dialogue.prompt).not.toContain('[command]')
-    expect(await host.runTool(dialogue.session, 'send_bubble', { text: '设备运行正常。', pause_ms: 0 })).toMatchObject({ ok: true })
+    expect(await host.runTool(dialogue.session, 'send_bubble', { text: '设备运行正常。' })).toMatchObject({ ok: true })
     expect(await host.runTool(dialogue.session, 'finish_turn', { mode: 'done' })).toMatchObject({ ok: true })
     host.agents.get(dialogue.session)!.status = 'idle'
   })
@@ -346,7 +346,7 @@ describe('#61 result_delivery sanitization', () => {
     expect(dialogue.prompt).not.toContain(apiKey)
     expect(dialogue.prompt).not.toContain('/srv/demo')
     expect(dialogue.prompt).toContain('`DXP4800`')
-    expect(await host.runTool(dialogue.session, 'send_bubble', { text: '设备状态正常。', pause_ms: 0 })).toMatchObject({ ok: true })
+    expect(await host.runTool(dialogue.session, 'send_bubble', { text: '设备状态正常。' })).toMatchObject({ ok: true })
     expect(await host.runTool(dialogue.session, 'finish_turn', { mode: 'done' })).toMatchObject({ ok: true })
     host.agents.get(dialogue.session)!.status = 'idle'
   })

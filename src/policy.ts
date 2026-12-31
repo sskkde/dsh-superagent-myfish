@@ -197,10 +197,13 @@ export const DialogueConfigSchema = z.object({
   typingEnabled: z.boolean().default(true),
   typingDebounceExtendEnabled: z.boolean().default(true),
   typingExtendMs: z.number().int().min(0).max(5000).default(1500),
-  /** #70 D4: owner-private announcements may react to the original message before the text confirmation. */
-  ackEmojiEnabled: z.boolean().default(true),
-  /** #70 D4: how long the text confirmation waits after the reaction; 0 skips the wait. */
-  ackDelayMs: z.number().int().min(0).max(60_000).default(10_000),
+  /**
+   * #94 D3: retained only to keep legacy persisted SQLite settings parseable under `.strict()`. Private chats can never
+   * take a reaction and acknowledgements are spoken directly, so the runtime ignores both fields.
+   */
+  ackEmojiEnabled: z.boolean().default(false),
+  /** #94 D3: legacy bounded delay field; defaults to 0 and is ignored by the runtime. */
+  ackDelayMs: z.number().int().min(0).max(60_000).default(0),
 }).strict()
 export type DialogueConfig = z.infer<typeof DialogueConfigSchema>
 export const SettingsSchema = z.object({
