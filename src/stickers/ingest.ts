@@ -624,14 +624,9 @@ export class StickerIngestService {
       if (reviewedTags.length > 0) {
         tags = reviewedTags
       } else {
-        // Caller-provided hints (such as generator `suggestedTags`) remain valid tags when the reviewer fails.
-        const suggested = normalizeStickerTags(input.suggestedTags).slice(0, STICKER_MAX_TAGS)
-        if (suggested.length > 0) {
-          tags = suggested
-        } else {
-          tags = [STICKER_FALLBACK_TAG]
-          fallbackUsed = true
-        }
+        // D2: reviewer failure, timeout or empty tags always fall back to `待整理`; caller hints stay review hints only.
+        tags = [STICKER_FALLBACK_TAG]
+        fallbackUsed = true
       }
     }
     const added = this.store.addImage({ buffer: input.buffer, source: input.source, filename: input.filename, tags })

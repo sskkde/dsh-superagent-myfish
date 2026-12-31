@@ -24,6 +24,10 @@ export interface ExecutorToolsHost {
     readonly resources: ResourceHost
     /** Optional trusted Router bridge; absence rejects requests instead of silently granting a Worker capability. */
     onToolBundleRequest?(request: WorkerToolBundleRequest): Promise<unknown> | unknown
+    /** Optional T05/D6 bridge: whether this Worker ticket may ingest web-found sticker URLs (owner-private origin only). */
+    canIngestStickerUrl?(ticket: Ticket): boolean
+    /** Optional T05/D6 bridge: save candidate HTTPS image URLs through the host's SSRF-safe download and review path. */
+    ingestStickerUrl?(input: { ticketId: string; execution: ExecutionRef; urls: string[]; tag?: string; tags?: string[] }): Promise<unknown>
     /** GitHub Source context whose pull-request rules govern claiming a reported PR. */
     readonly github: SourceContext
 }
@@ -47,7 +51,7 @@ export function executorTools(host: ExecutorToolsHost, ticket: Ticket, execution
         host.engine.assertCurrent(execution)
         return execution
     }
-    return [
+    const tools: Tool[] = [
         readTool('Read one page of a resource of this ticket that the resource parameter lists. Follow next_offset, and next_resource where a page names one.',
             true, (resource, offset, limit, signal) => { ref(); return readResource(host.resources, resource, offset, limit, ticketId, signal) }),
         tool({
@@ -181,4 +185,23 @@ export function executorTools(host: ExecutorToolsHost, ticket: Ticket, execution
             },
         }),
     ]
+    const canIngestStickerUrl = host.canIngestStickerUrl
+    const ingestStickerUrl = host.ingestStickerUrl
+    if (canIngestStickerUrl !== undefined && ingestStickerUrl !== undefined && canIngestStickerUrl.call(host, ticket) === true) {
+        const ingest = ingestStickerUrl
+        tools.push(tool({
+            name: 'sticker_ingest_url',
+            description: 'Owner private chat tickets only: save candidate HTTPS image URLs obtained from web_search/web_fetch into the chat sticker library. Every URL goes through the host\'s existing SSRF-safe download and multimodal quality review; returns compact per-item status/reason codes without paths or base64. Do not call unless the user explicitly asked to store images in the library.',
+            schema: z.object({
+                urls: z.array(z.string().max(2048)).min(1).max(6).describe('1-6 candidate HTTPS image URLs.'),
+                tag: z.string().max(64).optional().describe('Optional target tag the images are searched for.'),
+                tags: z.array(z.string().max(64)).max(3).optional().describe('Optional extra tag hints.'),
+            }).strict(),
+            execute: async args => {
+                const trusted = ref()
+                return await ingest.call(host, { ticketId, execution: trusted, urls: args.urls, tag: args.tag, tags: args.tags })
+            },
+        }))
+    }
+    return tools
 }

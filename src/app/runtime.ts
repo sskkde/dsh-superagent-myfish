@@ -16,7 +16,7 @@ import { dirname, join } from 'node:path'
 import { lockSync } from 'proper-lockfile'
 import {
     executionRefOf, executionMatches, Engine, key, liveTicket, runningAssignment, latestAssignment, latestReport, reasonText, threadKey, ticketStage, DIRECT_MAX_DISPATCHES, DIRECT_MAX_TOOL_MS, ticketDeliveryMode,
-    type ChannelRef, type DialogueRoleDeliveryBinding, type EngineForSettings, type OutboundMessage, type ReceiveResult, type RoutePlan, type Ticket, type Trigger, type TriggerDisposition, UserError
+    type ChannelRef, type DialogueRoleDeliveryBinding, type EngineForSettings, type ExecutionRef, type OutboundMessage, type ReceiveResult, type RoutePlan, type Ticket, type Trigger, type TriggerDisposition, UserError
 } from '../core/index.ts'
 import { allowedSender, policyVersion, ProjectNameSchema, settingsPolicy, type DialogueConfig, type JevSettings, type RoleModel } from '../policy.ts'
 import { SourceRegistry } from '../sources/registry.ts'
@@ -1695,6 +1695,8 @@ export class Runtime extends Service implements SourceHost {
                 get github() { return runtime.context({ kind: 'github', health: ['github'] }) },
                 requestPass: () => { passes.request() }, sendReplies: () => outbox.sent(),
                 onToolBundleRequest: request => this.handleWorkerToolBundleRequest(request),
+                canIngestStickerUrl: ticket => this.canIngestStickerUrl(ticket),
+                ingestStickerUrl: input => this.ingestStickerUrlForWorker(input),
                 quietly: run => { this.quiet++; try { return run() } finally { this.quiet-- } }
             }
             // R2 product composition: approvals and admission live in the same Store as the ticket ledger; role sessions,
@@ -5566,6 +5568,23 @@ export class Runtime extends Service implements SourceHost {
         const gate = this.stickerToolGate(session, 'sticker_ingest_url')
         if (!gate.ok) return { ok: false, code: gate.code }
         if (!this.canWriteOwnerMemory(gate.job)) return { ok: false, code: 'STICKER_WRITE_NOT_ALLOWED' }
+        return await this.ingestStickerUrlCandidates(args)
+    }
+    /**
+     * T05/D6 (#99): a Worker may ingest web-found sticker URLs only for a live ticket opened by a genuine owner-private
+     * human message. Group-origin tickets (including group tasks with a verified private `taskChannel`) stay read-only.
+     */
+    private canIngestStickerUrl(ticket: Ticket): boolean {
+        if (!liveTicket(ticket)) return false
+        if (ticket.taskChannel !== undefined) return false
+        const trigger = this.store.triggers.get(ticket.origin.triggerId)
+        if (trigger === undefined || trigger.human !== true) return false
+        if (trigger.channel?.address?.kind !== 'private') return false
+        const owner = this.managementOwnerId()
+        return owner !== '' && trigger.actor.id === owner
+    }
+    /** T05/D6 (#99): shared candidate ingestion behind the Brain decision tool and the Worker URL-ingest bridge. */
+    private async ingestStickerUrlCandidates(args: { urls: string[]; tag?: string; tags?: string[] }): Promise<Record<string, unknown>> {
         const urls = args.urls.map(url => url.trim()).filter(url => url !== '').slice(0, 6)
         if (urls.length === 0) return { ok: false, code: 'STICKER_URL_REQUIRED' }
         const ingest = this.stickerIngest
@@ -5585,6 +5604,20 @@ export class Runtime extends Service implements SourceHost {
                 status: attempt.status,
                 ...(attempt.reason === undefined ? {} : { reason: attempt.reason }),
             })),
+        }
+    }
+    /** T05/D6 (#99): Worker bridge; the owner-private check is repeated at call time (belt and suspenders). */
+    private async ingestStickerUrlForWorker(input: { ticketId: string; execution: ExecutionRef; urls: string[]; tag?: string; tags?: string[] }): Promise<Record<string, unknown>> {
+        try {
+            const ticket = this.store.tickets.get(input.ticketId)
+            if (ticket === undefined || !this.canIngestStickerUrl(ticket)) return { ok: false, code: 'STICKER_WRITE_NOT_ALLOWED' }
+            return await this.ingestStickerUrlCandidates({
+                urls: input.urls,
+                ...(input.tag === undefined ? {} : { tag: input.tag }),
+                ...(input.tags === undefined ? {} : { tags: input.tags }),
+            })
+        } catch {
+            return { ok: false, code: 'STICKER_INGEST_FAILED' }
         }
     }
     /** T05 (#99): owner-private tag replacement for one stored sticker. */

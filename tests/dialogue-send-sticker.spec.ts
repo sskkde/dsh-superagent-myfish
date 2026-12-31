@@ -6,7 +6,9 @@
  * All network, reviewer, model and Outbox effects are injected fakes; no test touches the network or a real model.
  */
 import { afterEach, describe, expect, it, vi } from 'vitest'
-import type { ChannelRef, Trigger } from '../src/core/index.ts'
+import type { ChannelRef, Ticket, Trigger } from '../src/core/index.ts'
+import { ALLOWED_LOCAL_TOOLS, assertLocalToolSurface } from '../src/app/sessions.ts'
+import { executorTools } from '../src/app/tools/executor.ts'
 import { SettingsSchema } from '../src/policy.ts'
 import {
   StickerIngestService,
@@ -506,5 +508,124 @@ describe('inbound image attachments and owner-driven ingest tools (#99)', () => 
     ]))
     const httpHost = (host.runtime as unknown as { httpHost(): { stickerConsole?: () => unknown } }).httpHost()
     expect(httpHost.stickerConsole?.()).toBeDefined()
+  })
+})
+
+describe('worker URL ingest bridge (#99 T05)', () => {
+  it('adds sticker_ingest_url only when the host allows it and forwards the trusted execution ref', async () => {
+    const stored = { id: 'ticket-sticker-bridge' } as unknown as Ticket
+    const assertCurrent = vi.fn()
+    const ingestStickerUrl = vi.fn(async () => ({ ok: true, added: [], attempts: [] }))
+    const baseHost = {
+      engine: { assertCurrent },
+      store: { tickets: { get: () => stored }, atomic: <T>(work: () => T) => work() },
+      sessions: {},
+      resources: {},
+      github: { deployment: { mode: 'repository' } },
+    }
+    const execution = { ticketId: 'ticket-sticker-bridge', assignmentId: 'assignment-1', ownerEpoch: 1 }
+    const ownerHost = { ...baseHost, canIngestStickerUrl: () => true, ingestStickerUrl }
+    const baseNames = executorTools(baseHost as never, stored, execution).map(tool => tool.name)
+    const ownerTools = executorTools(ownerHost as never, stored, execution)
+    expect(ownerTools.filter(tool => tool.name !== 'sticker_ingest_url').map(tool => tool.name)).toEqual(baseNames)
+    const sticker = ownerTools.find(tool => tool.name === 'sticker_ingest_url')
+    expect(sticker).toBeDefined()
+    const result = await sticker!.execute({
+      urls: ['https://images.example.invalid/cat.png'], tag: '摸鱼', tags: ['猫猫'],
+    }, new AbortController().signal)
+    expect(result).toEqual({ ok: true, added: [], attempts: [] })
+    expect(assertCurrent).toHaveBeenCalledWith(execution)
+    expect(ingestStickerUrl).toHaveBeenCalledWith({
+      ticketId: 'ticket-sticker-bridge', execution,
+      urls: ['https://images.example.invalid/cat.png'], tag: '摸鱼', tags: ['猫猫'],
+    })
+
+    assertCurrent.mockImplementationOnce(() => { throw new Error('STALE_EXECUTION_REF') })
+    await expect(sticker!.execute({ urls: ['https://images.example.invalid/stale.png'] }, new AbortController().signal))
+      .rejects.toThrow('STALE_EXECUTION_REF')
+    expect(ingestStickerUrl).toHaveBeenCalledTimes(1)
+
+    const deniedHost = { ...baseHost, canIngestStickerUrl: () => false, ingestStickerUrl }
+    const onlyCan = { ...baseHost, canIngestStickerUrl: () => true }
+    const onlyIngest = { ...baseHost, ingestStickerUrl }
+    for (const host of [baseHost, deniedHost, onlyCan, onlyIngest]) {
+      expect(executorTools(host as never, stored, execution).some(tool => tool.name === 'sticker_ingest_url')).toBe(false)
+    }
+    expect(ALLOWED_LOCAL_TOOLS as readonly string[]).toContain('sticker_ingest_url')
+    expect(() => assertLocalToolSurface(['sticker_ingest_url'])).not.toThrow()
+  })
+
+  it('exposes and executes URL ingest only for a live owner-private ticket, never for group-origin tickets', async () => {
+    const host = await makeHost()
+    const ownerTrigger = qqTrigger('sticker-worker-owner-private', '找几张猫猫摸鱼表情包存进库', privateChannel())
+    host.runtime.store.triggers.save(ownerTrigger)
+    const baseTicket = {
+      id: 'ticket-sticker-owner-private', title: 'sticker worker', decisionId: 'decision', mandate: {} as Ticket['mandate'],
+      channels: [privateChannel()], assignments: [], inputs: [], undelivered: [],
+      createdAt: T0, updatedAt: T0, origin: { triggerId: ownerTrigger.id, triggerIds: [ownerTrigger.id] },
+    } as unknown as Ticket
+    host.runtime.store.tickets.save(baseTicket)
+    const internals = host.runtime as unknown as {
+      toolHost: {
+        canIngestStickerUrl?(ticket: Ticket): boolean
+        ingestStickerUrl?(input: {
+          ticketId: string
+          execution: { ticketId: string; assignmentId: string; ownerEpoch: number }
+          urls: string[]; tag?: string; tags?: string[]
+        }): Promise<Record<string, unknown>>
+      }
+    }
+    const ownerRef = { ticketId: baseTicket.id, assignmentId: 'assignment-1', ownerEpoch: 1 }
+    expect(internals.toolHost.canIngestStickerUrl?.(baseTicket)).toBe(true)
+    expect(executorTools(internals.toolHost as never, baseTicket, ownerRef).some(tool => tool.name === 'sticker_ingest_url')).toBe(true)
+
+    const record = addSticker(host, ['猫猫'], 14, 'secret-web-image.png')
+    const ingestWebSearch = vi.fn(async () => ({ added: [record], attempts: [{ status: 'added' }] }))
+    ;(host.runtime as unknown as { stickerIngest: unknown }).stickerIngest = { ingestWebSearch }
+    const result = await internals.toolHost.ingestStickerUrl!({
+      ticketId: baseTicket.id, execution: ownerRef,
+      urls: ['https://images.example.invalid/cat.png'], tag: '摸鱼', tags: ['猫猫'],
+    })
+    expect(ingestWebSearch).toHaveBeenCalledWith({
+      candidates: [{ url: 'https://images.example.invalid/cat.png', suggestedTags: ['猫猫'] }], tag: '摸鱼',
+    })
+    expect(result).toMatchObject({
+      ok: true, added: [{ id: record.id, tags: ['猫猫'] }], attempts: [{ status: 'added' }],
+    })
+    expect((result.added as Record<string, unknown>[])[0]).not.toHaveProperty('filename')
+    const serialized = JSON.stringify(result)
+    expect(serialized).not.toContain(host.directory)
+    expect(serialized).not.toContain('secret-web-image.png')
+    expect(serialized).not.toContain('base64')
+
+    const groupTrigger = qqTrigger('sticker-worker-group-origin', '群里找几张表情包', groupChannel())
+    host.runtime.store.triggers.save(groupTrigger)
+    const groupTicket = {
+      ...baseTicket, id: 'ticket-sticker-group-origin', channels: [groupChannel()],
+      origin: { triggerId: groupTrigger.id, triggerIds: [groupTrigger.id] },
+    } as Ticket
+    host.runtime.store.tickets.save(groupTicket)
+    expect(internals.toolHost.canIngestStickerUrl?.(groupTicket)).toBe(false)
+    expect(executorTools(internals.toolHost as never, groupTicket, { ...ownerRef, ticketId: groupTicket.id })
+      .some(tool => tool.name === 'sticker_ingest_url')).toBe(false)
+    expect(await internals.toolHost.ingestStickerUrl!({
+      ticketId: groupTicket.id, execution: { ...ownerRef, ticketId: groupTicket.id },
+      urls: ['https://images.example.invalid/group.png'],
+    })).toEqual({ ok: false, code: 'STICKER_WRITE_NOT_ALLOWED' })
+
+    const groupTask = { ...baseTicket, id: 'ticket-sticker-group-task', taskChannel: privateChannel() } as Ticket
+    host.runtime.store.tickets.save(groupTask)
+    expect(internals.toolHost.canIngestStickerUrl?.(groupTask)).toBe(false)
+    expect(await internals.toolHost.ingestStickerUrl!({
+      ticketId: groupTask.id, execution: { ...ownerRef, ticketId: groupTask.id },
+      urls: ['https://images.example.invalid/task.png'],
+    })).toEqual({ ok: false, code: 'STICKER_WRITE_NOT_ALLOWED' })
+
+    const ended = {
+      ...baseTicket, id: 'ticket-sticker-ended', ended: { at: T0, by: 'executor' as const, outcome: 'completed' as const },
+    } as Ticket
+    host.runtime.store.tickets.save(ended)
+    expect(internals.toolHost.canIngestStickerUrl?.(ended)).toBe(false)
+    expect(ingestWebSearch).toHaveBeenCalledTimes(1)
   })
 })
