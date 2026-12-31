@@ -1,11 +1,16 @@
 /** Registry of installed Source kinds, their configured instances, and the Engine's SourceScope implementation. */
-import type { ChannelRef, OutboundMessage, ScopeResult, SourceScope, Trigger } from '../core/index.ts'
+import type { ChannelRef, OutboundImagePayload, OutboundMessage, OutboundStickerPayload, ScopeResult, SourceScope, Trigger } from '../core/index.ts'
 import type { SendOutcome } from './kind.ts'
 import type { Commands } from '../infra/commands.ts'
 import { HealthBoard, type HealthEntry } from '../infra/health.ts'
 import { AdmissionTableSchema, type Settings } from '../policy.ts'
 import type { ChannelLink, ChannelLinks, SourceInstance, SourceKind, TriggerContext, VariableSpec } from './kind.ts'
 
+/** T04 (#98): optional controlled image branch of a channel adapter, narrowed structurally before any text fallback. */
+interface ImageChannel {
+  sendImage?: (host: { commands: Commands }, message: OutboundMessage, payload: OutboundStickerPayload | OutboundImagePayload)
+    => Promise<'waiting' | 'sent' | 'gone' | 'unknown' | SendOutcome>
+}
 
 /**
  * Manages registered SourceKind plugins, validates their instance and policy configurations, and implements SourceScope for the Engine.
@@ -104,6 +109,14 @@ export class SourceRegistry implements SourceScope {
       if (kind.channel.sendArtifact === undefined || staged === undefined) return 'gone'
       // The adapter may answer with a bare status or a structured outcome; the Outbox maps the file_id evidence itself.
       return await kind.channel.sendArtifact({ commands }, message as OutboundMessage & { artifact: NonNullable<OutboundMessage['artifact']> }, staged)
+    }
+    // T04 (#98): a controlled sticker/image intent is routed to its own channel branch BEFORE the legacy text adapter,
+    // so a kind without it is refused instead of being handed the compact `[表情包: tag]` summary as text.
+    if (message.sticker !== undefined || message.image !== undefined) {
+      const payload = message.sticker ?? message.image
+      const imageChannel = kind.channel as typeof kind.channel & ImageChannel
+      if (payload === undefined || typeof imageChannel.sendImage !== 'function') return 'gone'
+      return await imageChannel.sendImage({ commands }, message, payload)
     }
     // The adapter may answer with a bare status (older kinds) or with a structured outcome that also names the
     // transport's confirmation level; the Outbox normalizes both before it persists the attempt.
