@@ -182,3 +182,14 @@ export type ConsoleWorkspaceTrashItemView = ConsoleWorkspacesView['trash'][numbe
 export type ConsoleWorkspaceMutationView = ApiResponse<'POST console/workspaces/:slug/archive'>
 export type ConsoleTrashPurgeView = ApiResponse<'DELETE console/workspaces/trash/:entryId'>
 export type ConsoleNapcatQrInstalledView = Extract<ConsoleNapcatQrView, { installed: true }>
+/* T06 #88: chat sticker library console DTOs (all owner-bound, redacted, no absolute paths). */
+export type ConsoleStickersView = ApiResponse<'GET console/stickers'>
+export type ConsoleStickersInstalledView = Extract<ConsoleStickersView, { installed: true }>
+export type ConsoleStickerItemView = ConsoleStickersInstalledView['stickers'][number]
+export type ConsoleStickerTagView = ConsoleStickersInstalledView['tags'][number]
+export type ConsoleStickerCapacityView = ConsoleStickersInstalledView['capacity']
+export type ConsoleStickerUploadView = ApiResponse<'POST console/stickers'>
+export type ConsoleStickerUploadRequest = ApiRequest<'POST console/stickers'>['body']
+export type ConsoleStickerMutationView = ApiResponse<'PUT console/stickers/:id/tags'>
+export type ConsoleStickerDeleteView = ApiResponse<'DELETE console/stickers/:id'>
+export type ConsoleStickerPreviewView = ApiResponse<'GET console/stickers/:id/preview'>

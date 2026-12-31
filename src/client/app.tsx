@@ -14,6 +14,7 @@ import { QqPage } from './qq.tsx'
 import { HOME, TABS, canonicalRoute, initialLocation, lastSettingsGroup, remember, routeLabel, settingsRoute, tabOf,
   type Location, type Route, type Tab } from './route.ts'
 import { SettingsPage } from './settings.tsx'
+import { StickersPage } from './stickers.tsx'
 import { actorName, errorText, reasonLabel, valueLabel, type T, readableMarkers } from './text.ts'
 import { When } from './widgets.tsx'
 
@@ -151,6 +152,7 @@ function Pages({ route, openTab, deploymentForm }: { route: Route; openTab: (tab
       case 'profile': return state ? <MyFishPage /> : waiting
       case 'qq': return <QqPage />
       case 'memory': return <MemoryPage />
+      case 'stickers': return <StickersPage />
       case 'orchestration': return <OrchestrationPage route={current} />
       case 'settings': return state ? <SettingsPage key={state.masterId} group={current.query.group} query={current.query} state={state}
         deploymentForm={deploymentForm} /> : waiting
@@ -185,6 +187,7 @@ export function App({ t, openSession, deploymentForm }: AppProps) {
         case 'profile': return { page: 'profile' }
         case 'qq': return { page: 'qq' }
         case 'memory': return { page: 'memory' }
+        case 'stickers': return { page: 'stickers' }
         case 'orchestration': return { page: 'orchestration', query: { tab: 'source' } }
         case 'settings': return settingsRoute(lastSettingsGroup(current))
       }

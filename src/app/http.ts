@@ -56,6 +56,10 @@ import {
   consoleQqFileCapabilityProbe,
   consoleQqPage,
   consoleQqSettings,
+  consoleStickerItemView,
+  consoleStickerPreviewView,
+  consoleStickersView,
+  consoleStickerUploadView,
   consoleTrashPurgeView,
   consoleUnbindView,
   consoleWorkspaceMutationView,
@@ -65,6 +69,12 @@ import {
   type QqControlPort,
 } from './views/console.ts'
 import type { SettingsLiveStatus } from './views/settings.ts'
+import {
+  STICKER_MAX_IMAGE_BYTES,
+  STICKER_MAX_TAGS,
+  normalizeStickerTags,
+  type StickerConsolePort,
+} from '../stickers/index.ts'
 
 export interface HttpHost {
   readonly store: Store
@@ -133,6 +143,11 @@ export interface HttpHost {
   probeQqFileCapability?(): Promise<unknown>
   /** #48 D9: enable (via probe) or disable (revoke) the QQ private file upload capability. */
   setQqFileCapabilityEnabled?(enabled: boolean): Promise<unknown>
+  /**
+   * T06 #88: chat sticker library console port (T05 binds it to the Runtime). When absent, `GET console/stickers`
+   * answers `{ installed: false }` and mutations/preview fail closed with 503; the routes stay owner-bound.
+   */
+  stickerConsole?(): StickerConsolePort | undefined
 }
 /**
  * Represents a client-facing 400 or 404 error raised during management route parsing or lookup.
@@ -148,6 +163,16 @@ async function readBody(req: IncomingMessage, maxBytes = 128 * 1024): Promise<un
   }
   try { return JSON.parse(Buffer.concat(chunks).toString('utf8')) as unknown }
   catch { throw new RouteError(400, 'The request body is not JSON') }
+}
+/** Read a request body as raw bytes; only the sticker upload route opts into a cap above 128 KiB. */
+async function readRawBody(req: IncomingMessage, maxBytes = 128 * 1024): Promise<Buffer> {
+  let size = 0; const chunks: Buffer[] = []
+  for await (const chunk of req) {
+    const bytes = Buffer.from(chunk); size += bytes.length
+    if (size > maxBytes) throw new RouteError(400, `Request exceeds ${maxBytes} bytes`)
+    chunks.push(bytes)
+  }
+  return Buffer.concat(chunks)
 }
 function json(res: ServerResponse, status: number, value: unknown): void {
   res.writeHead(status, { 'content-type': 'application/json; charset=utf-8', 'cache-control': 'no-store', 'x-content-type-options': 'nosniff' }); res.end(JSON.stringify(value))
@@ -388,6 +413,10 @@ function trashEntryId(value: string): string {
 
 interface Input<K extends keyof Api> {
   params: RouteParams<K>; query: Record<string, string>; body: (maxBytes?: number) => Promise<unknown>
+  /** Raw request bytes (sticker upload only; still bounded by the caller-supplied cap). */
+  raw: (maxBytes?: number) => Promise<Buffer>
+  /** Request headers, used by the upload route to tell JSON base64 from a raw image body. */
+  headers: IncomingMessage['headers']
   /** The admitted Peer for THIS request; never shared across concurrent handlers. */
   peer: { readonly id: string }
 }
@@ -406,6 +435,42 @@ const SettingsBlockSchema = z.union([z.enum(['policy', 'eval', 'executor', 'mode
 const SaveRequest = z.object({ value: z.unknown(), revision: z.number().int().nonnegative() })
 /** #48 D9: the QQ private file capability toggle accepts only a boolean `enabled`. */
 const QqFileCapabilityRequest = z.object({ enabled: z.boolean() }).strict()
+/**
+ * T06 #88: sticker upload limits. The JSON cap fits a base64-encoded 5 MiB image plus its envelope; the raw cap lets
+ * slightly oversized binaries reach the store so it can report `too_large` while still bounding buffered memory.
+ */
+const STICKER_UPLOAD_JSON_MAX_BYTES = Math.ceil(STICKER_MAX_IMAGE_BYTES / 3) * 4 + 128 * 1024
+const STICKER_UPLOAD_RAW_MAX_BYTES = STICKER_MAX_IMAGE_BYTES + 64 * 1024
+/** Stored sticker ids are random UUIDs; only path-free `[A-Za-z0-9_-]` ids are addressable (no traversal). */
+const STICKER_ID = /^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$/u
+const StickersQuery = z.object({ tag: z.string().max(64).optional() })
+const StickerUploadRequest = z.object({
+  dataBase64: z.string().min(1).max(STICKER_UPLOAD_JSON_MAX_BYTES),
+  filename: z.string().max(255).optional(),
+  tags: z.array(z.string().max(64)).max(24).optional(),
+}).strict()
+const StickerTagsRequest = z.object({ tags: z.array(z.string().max(64)).max(24) }).strict()
+
+function stickerId(value: string): string {
+  if (!STICKER_ID.test(value)) throw new RouteError(400, 'Invalid sticker id')
+  return value
+}
+function stickerPort(runtime: HttpHost): StickerConsolePort {
+  const port = runtime.stickerConsole?.()
+  if (port === undefined) throw new RouteError(503, 'The sticker library host API is unavailable')
+  return port
+}
+/** Decode the JSON upload payload (raw base64 or a `data:<mime>;base64,` URL); reject malformed base64 up front. */
+function decodeStickerBase64(value: string): Buffer {
+  const trimmed = value.trim()
+  const comma = trimmed.startsWith('data:') ? trimmed.indexOf(',') : -1
+  const payload = comma >= 0 ? trimmed.slice(comma + 1) : trimmed
+  const compact = payload.replace(/\s+/gu, '')
+  if (compact.length === 0 || compact.length % 4 !== 0 || !/^[A-Za-z0-9+/]+={0,2}$/u.test(compact)) {
+    throw new RouteError(400, 'Invalid sticker image payload')
+  }
+  return Buffer.from(compact, 'base64')
+}
 
 function routes(runtime: HttpHost, ctx: Context, commandReplay: { run<T>(key: string, digest: string, work: () => Promise<T>): Promise<T> }): Routes {
   const { store } = runtime
@@ -734,6 +799,63 @@ function routes(runtime: HttpHost, ctx: Context, commandReplay: { run<T>(key: st
       const port = runtime.memoryControl?.()
       return port === undefined ? { installed: false } as const : consoleMemoryDrain(await port.triggerDrainNow())
     },
+
+    /* ── T06 #88: chat sticker library (owner-bound; only the upload route widens the body cap) ────────────── */
+    'GET console/stickers': async ({ query }) => {
+      const port = runtime.stickerConsole?.()
+      if (port === undefined) return { installed: false } as const
+      const parsed = StickersQuery.parse(query)
+      const [stickers, tags] = await Promise.all([port.list(), port.listTagsWithCounts()])
+      return consoleStickersView({ stickers, tags, ...(parsed.tag === undefined ? {} : { tag: parsed.tag }) })
+    },
+    'POST console/stickers': async ({ body, raw, headers, query }) => {
+      const port = stickerPort(runtime)
+      const contentType = String(headers['content-type'] ?? '').toLowerCase()
+      let buffer: Uint8Array
+      let filename: string | undefined
+      let tags: string[]
+      if (contentType.startsWith('application/json')) {
+        const request = StickerUploadRequest.parse(await body(STICKER_UPLOAD_JSON_MAX_BYTES))
+        buffer = decodeStickerBase64(request.dataBase64)
+        filename = request.filename
+        tags = normalizeStickerTags(request.tags).slice(0, STICKER_MAX_TAGS)
+      } else if (contentType === '' || contentType.startsWith('image/') || contentType.startsWith('application/octet-stream')) {
+        buffer = await raw(STICKER_UPLOAD_RAW_MAX_BYTES)
+        filename = typeof query.filename === 'string' ? query.filename : undefined
+        tags = normalizeStickerTags(query.tag === undefined ? [] : [query.tag]).slice(0, STICKER_MAX_TAGS)
+      } else {
+        throw new RouteError(400, 'Unsupported sticker upload content type')
+      }
+      const result = await port.upload({
+        buffer,
+        ...(filename === undefined ? {} : { filename }),
+        ...(tags.length > 0 ? { tags } : {}),
+      })
+      return consoleStickerUploadView(result)
+    },
+    'PUT console/stickers/:id/tags': async ({ params, body }) => {
+      const id = stickerId(params.id)
+      const port = stickerPort(runtime)
+      const request = StickerTagsRequest.parse(await body())
+      const tags = normalizeStickerTags(request.tags).slice(0, STICKER_MAX_TAGS)
+      const record = await port.updateTags(id, tags)
+      if (record === null) throw new RouteError(404, 'Sticker not found')
+      return { ok: true as const, sticker: consoleStickerItemView(record) }
+    },
+    'DELETE console/stickers/:id': async ({ params }) => {
+      const id = stickerId(params.id)
+      const port = stickerPort(runtime)
+      const removed = await port.remove(id)
+      if (!removed) throw new RouteError(404, 'Sticker not found')
+      return { ok: true as const, id }
+    },
+    'GET console/stickers/:id/preview': async ({ params }) => {
+      const id = stickerId(params.id)
+      const port = stickerPort(runtime)
+      const image = await port.readImage(id)
+      if (image === null) throw new RouteError(404, 'Sticker not found')
+      return consoleStickerPreviewView(image)
+    },
   }
 }
 function decoded(segment: string): string {
@@ -840,7 +962,7 @@ export function registerHttp(ctx: Context, runtime: HttpHost): () => void {
         if (!route) throw new RouteError(404, 'Unknown operation')
         const query = Object.fromEntries(url.searchParams)
         json(res, 200, await route.run({ params: route.params as never, query, body: maxBytes => readBody(req, maxBytes),
-          peer: { id: admission.peerId } }))
+          raw: maxBytes => readRawBody(req, maxBytes), headers: req.headers, peer: { id: admission.peerId } }))
       } catch (error) { json(res, ...failure(error)) }
     } })]
   return () => { for (const dispose of disposers) dispose() }

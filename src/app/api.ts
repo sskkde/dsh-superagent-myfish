@@ -23,6 +23,11 @@ import type {
   ConsoleQqFileCapabilityView,
   ConsoleQqSettingsView,
   ConsoleQqView,
+  ConsoleStickerDeleteView,
+  ConsoleStickerMutationView,
+  ConsoleStickerPreviewView,
+  ConsoleStickerUploadView,
+  ConsoleStickersView,
   ConsoleTrashPurgeView,
   ConsoleUnbindView,
   ConsoleWorkspaceMutationView,
@@ -49,6 +54,10 @@ export const TICKET_FILTERS = ['open', 'person', 'working', 'idle', 'ended'] as 
 export const THREAD_FILTERS = ['subscribed', 'evaluating', 'recent', 'all'] as const
 export type TicketFilter = typeof TICKET_FILTERS[number]
 export type ThreadFilter = typeof THREAD_FILTERS[number]
+/** T06 #88: sticker library limits mirrored for the client pre-check (the host enforces the same values in `src/stickers`). */
+export const STICKER_CONSOLE_MAX_UPLOAD_BYTES = 5 * 1024 * 1024
+export const STICKER_CONSOLE_MAX_TAGS = 3
+export const STICKER_CONSOLE_MAX_TAG_LENGTH = 12
 interface Paged { offset?: number; limit?: number }
 /** Whether a context update was already injected into the main Session or is still pending delivery. */
 type Delivery = 'injected' | 'pending'
@@ -123,6 +132,17 @@ export interface Api {
   'GET console/memory': { response: ConsoleMemoryView }
   'POST console/memory/health-check': { response: ConsoleMemoryHealthView | { installed: false } }
   'POST console/memory/drain': { response: ConsoleMemoryDrainView | { installed: false } }
+  /**
+   * T06 #88: chat sticker library console. Every route is owner-bound and same-origin (never in the unbound
+   * onboarding whitelist); `GET console/stickers` degrades to `{ installed: false }` when the host port is absent.
+   * Only `POST console/stickers` widens its body cap (JSON base64 for a ≤ 5 MiB image, or a raw binary image);
+   * every other JSON route keeps the 128 KiB limit.
+   */
+  'GET console/stickers': { query?: { tag?: string }; response: ConsoleStickersView }
+  'POST console/stickers': { body: { dataBase64: string; filename?: string; tags?: string[] }; response: ConsoleStickerUploadView }
+  'PUT console/stickers/:id/tags': { body: { tags: string[] }; response: ConsoleStickerMutationView }
+  'DELETE console/stickers/:id': { response: ConsoleStickerDeleteView }
+  'GET console/stickers/:id/preview': { response: ConsoleStickerPreviewView }
 }
 type Path<K> = K extends `${string} ${infer P}` ? P : never
 type Params<P> = P extends `${string}:${infer Name}/${infer Rest}` ? Record<Name, string> & Params<Rest>
