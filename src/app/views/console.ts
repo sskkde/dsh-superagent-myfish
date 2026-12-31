@@ -17,7 +17,7 @@ import {
   type StickerIngestResult,
   type StickerRecord,
   type StickerTagSummary,
-} from '../stickers/index.ts'
+} from '../../stickers/index.ts'
 import { PROFILE_REQUIRED_FIELDS } from './myfish.ts'
 
 export type ConsoleComponentId = 'core' | 'super-agent' | 'qq-bridge' | 'memory-ov'
