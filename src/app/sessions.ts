@@ -138,7 +138,7 @@ export const ALLOWED_LOCAL_TOOLS = Object.freeze([
   'orchestrator_ticket_note', 'orchestrator_trigger_requeue', 'orchestrator_eval', 'orchestrator_eval_read', 'orchestrator_eval_decide',
   'orchestrator_thread_unsubscribe', 'orchestrator_settings_save', 'orchestrator_policy_sync', 'orchestrator_prompts_save',
   'orchestrator_thread_unrelated', 'orchestrator_thread_follow', 'orchestrator_trigger_handback', 'orchestrator_report',
-  'orchestrator_request_tools',
+  'orchestrator_request_tools', 'sticker_ingest_url',
 ] as const)
 const LOCAL_TOOL_NAME_SET = new Set<string>(ALLOWED_LOCAL_TOOLS)
 

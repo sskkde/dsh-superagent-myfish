@@ -611,15 +611,17 @@ describe('StickerIngestService review and ingestion', () => {
     expect(forged).toEqual({ ok: false, reason: 'invalid_format' })
     expect(reviewed.calls).toHaveLength(1)
 
-    // When the reviewer fails, generator hints stay usable instead of being discarded.
+    // D2: when the reviewer fails, caller hints stay review hints only and the image lands in the fallback tag.
     const failingReviewer = makeReviewer(() => { throw new Error('vision down') })
     const suggested = createIngest({ reviewer: failingReviewer.reviewer })
     const hinted = await suggested.service.ingestGeneratedSticker({ buffer: uniqueImage(), suggestedTags: [' #贴贴 ', '贴贴'] })
     expect(hinted.ok).toBe(true)
     if (hinted.ok) {
       expect(hinted.record.source).toBe('agent_gen')
-      expect(hinted.record.tags).toEqual(['贴贴'])
+      expect(hinted.record.tags).toEqual(['待整理'])
+      expect(hinted.fallbackUsed).toBe(true)
     }
+    expect(failingReviewer.calls[0]?.suggestedTags).toEqual(['贴贴'])
 
     const countedStore = new StickerStore({ stateDir: tempDir(), maxCount: 1 })
     const counted = new StickerIngestService({ store: countedStore, reviewer: reviewed.reviewer, resolveHost: async () => [PUBLIC_IP] })
