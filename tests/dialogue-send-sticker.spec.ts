@@ -413,6 +413,10 @@ describe('inbound image attachments and owner-driven ingest tools (#99)', () => 
     const dialogue = await startDialogue(host, dialogueTrigger)
     expect(imageBlocksOf(host, dialogue.sessionId).map(block => block.attachment.attachmentId)).toEqual(['att-1'])
     await finishDialogueTurn(host, dialogue)
+    // The test Agent inbox keeps every queued message; DSH claims a turn's messages, so clear the finished turn before
+    // asserting the next (malformed) Dialogue turn adds no image blocks.
+    dialogue.agent.inbox.nextTurn.length = 0
+    dialogue.agent.inbox.nextStep.length = 0
 
     const brainTrigger = qqTrigger('brain-image-attachment', '看看这张图 [图片]', privateChannel(),
       { attachments: [ref], image_kinds: ['image'] })
