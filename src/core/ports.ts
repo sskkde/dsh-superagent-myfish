@@ -111,8 +111,35 @@ export interface DialogueRoleDeliveryBinding {
   readonly taskRef?: string
   readonly agentSessionId: string
 }
+/**
+ * T04 (#98): controlled sticker/image payloads on the one Outbox. `contentBase64` is in-memory only: the Outbox strips
+ * it before persisting a receipt and records only the compact de-identified text summary (`[表情包: <tag>]` / `[图片]`).
+ */
+export interface OutboundImagePayloadBase {
+  /** Whitelisted image MIME (`image/png` / `image/jpeg` / `image/gif` / `image/webp`). */
+  mime: string
+  /** Base64-encoded bytes; never written to the durable receipt or memory capture. */
+  contentBase64?: string
+  /** OneBot image `sub_type`: 1 = animated/market sticker, 0 = ordinary image. */
+  subType?: number
+  /** Compact summary sent alongside the image segment (for example `[动画表情]`). */
+  summary?: string
+}
+export interface OutboundStickerPayload extends OutboundImagePayloadBase {
+  kind: 'sticker'
+  /** Local sticker library record id. */
+  stickerId: string
+  /** Sticker tag used for the compact canonical summary; never a path or filename. */
+  tag: string
+}
+export interface OutboundImagePayload extends OutboundImagePayloadBase {
+  kind: 'image'
+  /** Optional controlled reference (never a local path). */
+  imageId?: string
+}
 export interface OutboundMessage { id: string; channel: ChannelRef; text: string; kind: 'acknowledgement' | 'reply' | 'notice'; ticketId?: string;
-  execution?: ExecutionRef; artifact?: ArtifactPayload; /** Present only for a fresh Dialogue-composed receipt; legacy unbound intents retain their behavior. */ roleSession?: DialogueRoleDeliveryBinding }
+  execution?: ExecutionRef; artifact?: ArtifactPayload; sticker?: OutboundStickerPayload; image?: OutboundImagePayload;
+  /** Present only for a fresh Dialogue-composed receipt; legacy unbound intents retain their behavior. */ roleSession?: DialogueRoleDeliveryBinding }
 /** A queued message waits (`pending`), went out (`sent`), or was dropped because its conversation can never receive it (`dropped`). */
 export type ReplyStatus = 'pending' | 'sent' | 'dropped'
 /** The messages queued for Channels; the Engine queues them inside its commands, and a sender delivers them later. */

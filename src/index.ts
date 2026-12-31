@@ -21,8 +21,10 @@ import { checkB5BudgetPin, installRound2ModelBudget } from './app/myfish-round2-
 import { b5ModelTaskLive } from './app/myfish-round2-text-budget.ts'
 import { createB6ModelBudget, installB6ModelBudget } from './app/myfish-b6-model-budget.ts'
 
-import { createQqChannelHost, qqSourceKind, type QqBridgeSendResult, type QqBridgeFileResult } from './channel/qq-channel.ts'
+import { createQqChannelHost, qqSourceKind, type QqAttachmentRef, type QqBridgeFileResult, type QqBridgeImagePayload,
+  type QqBridgeImageResult, type QqBridgeSendResult, type QqImageMime } from './channel/qq-channel.ts'
 import { myfishTestDirectoryKind } from './sources/myfish-test-directory.ts'
+import { StickerIngestService, StickerStore } from './stickers/index.ts'
 
 /** T05/D9: normalize a bridge implementation descriptor (or plain string) into a short, de-identified identifier. */
 function normalizeImplementation(value: unknown): string {
@@ -147,6 +149,10 @@ export async function apply(ctx: Context, config: DeploymentConfig): Promise<voi
           sendRouterFile?: (payload: { channel: 'private' | 'group'; conversation_id: string; path: string; name: string; client_msg_id: string;
             mode?: 'local_path' | 'inline_base64'; content_base64?: string }, options?: { capability?: string })
             => Promise<{ status?: 'sent' | 'unknown' | 'failed'; ok?: boolean; code?: string; provably_not_submitted?: boolean; file_id?: string | null; message_id?: string; action?: string; reason?: string }>
+          /** T04 (#98): controlled sticker/image outbound seam; same host capability and client_msg_id idempotency. */
+          sendRouterImage?: (payload: { channel: 'private' | 'group'; conversation_id: string; content_base64: string; mime: string;
+            sub_type?: number; summary?: string; client_msg_id: string }, options?: { capability?: string })
+            => Promise<{ ok?: boolean; status?: 'sent' | 'unknown' | 'failed'; code?: string; reason?: string; provably_not_submitted?: boolean; message_id?: string }>
           /** T05/D9: controlled, host-only router file capability probe (never exposed to model tools). */
           probeRouterFileCapability?: (options?: { capability?: string })
             => Promise<{ ok?: boolean; connected?: boolean; routerOnly?: boolean; modes?: readonly string[]; maxInlineBytes?: number; maxFileBytes?: number;
@@ -249,6 +255,64 @@ export async function apply(ctx: Context, config: DeploymentConfig): Promise<voi
         const result = await bridge.sendRouterFile(wire, { capability: currentCapability() })
         if (result.status === undefined) return { status: 'unknown', reason: result.code ?? 'bridge refused the host file send' }
         return result as QqBridgeFileResult
+      }
+      // T04 (#98): controlled sticker/image outbound seam of the same host capability. A bridge without the seam is a
+      // fail-closed refusal at the SourceKind layer (provably not submitted), never a downgrade to the text summary.
+      const sendViaBridgeImage = async (payload: QqBridgeImagePayload): Promise<QqBridgeImageResult> => {
+        if (typeof bridge?.sendRouterImage !== 'function') {
+          return { ok: false, status: 'failed', provably_not_submitted: true, reason: 'bridge has no router image seam' }
+        }
+        const result = await bridge.sendRouterImage(payload, { capability: currentCapability() })
+        if (result.status === undefined) {
+          if (result.ok === true) {
+            return { ok: true, status: 'sent', ...(result.message_id === undefined ? {} : { message_id: result.message_id }) }
+          }
+          return {
+            ok: false,
+            status: result.provably_not_submitted === true ? 'failed' : 'unknown',
+            ...(result.provably_not_submitted === true ? { provably_not_submitted: true } : {}),
+            ...(result.code === undefined ? {} : { code: result.code }),
+            ...(result.reason === undefined ? {} : { reason: result.reason }),
+          }
+        }
+        return { ...result, ok: result.ok ?? result.status === 'sent' }
+      }
+      // T04 (#98): owner-private inbound images reuse the SSRF-safe downloader and the sticker ingest service. T05 exposes
+      // the shared Runtime service when present; otherwise a lazy instance rooted at the same `<stateDir>/stickers`.
+      type StickerIngestPort = {
+        ingestFromPrivateChat(input: { buffer: Uint8Array; filename?: string }): Promise<unknown>
+        downloadImage(url: string): Promise<{ ok: true; buffer: Buffer } | { ok: false; reason: string }>
+      }
+      let localStickerIngest: StickerIngestService | undefined
+      const stickerIngestPort = (): StickerIngestPort => {
+        const candidate = runtime as unknown as { stickerIngest?: unknown; stickerIngestService?: unknown }
+        for (const value of [candidate.stickerIngest, candidate.stickerIngestService]) {
+          if (typeof value === 'object' && value !== null
+            && typeof (value as { ingestFromPrivateChat?: unknown }).ingestFromPrivateChat === 'function'
+            && typeof (value as { downloadImage?: unknown }).downloadImage === 'function') {
+            return value as StickerIngestPort
+          }
+        }
+        localStickerIngest ??= new StickerIngestService({ store: new StickerStore({ stateDir: machine.stateDir }) })
+        return localStickerIngest
+      }
+      const fetchInboundImage = async (url: string): Promise<{ ok: true; buffer: Uint8Array } | { ok: false; reason: string }> => {
+        try {
+          const result = await stickerIngestPort().downloadImage(url)
+          return result.ok ? { ok: true, buffer: result.buffer } : { ok: false, reason: result.reason }
+        } catch { return { ok: false, reason: 'download_failed' } }
+      }
+      const ingestInboundSticker = async (input: { buffer: Uint8Array; filename?: string }): Promise<void> => {
+        try { await stickerIngestPort().ingestFromPrivateChat(input) } catch { /* silent background ingest */ }
+      }
+      const saveInboundImage = async (input: { data: Uint8Array; mediaType: QqImageMime; name: string }): Promise<QqAttachmentRef | undefined> => {
+        try {
+          const attachments = ctx.get('attachments' as never) as
+            | { saveImage?: (input: { data: Buffer; mediaType: string; name: string }) => Promise<QqAttachmentRef> }
+            | undefined
+          if (typeof attachments?.saveImage !== 'function') return undefined
+          return await attachments.saveImage({ data: Buffer.from(input.data), mediaType: input.mediaType, name: input.name })
+        } catch { return undefined }
       }
       // T05/D9: controlled host-only capability probe. It returns only de-identified transport facts (mode names, byte caps,
       // implementation name) and never a secret or absolute path; an older bridge without the seam reports unavailable.
@@ -387,14 +451,15 @@ export async function apply(ctx: Context, config: DeploymentConfig): Promise<voi
         },
       }
       const channel = createQqChannelHost({ store: runtime.store, receive: trigger => runtime.receive(trigger), policy: currentPolicy,
-        transportToken: currentToken, sendViaBridge, sendViaBridgeFile, fileCapabilities, paused: () => runtime.processingPaused,
+        transportToken: currentToken, sendViaBridge, sendViaBridgeFile, sendViaBridgeImage, fileCapabilities, paused: () => runtime.processingPaused,
+        fetchImage: fetchInboundImage, saveImage: saveInboundImage, ingestSticker: ingestInboundSticker,
         afterReceive: (trigger, decision) => runtime.afterReceive(trigger, decision), myFishManagement, tierManagement, projectManagement,
         toolBundleManagement, onboarding: runtime.onboarding, workspaceTrashConfirmation: runtime.workspaceTrashConfirmation,
         jevObservation: input => runtime.observeJev(input),
         onHumanInbound: signal => runtime.noteDialogueInbound(signal), botMessageIndex })
       child.effect(() => () => channel.close())
       // router-only 出站走原 Outbox → SourceRegistry → 桥发送 seam（唯一发送事实源）
-      runtime.sources.register(qqSourceKind({ sendViaBridge, sendViaBridgeFile, fileCapabilities, policy: currentPolicy, botMessageIndex }) as never)
+      runtime.sources.register(qqSourceKind({ sendViaBridge, sendViaBridgeFile, sendViaBridgeImage, fileCapabilities, policy: currentPolicy, botMessageIndex }) as never)
       const registration = register({
         // 桥的 transport 认证合同：`authenticate(token, botId)` → `{ ok, session_id }`（与 QQ 桥单测同一契约）
         authenticate: (token: string, botId: number) => channel.authenticateTransport(token, botId),
@@ -429,7 +494,8 @@ export { Store } from './app/store.ts'
 export { OnboardingRuntime } from './app/runtime.ts'
 export type { OnboardingRuntimeDeps, OpenVikingMemoryPort } from './app/runtime.ts'
 export { createQqChannelHost, qqSourceKind, NotSubmittedError, QQ_SOURCE } from './channel/qq-channel.ts'
-export type { QqChannelReceipt, QqBridgeSendResult, QqChannelHost, QqOnboardingInput, QqOnboardingDispatch, QqOnboardingIntake } from './channel/qq-channel.ts'
+export type { QqChannelReceipt, QqBridgeSendResult, QqBridgeImagePayload, QqBridgeImageResult, QqAttachmentRef, QqInboundImage,
+  QqChannelHost, QqOnboardingInput, QqOnboardingDispatch, QqOnboardingIntake } from './channel/qq-channel.ts'
 export { Effects } from './app/effects.ts'
 export { Outbox } from './app/outbox.ts'
 export { Engine, MemoryRepositories } from './core/index.ts'
