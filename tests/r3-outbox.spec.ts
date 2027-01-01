@@ -286,6 +286,22 @@ describe('R3 RT17 bounded retries and unknown discipline', () => {
     expect(r.store.deliveries.get(r.intentId!)?.attempts).toBe(1)
     r.store.close()
   })
+  it('[RT17-NEG] a non-retryable refusal closes its receipt and keeps the bridge code so later messages of the same ticket are not blocked', async () => {
+    const r = await rig()
+    r.artifactBehavior = () => { throw new NotSubmittedError('host capability required', { retryable: false, code: 'HOST_CAPABILITY_REQUIRED' }) }
+    await r.sendArtifactIntent()
+    const refusedId = r.intentId!
+    expect(r.store.receipts.get(refusedId)).toMatchObject({ status: 'dropped', dropped: { reason: 'channelIgnored' } })
+    expect(r.store.deliveries.get(refusedId)?.attempts_detail?.at(-1)?.reason_code).toBe('HOST_CAPABILITY_REQUIRED')
+    // A later message for the same ticket and conversation must not wait behind the settled refusal.
+    const channel = r.store.tickets.get(TICKET_ID)!.taskChannel!
+    r.outbox.send({ id: 'chat-after-refusal', channel, text: '后续消息', kind: 'reply', ticketId: TICKET_ID,
+      execution: { ticketId: TICKET_ID, assignmentId: 'assignment-1', ownerEpoch: 1 } })
+    await r.outbox.sent()
+    expect(r.store.receipts.get('chat-after-refusal')?.status).toBe('sent')
+    expect(r.artifactSends).toHaveLength(1)
+    r.store.close()
+  })
   it('[RT17-POS] only provable not_submitted consumes the bounded retry budget (2), then the intent stops', async () => {
     const r = await rig()
     r.artifactBehavior = () => { throw new NotSubmittedError('local reject before submission') }

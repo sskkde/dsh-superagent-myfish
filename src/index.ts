@@ -236,7 +236,7 @@ export async function apply(ctx: Context, config: DeploymentConfig): Promise<voi
         const code = typeof result.code === 'string' && result.code !== '' ? result.code : undefined
         if (result.ok === false && code !== undefined) {
           return { ...result, status: 'failed' as const, provably_not_submitted: true, retryable: false, code,
-            reason: result.reason ?? fallbackReason }
+            reason: result.reason ?? code }
         }
         if (result.provably_not_submitted === true) {
           return { ...result, status: 'failed' as const, provably_not_submitted: true,

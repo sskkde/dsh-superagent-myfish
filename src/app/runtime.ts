@@ -6661,6 +6661,14 @@ export class Runtime extends Service implements SourceHost {
                     this.traceRouter('dispatch-intent-dead-letter', { triggerId: intent.triggerId, reason: 'TRIGGER_MISSING' })
                     continue
                 }
+                // A precise approval reference is a product action, not a chat turn. A crash between the committed receive
+                // and afterReceive must consume/revoke the approval on recovery too, not silently mark it delivered.
+                const approval = trigger.meta?.approval
+                if (approval !== null && typeof approval === 'object' && typeof (approval as { id?: unknown }).id === 'string') {
+                    this.handleApproval(trigger, approval as { id: string; decision?: unknown })
+                    this.updateDispatchIntent(trigger.id, 'delivered')
+                    continue
+                }
                 const dialogue = intent.dialogue
                 if (dialogue !== undefined) {
                     if (this.dialogueDispatchReachedOutbox(intent.triggerId)) {
@@ -6705,6 +6713,8 @@ export class Runtime extends Service implements SourceHost {
                         this.updateDispatchIntent(intent.triggerId, 'delivered')
                         continue
                     }
+                    // recoverPendingBrain() runs first and may already have queued this trigger; do not enqueue it twice.
+                    if (this.queuedBrainTriggers.has(intent.triggerId)) continue
                     this.enqueueBrain(trigger)
                     continue
                 }

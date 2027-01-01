@@ -186,6 +186,34 @@ describe('durable dispatch intent recovery (#102)', () => {
     expect(host.runtime.store.db.prepare('SELECT COUNT(*) AS n FROM trigger').get()).toMatchObject({ n: 1 })
   })
 
+  it('consumes an approval reference after a crash between the receive commit and afterReceive', async () => {
+    host = await startRuntime(undefined, { local: true, keep: true })
+    setRoleCore(host)
+    const { ticketId, assignmentId } = seedRunningTicket(host, 'approval-crash')
+    const approvalId = 'aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee'
+    host.runtime.approvals.request({
+      id: approvalId, ticketId, assignmentId, ownerEpoch: 1, action: 'test.action', argsDigest: 'args-digest',
+      target: 'target', audience: 'owner_private', scope: `qq:private:${OWNER}`, recipient: OWNER, manifestDigest: 'manifest-digest',
+    })
+    const { channel, sessionId } = createTestChannel(host)
+    const event = inbound('evt-approval-crash', `批准 ${approvalId}`)
+    expect((await channel.handler(event, { session_id: sessionId })).status).toBe('accepted')
+    const intentKey = KV.router.dispatchIntent(eventKey('evt-approval-crash'))
+    expect(host.runtime.store.get<DispatchIntentRecord>(intentKey)).toMatchObject({
+      role: 'none', action: 'ticket', state: 'pending',
+    })
+    expect(host.runtime.store.triggers.get(eventKey('evt-approval-crash'))?.meta.approval).toMatchObject({ id: approvalId })
+    expect(host.runtime.approvals.get(approvalId)?.consumedAt).toBeNull()
+
+    const directory = host.directory
+    await host.stop()
+    host = undefined
+    host = await startRuntime(undefined, { directory, keep: true, local: true })
+    setRoleCore(host)
+    expect(host.runtime.store.get<DispatchIntentRecord>(intentKey)?.state).toBe('delivered')
+    expect(host.runtime.approvals.get(approvalId)?.consumedAt).not.toBeNull()
+  })
+
   it('expires an aged Dialogue chat intent without replaying it after restart', async () => {
     host = await startRuntime(undefined, { local: true, keep: true })
     setRoleCore(host)

@@ -553,21 +553,22 @@ export class Outbox implements OutboxPort {
         sent = await sources.send(dispatch, commands, sendStaged)
       } catch (error) {
         if (error instanceof NotSubmittedError) {
-          store.atomic(() => store.deliveries.resolveAttempt(id, attemptId!, 'not_submitted', undefined, 'NOT_SUBMITTED'))
-          store.atomic(() => store.deliveries.settle(id, 'failed', false))
-          if (staged !== undefined) this.host.artifacts?.releaseStage(staged.stagingId)
-          artifactFailed('NOT_SUBMITTED')
+          const reasonCode = error.code ?? 'NOT_SUBMITTED'
           // D3/D4 (#109/#103): a deterministic pre-submit refusal settles failed immediately — never a Later retry.
-          if (error.retryable === false) {
+          const terminal = error.retryable === false || m34 !== undefined
+          store.atomic(() => {
+            store.deliveries.resolveAttempt(id, attemptId!, 'not_submitted', undefined, reasonCode)
+            store.deliveries.settle(id, 'failed', false)
+            // A terminal refusal must also close the pending receipt; otherwise `receipts.behind` keeps blocking every
+            // later message of the same ticket and conversation behind this row forever.
+            if (terminal) store.receipts.settle(receipt, 'channelIgnored')
+          })
+          if (staged !== undefined) this.host.artifacts?.releaseStage(staged.stagingId)
+          artifactFailed(reasonCode)
+          if (terminal) {
             forgetImage()
-            this.deliverySettled(receipt, 'failed', error.code ?? 'NOT_SUBMITTED')
             if (m34 !== undefined) m34.close('attempt_consumed', `NOT_SUBMITTED: ${String(error.message).slice(0, 150)}`)
-            return
-          }
-          if (m34 !== undefined) {
-            forgetImage()
-            m34.close('attempt_consumed', `NOT_SUBMITTED: ${String(error.message).slice(0, 150)}`)
-            this.deliverySettled(receipt, 'failed', error.code ?? 'NOT_SUBMITTED')
+            this.deliverySettled(receipt, 'failed', reasonCode)
             return
           }
           throw new Later(`Not submitted; retrying: ${String(error.message).slice(0, 200)}`)
