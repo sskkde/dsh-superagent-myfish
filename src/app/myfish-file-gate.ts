@@ -10,6 +10,7 @@ import { Approvals, MYFISH_FILE_UPLOAD_ACTION, type ApprovalRequest, type FileDe
 import type { Store } from './store.ts'
 import type { Outbox } from './outbox.ts'
 import { INLINE_BASE64_MAX_BYTES, type ArtifactManifestV1 } from './artifacts.ts'
+import type { FileGateAcceptance } from './acceptance-adapter.ts'
 
 export const MYFISH_FILE_ATTEMPT_LIMIT = 4
 export const MYFISH_FILE_MAX_BYTES = 65_536
@@ -348,6 +349,8 @@ export function consumeMyFishFileApproval(input: {
   readonly ownerId: string
   readonly policy?: () => MyFishFilePolicy | undefined
   readonly now?: () => string
+  /** Historical B5 acceptance mode; absent keeps the legacy durable-marker probe. */
+  readonly acceptance?: FileGateAcceptance
 }): { ok: true; status: 'approved' | 'rejected' } | { ok: false; code: string } {
   const { store, approvals, outbox, trigger, approvalId, decision, ownerId } = input
   return store.atomic(() => {
@@ -382,7 +385,8 @@ export function consumeMyFishFileApproval(input: {
     const current = ticket === undefined ? undefined : executionRefOf(ticket)
     if (current === undefined || current.ticketId !== request.ticketId || current.assignmentId !== request.assignmentId
       || current.ownerEpoch !== request.ownerEpoch) return { ok: false, code: 'APPROVAL_REF_STALE' } as const
-    const artifactCode = verifySealedArtifact(store, request, file, currentPolicy, hasB5FileSupplementMarker(store))
+    const b5Strict = input.acceptance === undefined ? hasB5FileSupplementMarker(store) : input.acceptance.strict
+    const artifactCode = verifySealedArtifact(store, request, file, currentPolicy, b5Strict)
     if (artifactCode !== undefined) return { ok: false, code: artifactCode } as const
     if (store.receipts.get(request.id) !== undefined) return { ok: false, code: 'FILE_OUTBOX_INTENT_ALREADY_EXISTS' } as const
     const actualInput: MyFishFileApprovalInput = {
@@ -414,15 +418,24 @@ function initializeB5FileSupplement(store: Store, requireSupplement: boolean | u
   catch { return { strict: true, code: 'FILE_SUPPLEMENT_STATE_UNAVAILABLE' } }
   const supplied = rawSupplement !== undefined
   const strict = requireSupplement === true || supplied || observed !== undefined
-  if (!strict) return { strict: false }
-  const grant = supplied ? normalizeB5FileSupplement(rawSupplement) : undefined
+  return initializeB5FileSupplementMode(store, {
+    strict,
+    requireSupplement: requireSupplement === true,
+    ...(supplied ? { supplement: rawSupplement as B5FileSupplement } : {}),
+  })
+}
+
+function initializeB5FileSupplementMode(store: Store, mode: FileGateAcceptance): B5FileSupplementSetup {
+  if (!mode.strict) return { strict: false }
+  const supplied = mode.supplement !== undefined
+  const grant = supplied ? normalizeB5FileSupplement(mode.supplement) : undefined
   let setupCode: string | undefined
   try {
     store.atomic(() => {
       const current = store.get(B5_FILE_SUPPLEMENT_KEY)
       if (current === undefined) {
         let marker: B5FileSupplementMarker
-        if (requireSupplement !== true || (supplied && grant === undefined)) {
+        if (mode.requireSupplement !== true || (supplied && grant === undefined)) {
           marker = { ...supplementMarkerBase('invalid') }
           setupCode = 'FILE_SUPPLEMENT_CONFIGURATION_INVALID'
         } else if (grant === undefined) {
@@ -436,7 +449,7 @@ function initializeB5FileSupplement(store: Store, requireSupplement: boolean | u
       }
       if (!isB5FileSupplementMarker(current)) { setupCode = 'FILE_SUPPLEMENT_STATE_INVALID'; return }
       if (current.mode === 'invalid') { setupCode = 'FILE_SUPPLEMENT_STATE_INVALID'; return }
-      if (requireSupplement !== true) { setupCode = 'FILE_SUPPLEMENT_CONFIG_REQUIRED'; return }
+      if (mode.requireSupplement !== true) { setupCode = 'FILE_SUPPLEMENT_CONFIG_REQUIRED'; return }
       if (grant === undefined) { setupCode = 'FILE_SUPPLEMENT_NOT_BOUND'; return }
       if (current.mode === 'required') {
         store.set(B5_FILE_SUPPLEMENT_KEY, { ...supplementMarkerBase('armed'), grant })
@@ -505,9 +518,13 @@ function supplementDeadlineCode(grant: B5FileSupplement, requestExpiresAt: strin
 export function createMyFishFileGate(store: Store, options: {
   ownerId: () => string; policy?: () => MyFishFilePolicy | undefined; now?: () => string
   requireSupplement?: boolean; supplement?: B5FileSupplement
+  /** The acceptance boundary's file mode; takes precedence over the legacy direct options. */
+  acceptance?: FileGateAcceptance
 }): MyFishFileGate {
   const now = options.now ?? (() => new Date().toISOString())
-  const supplementSetup = initializeB5FileSupplement(store, options.requireSupplement, options.supplement)
+  const supplementSetup = options.acceptance === undefined
+    ? initializeB5FileSupplement(store, options.requireSupplement, options.supplement)
+    : initializeB5FileSupplementMode(store, options.acceptance)
   return {
     verifyIntent: (intentId, receipt) => {
       try {

@@ -90,12 +90,9 @@ import { HealthBoard } from '../infra/health.ts'
 import { Outbox } from './outbox.ts'
 import { QQ_SOURCE, type QqBridgeFileResult, type QqOnboardingDispatch, type QqOnboardingInput, type QqOnboardingIntake } from '../channel/qq-channel.ts'
 import { Artifacts, inlineBase64WireBytes, readSealedReportText } from './artifacts.ts'
-import { consumeMyFishFileApproval, createMyFishFileGate, hasB5FileSupplementMarker, MYFISH_FILE_MAX_BYTES, MYFISH_FILE_REGULAR_MAX_BYTES, myFishFileManifestExecutionCode, myFishFileOriginScopeCode, requestMyFishFileApproval } from './myfish-file-gate.ts'
-import { createRound2TextReservation, hasRound2TextBudgetMarker } from './myfish-round2-text-budget.ts'
-import { bindB6ActionTicket, claimB6ActionEvent, createB6ActionTextReservation, type B6ActionGrant, type B6ActionOwnerAuthority } from './myfish-b6-action-budget.ts'
-import type { B6ModelBudget } from './myfish-b6-model-budget.ts'
-import { m34PermitActive } from './m34-run-permit.ts'
-import { bindM34Artifact, bindM34Ticket, createM34Gates, deliveryTargetDigest, parseM34RunPermit } from './m34-run-permit.ts'
+import { consumeMyFishFileApproval, createMyFishFileGate, myFishFileManifestExecutionCode, myFishFileOriginScopeCode, requestMyFishFileApproval } from './myfish-file-gate.ts'
+import type { B6ActionOwnerAuthority } from './myfish-b6-action-budget.ts'
+import { resolveAcceptanceAdapter, type AcceptanceAdapter, type B6IsolationOptions } from './acceptance-adapter.ts'
 import { Passes } from './passes.ts'
 import { Setup } from './setup.ts'
 import { feishuSettings } from '../sources/feishu.ts'
@@ -1427,11 +1424,11 @@ export class Runtime extends Service implements SourceHost {
     private readonly taskSessions = new Map<string, string>()
     /** A6: the reverse of `taskSessions` — the ticket whose task round runs in one agent session, for usage settlement. */
     private readonly taskTicketsByAgent = new Map<string, string>()
+    /** Unified historical acceptance boundary; resolved once at startup (explicit override wins over legacy switches). */
+    private readonly acceptance!: AcceptanceAdapter
     // Programmatic fixture seam only: production plugin setup passes it only from an explicit run-only b6CaseGrant.
     constructor(ctx: Context, readonly machine: Machine, restart: () => void,
-        private readonly b6Isolation?: Readonly<{
-            grant: B6ActionGrant; now: () => number; real?: boolean; openModelRound?: boolean; modelBudget?: B6ModelBudget
-        }>) {
+        b6Isolation?: B6IsolationOptions, acceptanceOverride?: AcceptanceAdapter) {
         super(ctx, 'orchestrator')
         const runtime = this
         // Lock the state directory before opening the database so another process cannot migrate or write concurrently.
@@ -1443,6 +1440,12 @@ export class Runtime extends Service implements SourceHost {
         try {
             const report = (error: unknown) => { ctx.logger.warn('dsh-superagent: %s', String(error)) }
             const store = opened = this.store = new Store(join(machine.stateDir, 'orchestrator.sqlite'), report)
+            const acceptance = this.acceptance = resolveAcceptanceAdapter({
+                store, config: machine, ...(b6Isolation === undefined ? {} : { b6Isolation }),
+                override: acceptanceOverride, report,
+                b6OwnerAuthority: () => this.b6OwnerAuthority(),
+                managementOwnerId: () => this.managementOwnerId(),
+            })
             const setup = this.setup = new Setup({ context: ctx, machine, lifetime: this.lifetime, restart })
             const executionAllowed = (ticket: Ticket): boolean => !setup.configured() || executionMatches(ticket.execution, setup.deployment.mode)
             const deployed = () => setup.configured()
@@ -1456,7 +1459,7 @@ export class Runtime extends Service implements SourceHost {
             const board = this.board
             // M34 单任务批次许可（R3 SnowLuma 详案 §5.3）：有许可记录时 Effects dispatch/Outbox deliver/本
             // pass 只放行绑定 trigger 的任务与绑定 artifact intent；无许可记录时行为与原来完全一致。
-            const m34 = createM34Gates(store, error => { ctx.logger.warn('dsh-superagent: %s', error) })
+            const m34 = acceptance.m34.gates(report)
             const effects = this.effects = new Effects(store, board, () => Date.now(), m34.effectGate)
             const sources = this.sources = new SourceRegistry(() => store.settings(), board, kind => {
                 // Sync source member lists once startup completes when a source plugin loads dynamically.
@@ -1527,35 +1530,17 @@ export class Runtime extends Service implements SourceHost {
             })
             const fileGate = createMyFishFileGate(store, {
                 ownerId: () => runtime.managementOwnerId(), policy: () => runtime.channelPolicySource?.(),
-                ...(machine.requireB5FileSupplement ? { requireSupplement: true } : {}),
-                ...(machine.b5FileSupplement === undefined ? {} : { supplement: machine.b5FileSupplement }),
+                acceptance: acceptance.files.gateMode(),
             })
-            const b5FilesOnly = () => machine.requireB5FileSupplement === true || hasB5FileSupplementMarker(store)
-            const historicalTextGate = machine.b5BudgetGrant !== undefined || machine.round2TextGrant !== undefined || hasRound2TextBudgetMarker(store)
-            if (b6Isolation !== undefined && (historicalTextGate || b5FilesOnly() || m34PermitActive(store))) {
+            if (acceptance.b6.enabled() && (acceptance.text.active() || acceptance.files.strict() || acceptance.m34.active())) {
                 throw new Error('B6_ISOLATION_EXISTING_BUDGET_CONFLICT')
             }
-            const reserveTextAttempt = b6Isolation !== undefined
-                ? createB6ActionTextReservation(store, b6Isolation.grant, runtime.b6OwnerAuthority(), b6Isolation.now)
-                : historicalTextGate ? createRound2TextReservation(store, machine.b5BudgetGrant ?? machine.round2TextGrant,
-                    () => runtime.managementOwnerId()) : undefined
             const outbox = this.outbox = new Outbox({
-                store, effects, sources, commands, paused: () => this.paused(), m34Gate: m34.outboxGate, executionAllowed,
-                // R4/R5: the batch's own bounded owner-private file budget governs artifact delivery. A live M34 permit (the R3
-                // batch's armed/claimed single-task authorization) still takes precedence for its own bound intent; a closed or
-                // absent one never gates a new run's intents again.
-                artifactGate: {
-                    verifyIntent: (intentId, receipt) => {
-                        if (b6Isolation !== undefined) return { ok: false, code: 'B6_ISOLATION_FILES_DENIED' }
-                        if (!m34PermitActive(store)) return fileGate.verifyIntent(intentId, receipt)
-                        if (b5FilesOnly()) return { ok: false, code: 'B5_FILE_SUPPLEMENT_M34_CONFLICT' }
-                        return m34.outboxGate.verifyIntent(intentId, receipt)
-                    },
-                    close: (reason, detail) => { if (!b5FilesOnly()) m34.outboxGate.close(reason, detail) },
-                },
+                store, effects, sources, commands, paused: () => this.paused(), executionAllowed,
+                // R4/R5 + historical M34/B5/B6: the acceptance boundary decides which (if any) file/text budget
+                // governs artifact delivery; the formal QQ/Worker path only sees this one port.
+                acceptance: acceptance.outbox({ fileGate }),
                 validateDialogueDelivery: (binding, message) => this.validateDialogueDelivery(binding, message),
-                ...(reserveTextAttempt === undefined ? {} : { reserveTextAttempt }),
-                ...(b6Isolation === undefined ? {} : { requireDurableDelivery: true }),
                 // #48 D10: an approved file that the Outbox gate refuses/fails still sends the owner a redacted receipt.
                 onArtifactDeliveryFailed: info => this.onArtifactDeliveryFailed(info),
                 // D4 (#103): the durable Outbox receipt is the only source of truth for a delivered result summary.
@@ -1599,7 +1584,7 @@ export class Runtime extends Service implements SourceHost {
                     // A test-directory event is not from a person: its actor is the trusted source itself. Its publication is
                     // authorized by the explicit enabled test-only rule plus a policy owner to receive the report (the delivery
                     // target is still owner-private and re-checked per send by the Outbox), never by the source's actor id.
-                    if (origin.source === MYFISH_TEST_DIRECTORY) return policy.owner_ids.length > 0
+                    if (acceptance.testDirectory.matchesSource(origin.source)) return policy.owner_ids.length > 0
                     return policy.owner_ids.includes(origin.actor.id)
                 },
                 onPublished: info => this.onArtifactPublished(info),
@@ -1667,7 +1652,7 @@ export class Runtime extends Service implements SourceHost {
                         // M34 单任务许可：原 Engine 创建 Ticket 后在这里一次绑定票号；绑定任务本批不排 ack
                         // 自然通知轮（详案 §5.3——只要文件，不要通知，外发文本恒 0）。
                         // The isolated B6 intake emits ACK itself only after the ticket is durably bound to the claim.
-                        if (b6Isolation === undefined && !runtime.m34ClaimTicket(event.data.ticketId)) runtime.enqueueTicketAck(event.data.ticketId)
+                        if (!acceptance.b6.enabled() && !acceptance.m34.claimTicket(event.data.ticketId)) runtime.enqueueTicketAck(event.data.ticketId)
                     }
                     // R3 §3.2: an executor document reported with a Report is sealed by the fixed-code publisher effect after the
                     // report transaction commits — never by a model round and never by an arbitrary write tool.
@@ -1919,10 +1904,7 @@ export class Runtime extends Service implements SourceHost {
                 beforeOpen: (sessionId: string, input: RoleOpenInput) => {
                     this.recordMemoryScope(sessionId, input, input.role)
                     roleInputsBySessionId.set(sessionId, input)
-                    if (this.b6Isolation?.real === true && input.purpose === 'task-execution'
-                        && input.taskRef !== undefined && this.isB6GrantTicket(input.taskRef)) {
-                        this.b6Isolation?.modelBudget?.registerSession(sessionId)
-                    }
+                    this.acceptance.b6.registerSession(sessionId, { purpose: input.purpose, taskRef: input.taskRef })
                 },
                 decorate: (agentCtx: unknown, _agent: unknown, input: RoleOpenInput) => this.decorateRole(agentCtx, input),
                 scopeLocal: (input: { role: 'brain' | 'dialogue' | 'worker'; purpose?: string; taskRef?: string; turn?: 'decision' | 'progress'; audience: 'group' | 'private' | 'task' }) =>
@@ -1931,7 +1913,8 @@ export class Runtime extends Service implements SourceHost {
                     // #46 D2: Worker uses executor.model; Brain/Dialogue use `models.*` (SQLite) over YAML over the DSH
                     // default. Eval/Orchestrator keep the shared `eval.model` route (never the Brain/Dialogue override).
                     if (role === 'worker') return store.settings().executor.model ?? {}
-                    if (this.b6Isolation?.real === true && role === 'brain') return { provider: 'pinaic', model: 'gpt-6-luna', maxTokens: 800 }
+                    const b6Route = this.acceptance.b6.brainModelRoute(role)
+                    if (b6Route !== undefined) return b6Route
                     const roleModel = role === 'brain' ? store.settings().models.brain : store.settings().models.dialogue
                     const yamlModel = role === 'brain' ? this.machine.brainModel : this.machine.dialogueModel
                     const configRoute = roleModel !== null && roleModel !== undefined ? roleModel : yamlModel
@@ -4108,13 +4091,15 @@ export class Runtime extends Service implements SourceHost {
      */
     private startEnvironmentWatcher(): void {
         if (this.environmentWatcher !== undefined) return
+        if (!this.acceptance.testDirectory.available()) return
+        const b6Now = this.acceptance.b6.now()
         const watcher = new TestDirectoryWatcher({
             config: () => {
                 const instance = this.sources.instance(MYFISH_TEST_DIRECTORY) as { enabled: boolean; config: TestDirectoryConfig } | undefined
                 return instance?.enabled === true ? instance.config : undefined
             },
             intake: { submit: event => this.submitEnvironmentEvent(event) },
-            ...(this.b6Isolation === undefined ? {} : { now: () => new Date(this.b6Isolation!.now()).toISOString() }),
+            ...(b6Now === undefined ? {} : { now: () => new Date(b6Now()).toISOString() }),
             seen: {
                 read: () => {
                     const stored = this.store.get('myfish.test-directory.seen')
@@ -4138,17 +4123,14 @@ export class Runtime extends Service implements SourceHost {
         }
     }
 
-    private isB6GrantTicket(ticketId: string): boolean {
-        const state = this.store.get('myfish.b6-action-text-budget') as { ticketId?: unknown } | undefined
-        return typeof state === 'object' && state !== null && state.ticketId === ticketId
-    }
-
     /** One accepted environment change becomes one deterministic, read-only direct task; duplicates and filtered events never do. */
     private async submitEnvironmentEvent(event: EnvironmentEvent): Promise<EnvironmentIntakeResult> {
-        const isolation = this.b6Isolation
+        const acceptance = this.acceptance
+        if (!acceptance.testDirectory.available()) return { ok: false, code: 'ENV_ACCEPTANCE_DISABLED' }
+        const b6Enabled = acceptance.b6.enabled()
         try {
-            if (isolation !== undefined) {
-                const claim = claimB6ActionEvent(this.store, isolation.grant, event, this.b6OwnerAuthority(), isolation.now)
+            if (b6Enabled) {
+                const claim = acceptance.b6.claimEvent(event)
                 if (!claim.ok) return { ok: false, code: claim.code }
                 if (!claim.created) return claim.ticketId === undefined ? { ok: false, code: 'B6_ACTION_TICKET_MISSING' }
                     : { ok: true, ticket_id: claim.ticketId }
@@ -4223,19 +4205,18 @@ export class Runtime extends Service implements SourceHost {
             // The deterministic ticket never goes through a Brain decision turn, so its direct execution round is opened here,
             // exactly as `brainTurn` does after its own accept; the executor's restart `resume()` only covers pre-existing tickets.
             if (decision.ticketId === undefined) return { ok: false, code: 'TICKET_NOT_CREATED' }
-            if (isolation !== undefined) {
-                const binding = bindB6ActionTicket(this.store, isolation.grant, event.event_id, decision.ticketId,
-                    this.b6OwnerAuthority(), isolation.now)
+            if (b6Enabled) {
+                const binding = acceptance.b6.bindTicket(event.event_id, decision.ticketId)
                 if (!binding.ok) return { ok: false, code: binding.code }
                 this.enqueueTicketAck(decision.ticketId)
-                if (isolation.openModelRound === true) this.enqueueTaskExecution(decision.ticketId)
+                if (acceptance.b6.allowModelRound()) this.enqueueTaskExecution(decision.ticketId)
             } else {
                 this.enqueueTaskExecution(decision.ticketId)
             }
             return { ok: true, ticket_id: decision.ticketId }
         } catch (error) {
             // Ordinary watchers may retry uncommitted intake. A one-shot B6 claim must never release the trigger for replay.
-            if (isolation === undefined) {
+            if (!b6Enabled) {
                 try { this.store.triggers.forget(event.event_id) } catch { /* keep the ledger record rather than corrupt it */ }
             }
             // The refusal code carries the underlying UserError code so the test-only status page can show WHY an intake
@@ -4619,7 +4600,7 @@ export class Runtime extends Service implements SourceHost {
      * may spend a slot inspecting the trigger, and the report must still be possible. Tool time stays bounded for both.
      */
     private directDispatchLimit(ticket: Ticket): number {
-        return this.store.triggers.get(ticket.origin.triggerId)?.source === MYFISH_TEST_DIRECTORY
+        return this.acceptance.testDirectory.matchesSource(this.store.triggers.get(ticket.origin.triggerId)?.source)
             ? DIRECT_MAX_DISPATCHES + 2 : DIRECT_MAX_DISPATCHES
     }
     private reserveDispatch(id: string, toolName = ''): boolean | string {
@@ -4633,7 +4614,7 @@ export class Runtime extends Service implements SourceHost {
             // A direct QQ round must retain one real call for its final report. A second context read is refused at the guard
             // (and durably traced) rather than consuming the last slot and leaving the accepted ticket permanently reportless.
             // The deterministic environment source keeps its separately tested bounded/report-first protocol and dispatch limit.
-            if (source !== MYFISH_TEST_DIRECTORY && toolName !== 'orchestrator_report' && used >= maxDispatches - 1) {
+            if (!this.acceptance.testDirectory.matchesSource(source) && toolName !== 'orchestrator_report' && used >= maxDispatches - 1) {
                 return 'TASK_REPORT_SLOT_RESERVED'
             }
             try {
@@ -6847,6 +6828,7 @@ export class Runtime extends Service implements SourceHost {
                 store: this.store, approvals: this.approvals, outbox: this.outbox, trigger, approvalId: request.id,
                 decision: approval.decision === 'reject' ? 'reject' : 'approve', ownerId: this.managementOwnerId(),
                 policy: () => this.channelPolicySource?.(),
+                acceptance: this.acceptance.files.gateMode(),
             }) : { ok: false as const, code: 'CHANNEL_POLICY_UNAVAILABLE' }
             status = fileDecision.ok ? fileDecision.status : 'invalid'
             if (!fileDecision.ok) this.ctx.logger.warn('dsh-superagent: file approval %s not consumed: %s', request.id, fileDecision.code)
@@ -8643,7 +8625,7 @@ export class Runtime extends Service implements SourceHost {
         // Round-2 B6: a non-human environment event has no person's language or tone for Dialogue to follow, and the
         // real B6 run degraded exactly here to the generic fallback. Its acknowledgement is the deterministic queue
         // text on the same verified owner-private channel, under the SAME receipt id and Assignment ref (no new Outbox).
-        if (origin.source === MYFISH_TEST_DIRECTORY && origin.human === false) {
+        if (this.acceptance.testDirectory.isEnvironmentOrigin(origin)) {
             const target = this.environmentPrivateTarget(channel, origin.channel)
             // `ticket.created` fires with the new Assignment still `pending`; only an ended/terminal generation is refused.
             const live = assignment !== undefined && ticket.ended === undefined && assignment.state !== 'ended'
@@ -8737,7 +8719,7 @@ export class Runtime extends Service implements SourceHost {
         // Round-2 B6: a non-human directory ticket's only owner-facing terminal expression is its deterministic metadata
         // report (`onArtifactPublished`). Its ended path (`pullEndNotices` over a directory ticket's source threads) yields
         // no pull message today; this guard keeps every future terminal path from adding a second Dialogue text.
-        if (origin.source === MYFISH_TEST_DIRECTORY && origin.human === false) return
+        if (this.acceptance.testDirectory.isEnvironmentOrigin(origin)) return
         for (const message of messages) {
             if (message.kind !== 'notice') continue
             // A short group-origin task was already delivered as text; its sealed artifact is not sent as a second file notice.
@@ -8767,7 +8749,7 @@ export class Runtime extends Service implements SourceHost {
      */
     private enqueueTaskExecution(ticketId: string, recoveryNote?: string): void {
         // The isolated test supplies a report through the Engine; only an explicit real B6 case opens a direct model round.
-        if (this.b6Isolation !== undefined && this.b6Isolation.openModelRound !== true) return
+        if (!this.acceptance.b6.allowModelRound()) return
         const ticket = this.store.tickets.get(ticketId)
         if (ticket === undefined) return
         const assignment = runningAssignment(ticket) ?? latestAssignment(ticket)
@@ -8819,7 +8801,7 @@ export class Runtime extends Service implements SourceHost {
                     ...(ticket.execution?.assignment ? { assignment: ticket.execution.assignment.slice(0, 2000) } : {}),
                     ...(recoveryNote ? { recovery: recoveryNote } : {}), ...(origin ? { request: origin.text.slice(0, 2000) } : {})
                 }
-                const environmentTask = origin?.source === MYFISH_TEST_DIRECTORY
+                const environmentTask = this.acceptance.testDirectory.matchesSource(origin?.source)
                 const prompt = `Execute the accepted task yourself, inside the mandate and the direct execution budget (at most `
                     + `${this.directDispatchLimit(ticket)} real tool dispatches and ${DIRECT_MAX_TOOL_MS} ms of tool time for the whole ticket; `
                     + `shell, interpreters, builds and any unapproved tool are closed). The Router has supplied the request and assignment below; `
@@ -8912,7 +8894,7 @@ export class Runtime extends Service implements SourceHost {
      * instead of falling back to the model's wording, a file, or another target.
      */
     private environmentReportTextOf(origin: Trigger | undefined, channel: ChannelRef): string | undefined {
-        if (origin?.source !== MYFISH_TEST_DIRECTORY || origin.human !== false || channel.address.kind !== 'private') return undefined
+        if (!this.acceptance.testDirectory.isEnvironmentOrigin(origin) || channel.address.kind !== 'private') return undefined
         return environmentReportText({
             relative_path: origin.meta.relative_path,
             bytes: origin.meta.bytes,
@@ -8992,7 +8974,7 @@ export class Runtime extends Service implements SourceHost {
         // A missing report, unrenderable metadata, an unexpected artifact, a non-private/changed/unauthorized owner target
         // or a report from a superseded Assignment FAILS CLOSED: the event source may never be expressed by the model's
         // wording or by a file, and never re-targeted to another owner/group.
-        const environmentOrigin = origin?.source === MYFISH_TEST_DIRECTORY && origin.human === false
+        const environmentOrigin = this.acceptance.testDirectory.isEnvironmentOrigin(origin)
         if (environmentOrigin) {
             const target = this.environmentPrivateTarget(channel, origin?.channel)
             const reportAssignment = report === undefined ? undefined : ticket.assignments.findLast(item => item.report === report)
@@ -9045,8 +9027,8 @@ export class Runtime extends Service implements SourceHost {
             return
         }
         // Historical M34/B5 file branches stay isolated and take precedence over the chat default (an explicit file batch).
-        const b5FilesOnly = this.machine.requireB5FileSupplement === true || hasB5FileSupplementMarker(this.store)
-        const m34Permit = m34PermitActive(this.store)
+        const b5FilesOnly = this.acceptance.files.strict()
+        const m34Permit = this.acceptance.m34.active()
         const historicalFile = b5FilesOnly || m34Permit
         // D3 (#58): delivery_mode=chat seals a long or attachment-bearing result silently in the console. The owner still
         // gets a short sanitized conversational conclusion through result_delivery; no file-approval card or gated notice.
@@ -9105,7 +9087,7 @@ export class Runtime extends Service implements SourceHost {
         }
         // #48 D10: the QQ private file capability gate runs before ANY file path (including a live M34 permit); an M34
         // batch that needs the file therefore also requires the owner to enable QQ file upload in the console first.
-        const m34Bound = !b5FilesOnly && fileCapabilityOn && this.m34BindArtifact(intentId, info, channel)
+        const m34Bound = !b5FilesOnly && fileCapabilityOn && this.acceptance.m34.bindArtifact(intentId, info, channel)
         if (!b5FilesOnly && fileCapabilityOn && (m34Bound || m34Permit)) {
             this.outbox.send({
                 id: intentId, channel, text: '', kind: 'notice', ticketId: ticket.id,
@@ -9332,10 +9314,10 @@ export class Runtime extends Service implements SourceHost {
         const pkg = this.store.get(KV.artifacts.package(info.manifestId))
         // #48 D9: the regular path allows the 5 MiB inline cap and `.md`/`.zip` packages; the isolated B5 supplement keeps
         // its original 64 KiB Markdown-only bound.
-        const b5FilesOnly = this.machine.requireB5FileSupplement === true || hasB5FileSupplementMarker(this.store)
-        const maxBytes = b5FilesOnly ? MYFISH_FILE_MAX_BYTES : MYFISH_FILE_REGULAR_MAX_BYTES
+        const fileMode = this.acceptance.files.profile()
+        const maxBytes = fileMode.maxBytes
         const extensionAllowed = pkg !== undefined && (pkg.filename.toLowerCase().endsWith('.md')
-            || (!b5FilesOnly && pkg.filename.toLowerCase().endsWith('.zip')))
+            || (fileMode.allowsZip && pkg.filename.toLowerCase().endsWith('.zip')))
         if (ownerId === '' || !this.channelPolicyHealthy || policy === undefined || !policy.owner_ids.includes(ownerId)
             || channel.source !== 'qq' || channel.address.kind !== 'private' || channel.thread !== ownerId
             || channel.address.conversation_id !== ownerId || execution === undefined || myFishFileOriginScopeCode(this.store, ticket.id, policy) !== undefined
@@ -9359,7 +9341,7 @@ export class Runtime extends Service implements SourceHost {
         this.store.atomic(() => {
             const issued = requestMyFishFileApproval(this.approvals, {
                 ticketId: ticket.id, execution, recipient: ownerId, manifestDigest: manifest.manifest_sha256, fileDelivery,
-                ...(b5FilesOnly ? { b5Strict: true } : {}),
+                ...(fileMode.b5Strict ? { b5Strict: true } : {}),
             })
             if (!issued.ok) {
                 this.traceRouter('file-approval-not-issued', { ticketId: ticket.id, intentId, code: issued.code })
@@ -9387,27 +9369,6 @@ export class Runtime extends Service implements SourceHost {
             delivered = true
         })
         return delivered
-    }
-    /**
-     * M34（详案 §5.3）：许可已认领且该票是绑定票时，原子绑定 trigger→ticket（一次）。返回是否发生了
-     * 绑定——绑定任务据此跳过 ack/task_notice 自然通知轮。
-     */
-    private m34ClaimTicket(ticketId: string): boolean {
-        const permit = parseM34RunPermit(this.store.get(KV.m34.permit))
-        if (permit === undefined || permit.status !== 'claimed' || permit.trigger_ref === undefined) return false
-        return bindM34Ticket(this.store, permit.trigger_ref, ticketId)
-    }
-    /** M34：Artifact 封存后一次绑定交付义务事实；非绑定票据返回 false，走原通知流程。 */
-    private m34BindArtifact(intentId: string, info: { ticketId: string; manifestId: string; manifestRevision: number; filename: string; bytes: number; packageSha256: string },
-        channel: ChannelRef): boolean {
-        const permit = parseM34RunPermit(this.store.get(KV.m34.permit))
-        if (permit === undefined || permit.status !== 'claimed' || permit.ticket_ref !== info.ticketId) return false
-        const mime = this.store.get(KV.artifacts.package(info.manifestId))?.mime ?? ''
-        return bindM34Artifact(this.store, {
-            intent_id: intentId, manifest_id: info.manifestId, manifest_revision: info.manifestRevision,
-            package_sha256: info.packageSha256, bytes: info.bytes, mime, filename: info.filename, delivery_key: intentId,
-            target_digest: deliveryTargetDigest(channel)
-        })
     }
     /**
      * R3 §3.5: the natural expression of a published document is the Dialogue role's closed task notice — ticket id, state,
