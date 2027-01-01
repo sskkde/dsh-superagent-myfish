@@ -1558,6 +1558,8 @@ export class Runtime extends Service implements SourceHost {
                 ...(b6Isolation === undefined ? {} : { requireDurableDelivery: true }),
                 // #48 D10: an approved file that the Outbox gate refuses/fails still sends the owner a redacted receipt.
                 onArtifactDeliveryFailed: info => this.onArtifactDeliveryFailed(info),
+                // D4 (#103): the durable Outbox receipt is the only source of truth for a delivered result summary.
+                onDeliverySettled: info => this.onDeliverySettled(info),
                 artifacts: {
                     prepareDelivery: (manifestId, attemptId, intentId, mode) => {
                         const sealed = this.artifacts
@@ -5691,7 +5693,7 @@ export class Runtime extends Service implements SourceHost {
             this.traceRouter('recent-ticket-summary-write-failed', { ticketId: ticket.id, error: String(error) })
         }
     }
-    /** D4 (#59): move an existing summary to a new delivery state (approval consumed → `file_sent`). */
+    /** D4 (#59/#103): move an existing summary to a new delivery state (submission → `queued`, Outbox receipt → terminal). */
     private updateRecentTicketSummaryState(ticketId: string, deliveryState: RecentTicketSummaryRecord['deliveryState'], filename?: string): void {
         const ticket = this.store.tickets.get(ticketId)
         if (ticket === undefined) return
@@ -6813,9 +6815,10 @@ export class Runtime extends Service implements SourceHost {
             }) : { ok: false as const, code: 'CHANNEL_POLICY_UNAVAILABLE' }
             status = fileDecision.ok ? fileDecision.status : 'invalid'
             if (!fileDecision.ok) this.ctx.logger.warn('dsh-superagent: file approval %s not consumed: %s', request.id, fileDecision.code)
-            // D4 (#59): an approved one-shot file delivery advances the ticket's recent-summary delivery state.
+            // D4 (#59/#103): approval only queues the one Outbox file intent; the summary advances to `file_sent` only
+            // when the Outbox durable receipt explicitly settles `sent`.
             if (fileDecision.ok && fileDecision.status === 'approved') {
-                this.updateRecentTicketSummaryState(request.ticketId, 'file_sent', request.fileDelivery?.filename)
+                this.updateRecentTicketSummaryState(request.ticketId, 'queued', request.fileDelivery?.filename)
             }
         } else if (request !== undefined && approval.decision === 'reject') {
             this.approvals.revoke(request.id)
@@ -6897,7 +6900,7 @@ export class Runtime extends Service implements SourceHost {
                         const audience: 'private' | 'group' = channel.address.kind === 'private' ? 'private' : 'group'
                         if (isShortTaskResult(deliveryText)) {
                             this.deliverShortResult(ticket, channel, origin, assignment, report, deliveryText)
-                            this.recordRecentTicketSummary(ticket, channel, 'chat_delivered', {
+                            this.recordRecentTicketSummary(ticket, channel, 'queued', {
                                 summary: sanitizeResultDeliveryText(deliveryText, 300, { audience }),
                             })
                             return
@@ -8979,7 +8982,7 @@ export class Runtime extends Service implements SourceHost {
             // the marker inside `deliverShortResult` still suppresses the file notice, so it ends as a clean text send
             // rather than an approval.
             this.deliverShortResult(ticket, channel, origin, assignment, report, deliveryText)
-            this.recordRecentTicketSummary(ticket, channel, 'chat_delivered', { summary: windowSummary })
+            this.recordRecentTicketSummary(ticket, channel, 'queued', { summary: windowSummary })
             return
         }
         // #48 D8: a `status_only` placeholder manifest (a ledger-status fallback or a report document of kind status_only)
@@ -9023,7 +9026,7 @@ export class Runtime extends Service implements SourceHost {
                     this.deliverShortResult(ticket, channel, origin, assignment, report, conclusion, true)
                     textDelivered = true
                 }
-                this.recordRecentTicketSummary(ticket, channel, 'chat_delivered', {
+                this.recordRecentTicketSummary(ticket, channel, 'queued', {
                     summary: windowSummary,
                     filename: info.filename,
                 })
@@ -9036,7 +9039,7 @@ export class Runtime extends Service implements SourceHost {
                     this.deliverShortResult(ticket, channel, origin, assignment, report, conclusion, true)
                     textDelivered = true
                 }
-                this.recordRecentTicketSummary(ticket, channel, 'chat_delivered', {
+                this.recordRecentTicketSummary(ticket, channel, 'queued', {
                     summary: windowSummary,
                     filename: info.filename,
                 })
@@ -9062,7 +9065,7 @@ export class Runtime extends Service implements SourceHost {
                 }
             })
             if (!m34Bound) this.enqueueTaskNotice(ticket, channel, info.filename, intentId)
-            this.recordRecentTicketSummary(ticket, channel, 'file_sent', {
+            this.recordRecentTicketSummary(ticket, channel, 'queued', {
                 summary: windowSummary,
                 filename: info.filename,
             })
@@ -9178,6 +9181,48 @@ export class Runtime extends Service implements SourceHost {
         if (!registered) return false
         this.store.set(`myfish:file-gated:${ticket.id}`, { eventId, at: new Date().toISOString() })
         return true
+    }
+    /**
+     * D4 (#103): derive the ticket's recent-summary delivery state from the Outbox durable receipt. Submission only
+     * records `queued`; `sent` advances to `file_sent` / `chat_delivered`, `unknown` becomes `delivery_unknown` (never
+     * auto-resent) and `failed` becomes `delivery_failed`. A summary already sealed/gated/delivered (or already
+     * failed/unknown) is not moved by incidental ticket-bound notices, and a failure is never overwritten by success.
+     */
+    private onDeliverySettled(info: { intentId: string; ticketId?: string; kind: 'text' | 'artifact' | 'image';
+        state: 'sent' | 'unknown' | 'failed'; reason?: string }): void {
+        try {
+            if (info.ticketId === undefined) return
+            const ticket = this.store.tickets.get(info.ticketId)
+            if (ticket === undefined) return
+            const target = this.ticketAudienceChannel(ticket)
+            if (target === undefined) return
+            const stored = this.store.get(KV.router.recentTicketSummaries(target.logical))
+            const current = Array.isArray(stored)
+                ? stored.find(record => record?.ticketId === info.ticketId) as RecentTicketSummaryRecord | undefined
+                : undefined
+            if (current === undefined) return
+            if (info.state === 'unknown' || info.state === 'failed') {
+                // Only an in-flight submission can become failed/unknown; a sealed/gated or already terminal summary is
+                // final. A file receipt still overrides the conclusion text's `chat_delivered` for a file-mode ticket.
+                const active = current.deliveryState === 'queued' || current.deliveryState === 'file_approval_sent'
+                    || (info.kind === 'artifact' && current.deliveryState === 'chat_delivered')
+                if (!active) return
+                this.updateRecentTicketSummaryState(info.ticketId, info.state === 'unknown' ? 'delivery_unknown' : 'delivery_failed')
+                return
+            }
+            if (info.kind === 'artifact') {
+                // The approved file is the final result of a file-mode ticket; a short conclusion already marked
+                // `chat_delivered` does not hide its file receipt.
+                if (current.deliveryState !== 'queued' && current.deliveryState !== 'chat_delivered') return
+                this.updateRecentTicketSummaryState(info.ticketId, 'file_sent')
+                return
+            }
+            // Text/image bubbles (including a rich result relay) advance only a still-queued summary.
+            if (current.deliveryState !== 'queued') return
+            this.updateRecentTicketSummaryState(info.ticketId, 'chat_delivered')
+        } catch (error) {
+            this.traceRouter('delivery-settled-summary-failed', { intentId: info.intentId, error: String(error) })
+        }
     }
     /**
      * #48 D10: an approved file intent was refused by the Outbox gate or settled failed/unknown. Send the owner's private

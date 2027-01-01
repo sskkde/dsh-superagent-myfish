@@ -35,6 +35,7 @@ interface Rig {
   artifactBehavior: () => Promise<SendOutcome & { file_id?: string }> | SendOutcome & { file_id?: string }
   capability: ChannelCapabilitiesV1 | undefined
   published: { manifestId: string; packageSha256: string; bytes: number; filename: string }[]
+  settled: { intentId: string; ticketId?: string; kind: 'text' | 'artifact' | 'image'; state: 'sent' | 'unknown' | 'failed'; reason?: string }[]
   manifestId: string | undefined
   intentId: string | undefined
   artifact(): ArtifactPayload
@@ -60,7 +61,7 @@ async function rig(options: { capability?: Partial<ChannelCapabilitiesV1> | fals
       verified_max_wire_bytes: options.capability?.verified_max_wire_bytes ?? 131_072,
       allowed_mime: options.capability?.allowed_mime ?? ['.md', '.zip'], evidence_refs: ['r3-isolated-evidence'], config_revision: 1,
     },
-    published: [], manifestId: undefined, intentId: undefined,
+    published: [], settled: [], manifestId: undefined, intentId: undefined,
     artifact: undefined as unknown as Rig['artifact'], sendArtifactIntent: undefined as unknown as Rig['sendArtifactIntent'],
     capability_bytes: 65_536,
   }
@@ -106,6 +107,7 @@ async function rig(options: { capability?: Partial<ChannelCapabilitiesV1> | fals
     },
   }
   const outbox = rigR.outbox = new Outbox({ store, effects, sources, commands: {} as Commands, paused: () => false,
+    onDeliverySettled: info => { rigR.settled.push(info) },
     artifacts: { prepareDelivery: (manifestId, attemptId, intentId) => rigR.artifacts.prepareDelivery(manifestId, attemptId, intentId),
       releaseStage: stagingId => rigR.artifacts.releaseStage(stagingId) } })
   rigR.artifact = artifactPayload
@@ -169,6 +171,7 @@ describe('R3 RT14 the file confirmation boundary', () => {
     expect(attempt.phase).toBe('resolved')
     expect(attempt.outcome).toBe('confirmed')
     expect(attempt.confirmation).toMatchObject({ level: 'file_action_ack', file_id: 'FILE-OK-1' })
+    expect(r.settled).toEqual([{ intentId: r.intentId!, ticketId: TICKET_ID, kind: 'artifact', state: 'sent' }])
     // stage 成功只代表暂存：真实发送发生在 stage 之后（发送调用携带 staging 副本）
     expect(r.artifactSends).toHaveLength(1)
     expect(existsSync(r.artifactSends[0]!.staged.path)).toBe(false) // 发送终态后 staging 副本释放
@@ -181,6 +184,7 @@ describe('R3 RT14 the file confirmation boundary', () => {
     const delivery = r.store.deliveries.get(r.intentId!)!
     expect(delivery.state).toBe('unknown')
     expect(delivery.channel_confirmation).toBeUndefined()
+    expect(r.settled).toEqual([{ intentId: r.intentId!, ticketId: TICKET_ID, kind: 'artifact', state: 'unknown', reason: 'FILE_ACK_INCOMPLETE' }])
     const sendsBefore = r.artifactSends.length
     await r.outbox.sent() // 重试窗口过去：unknown 不自动重发
     r.clock.nowMs += 600_000
@@ -265,6 +269,23 @@ describe('R3 RT16 crash windows around the attempt phases', () => {
 })
 
 describe('R3 RT17 bounded retries and unknown discipline', () => {
+  it('[RT17-NEG] a non-retryable pre-submit refusal settles failed immediately without burning retries', async () => {
+    const r = await rig()
+    r.artifactBehavior = () => { throw new NotSubmittedError('host capability required', { retryable: false, code: 'HOST_CAPABILITY_REQUIRED' }) }
+    await r.sendArtifactIntent()
+    const delivery = r.store.deliveries.get(r.intentId!)!
+    expect(delivery.state).toBe('failed')
+    expect(delivery.attempts).toBe(1)
+    expect(delivery.may_have_submitted).toBe(false)
+    expect(delivery.attempts_detail?.at(-1)?.outcome).toBe('not_submitted')
+    expect(r.artifactSends).toHaveLength(1)
+    expect(r.settled).toEqual([{ intentId: r.intentId!, ticketId: TICKET_ID, kind: 'artifact', state: 'failed', reason: 'HOST_CAPABILITY_REQUIRED' }])
+    r.clock.nowMs += 600_000
+    await r.outbox.sent()
+    expect(r.artifactSends).toHaveLength(1)
+    expect(r.store.deliveries.get(r.intentId!)?.attempts).toBe(1)
+    r.store.close()
+  })
   it('[RT17-POS] only provable not_submitted consumes the bounded retry budget (2), then the intent stops', async () => {
     const r = await rig()
     r.artifactBehavior = () => { throw new NotSubmittedError('local reject before submission') }

@@ -27,6 +27,7 @@ interface Rig {
   outbox: Outbox
   artifactSends: { message: OutboundMessage & { artifact: ArtifactPayload }; staged: Staged }[]
   failures: { intentId: string; ticketId?: string; reason: string; mayHaveSubmitted: boolean }[]
+  settled: { intentId: string; ticketId?: string; kind: 'text' | 'artifact' | 'image'; state: 'sent' | 'unknown' | 'failed'; reason?: string }[]
   artifact(): ArtifactPayload
   sendArtifactIntent(): Promise<string>
   artifactBehavior: () => Promise<SendOutcome & { file_id?: string }> | SendOutcome & { file_id?: string }
@@ -80,7 +81,7 @@ async function rig(options: {
   const info = published[0]!
   const capability = options.capability === false ? undefined : options.capability ?? CAPABILITY()
   const rigR: Rig = {
-    store, outbox: undefined as unknown as Outbox, artifactSends: [], failures: [],
+    store, outbox: undefined as unknown as Outbox, artifactSends: [], failures: [], settled: [],
     artifact: () => ({ manifestId: info.manifestId, manifestRevision: 1, packageArtifactId: 'package-1', bytes: info.bytes,
       packageSha256: info.packageSha256, filename: info.filename, deliveryKey: 'dk-1', noticeKind: 'terminal' }),
     sendArtifactIntent: async () => {
@@ -108,7 +109,8 @@ async function rig(options: {
   rigR.outbox = new Outbox({ store, effects, sources, commands: {} as Commands, paused: () => false,
     artifacts: { prepareDelivery: (manifestId, attemptId, intentId, mode) => artifacts.prepareDelivery(manifestId, attemptId, intentId, mode),
       releaseStage: stagingId => artifacts.releaseStage(stagingId) },
-    onArtifactDeliveryFailed: info => { rigR.failures.push(info) } })
+    onArtifactDeliveryFailed: info => { rigR.failures.push(info) },
+    onDeliverySettled: info => { rigR.settled.push(info) } })
   return rigR
 }
 
@@ -127,6 +129,7 @@ describe('outbox inline_base64 delivery (D9 / #48)', () => {
     expect(staged.bytes).toBe(r.artifact().bytes)
     expect(staged.contentBase64!.length).toBe(4 * Math.ceil(staged.bytes / 3))
     expect(r.store.deliveries.get(intentId)?.state).toBe('sent')
+    expect(r.settled).toEqual([{ intentId, ticketId: TICKET_ID, kind: 'artifact', state: 'sent' }])
     expect(r.failures).toHaveLength(0)
     r.store.close()
   })
@@ -185,6 +188,7 @@ describe('outbox inline_base64 delivery (D9 / #48)', () => {
     expect(delivery.may_have_submitted).toBe(false)
     expect(delivery.attempts_detail?.at(-1)?.reason_code).toBe('CAPABILITY_NOT_VERIFIED')
     expect(r.failures).toEqual([{ intentId, ticketId: TICKET_ID, reason: 'CAPABILITY_NOT_VERIFIED', mayHaveSubmitted: false }])
+    expect(r.settled).toEqual([{ intentId, ticketId: TICKET_ID, kind: 'artifact', state: 'failed', reason: 'CAPABILITY_NOT_VERIFIED' }])
     expect(r.failures[0]!.reason).not.toMatch(/\/(home|tmp|Users)\//)
     r.store.close()
   })
@@ -221,6 +225,20 @@ describe('outbox inline_base64 delivery (D9 / #48)', () => {
     const intentId = await r.sendArtifactIntent()
     // The first not_submitted attempt settles failed and fires the hook once with a redacted code.
     expect(r.failures).toEqual([{ intentId, ticketId: TICKET_ID, reason: 'NOT_SUBMITTED', mayHaveSubmitted: false }])
+    // A retryable pre-submit refusal has not reached a terminal state yet (the Outbox cannot retry it into a summary yet).
+    expect(r.settled).toEqual([])
+    r.store.close()
+  })
+
+  it('settles a non-retryable pre-submit refusal as failed immediately and never retries it', async () => {
+    const r = await rig({ capability: CAPABILITY({ staging_modes: ['inline_base64'] }) })
+    r.artifactBehavior = () => { throw new NotSubmittedError('host capability required', { retryable: false, code: 'HOST_CAPABILITY_REQUIRED' }) }
+    const intentId = await r.sendArtifactIntent()
+    expect(r.artifactSends).toHaveLength(1)
+    expect(r.store.deliveries.get(intentId)).toMatchObject({ state: 'failed', attempts: 1, may_have_submitted: false })
+    expect(r.settled).toEqual([{ intentId, ticketId: TICKET_ID, kind: 'artifact', state: 'failed', reason: 'HOST_CAPABILITY_REQUIRED' }])
+    await r.outbox.sent()
+    expect(r.artifactSends).toHaveLength(1)
     r.store.close()
   })
 
@@ -230,6 +248,7 @@ describe('outbox inline_base64 delivery (D9 / #48)', () => {
     const intentId = await r.sendArtifactIntent()
     expect(r.store.deliveries.get(intentId)?.state).toBe('unknown')
     expect(r.failures).toEqual([{ intentId, ticketId: TICKET_ID, reason: 'SUBMIT_OUTCOME_UNCLEAR', mayHaveSubmitted: true }])
+    expect(r.settled).toEqual([{ intentId, ticketId: TICKET_ID, kind: 'artifact', state: 'unknown', reason: 'SUBMIT_OUTCOME_UNCLEAR' }])
     r.store.close()
   })
 })
