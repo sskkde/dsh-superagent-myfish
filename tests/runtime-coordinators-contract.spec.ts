@@ -36,6 +36,7 @@ type RuntimeInternals = {
       => { accepted: boolean; code?: string }
   }
   brainTurn: (job: unknown) => Promise<void>
+  dialogueTurn: (job: unknown) => Promise<void>
   afterReceive(trigger: Trigger, decision: { action: 'silent' | 'ticket' | 'brain' | 'dialogue' | 'deny'; reason: string; ticketId: string | null; needsClarification: boolean }): void
   enqueueBrain(trigger: Trigger, freshMessage?: boolean): void
   enqueueBrainCallback(callback: BrainCallback, origin: Trigger,
