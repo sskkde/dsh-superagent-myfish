@@ -185,7 +185,11 @@ jobs:
             tests/worker-report-conclude-turn.spec.ts \
             tests/myfish-suppress-legacy-orchestrator.spec.ts \
             tests/failed-ticket-startup-reconcile.spec.ts \
-            tests/accepted-inbound-dialogue-capture.spec.ts
+            tests/accepted-inbound-dialogue-capture.spec.ts \
+            tests/stickers-store-and-ingest.spec.ts \
+            tests/sticker-channel-outbox.spec.ts \
+            tests/console-stickers-api.spec.ts \
+            tests/dialogue-send-sticker.spec.ts
 
       - name: Build
         run: pnpm build

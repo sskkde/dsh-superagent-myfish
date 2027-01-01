@@ -459,6 +459,12 @@ const ROUTES: { [K in keyof Api]: Route<K> } = {
   'POST console/workspaces/:slug/archive': { answer: () => refuse(500, 'Workspace archive is not configured in this fixture') },
   'POST console/workspaces/:slug/restore': { answer: () => refuse(500, 'Workspace restore is not configured in this fixture') },
   'DELETE console/workspaces/trash/:entryId': { body: true, answer: () => refuse(500, 'Workspace trash purge is not configured in this fixture') },
+  // T06/#88: chat sticker library routes exist in the typed contract but are not exercised by the legacy panel fixtures.
+  'GET console/stickers': { query: ['tag'], answer: () => refuse(500, 'Sticker library is not configured in this fixture') },
+  'POST console/stickers': { body: true, answer: () => refuse(500, 'Sticker library is not configured in this fixture') },
+  'PUT console/stickers/:id/tags': { body: true, answer: () => refuse(500, 'Sticker library is not configured in this fixture') },
+  'DELETE console/stickers/:id': { answer: () => refuse(500, 'Sticker library is not configured in this fixture') },
+  'GET console/stickers/:id/preview': { answer: () => refuse(500, 'Sticker library is not configured in this fixture') },
 }
 
 function match(method: string, segments: string[]) {

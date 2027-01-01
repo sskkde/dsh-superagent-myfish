@@ -1,11 +1,11 @@
-/** Typed panel routes for the unified six-tab console, legacy route migration, and sessionStorage location history. */
+/** Typed panel routes for the unified seven-tab console, legacy route migration, and sessionStorage location history. */
 import { THREAD_FILTERS, TICKET_FILTERS, type ThreadFilter, type TicketFilter } from '../app/api.ts'
 import type { SetupPlace } from '../setup.ts'
 import { DECISION_FILTERS, type DecisionFilter } from './api.ts'
 import type { T } from './text.ts'
 
-/** The six first-level tabs of the MyFish console. */
-export const TABS = ['overview', 'profile', 'qq', 'memory', 'orchestration', 'settings'] as const
+/** The seven first-level tabs of the MyFish console. */
+export const TABS = ['overview', 'profile', 'qq', 'memory', 'stickers', 'orchestration', 'settings'] as const
 export type Tab = typeof TABS[number]
 /** Secondary tabs hosted inside the orchestration tab. */
 export const ORCHESTRATION_TABS = ['source', 'trigger', 'eval', 'execution', 'workspaces'] as const
@@ -20,19 +20,20 @@ export interface OrchestrationQuery {
   trigger?: string
 }
 
-export type SimplePage = 'overview' | 'profile' | 'qq' | 'memory'
+export type SimplePage = 'overview' | 'profile' | 'qq' | 'memory' | 'stickers'
 export type SimpleRoute =
   | { page: 'overview'; id?: undefined; query?: undefined }
   | { page: 'profile'; id?: undefined; query?: undefined }
   | { page: 'qq'; id?: undefined; query?: undefined }
   | { page: 'memory'; id?: undefined; query?: undefined }
+  | { page: 'stickers'; id?: undefined; query?: undefined }
 export type SettingsRoute = { page: 'settings'; id?: undefined; query: { group: SettingsGroup; source?: string; version?: string } }
 export type OrchestrationRoute = { page: 'orchestration'; id?: string; query: OrchestrationQuery }
 /** Canonical routes persisted by this release. */
 export type CanonicalRoute = SimpleRoute | OrchestrationRoute | SettingsRoute
 /**
  * Routes written by older releases. They stay accepted so existing child views keep compiling and navigating;
- * `parseRoute` and `navigate` migrate them to the canonical six-tab shape before they reach the page shell.
+ * `parseRoute` and `navigate` migrate them to the canonical seven-tab shape before they reach the page shell.
  */
 export type LegacyRoute =
   | { page: 'source'; id?: undefined; query?: undefined }
@@ -59,6 +60,7 @@ export function tabOf(route: Route): Tab {
     case 'profile': return 'profile'
     case 'qq': return 'qq'
     case 'memory': return 'memory'
+    case 'stickers': return 'stickers'
     case 'settings': return 'settings'
   }
   return 'overview'
@@ -69,13 +71,14 @@ function orchestrationRoute(tab: OrchestrationTab, values: Omit<OrchestrationQue
   return id === undefined ? { page: 'orchestration', query } : { page: 'orchestration', id, query }
 }
 
-/** Migrate a legacy route to the canonical six-tab shape; canonical routes pass through unchanged. */
+/** Migrate a legacy route to the canonical seven-tab shape; canonical routes pass through unchanged. */
 export function canonicalRoute(route: Route): CanonicalRoute {
   switch (route.page) {
     case 'overview': return { page: 'overview' }
     case 'profile': return { page: 'profile' }
     case 'qq': return { page: 'qq' }
     case 'memory': return { page: 'memory' }
+    case 'stickers': return { page: 'stickers' }
     case 'settings': case 'orchestration': return route
     case 'source': return orchestrationRoute('source')
     case 'myfish': return { page: 'profile' }
@@ -129,6 +132,7 @@ export function parseRoute(value: unknown): CanonicalRoute | undefined {
     case 'profile': return { page: 'profile' }
     case 'qq': return { page: 'qq' }
     case 'memory': return { page: 'memory' }
+    case 'stickers': return { page: 'stickers' }
     case 'orchestration': return parseOrchestration(record, query)
     case 'source': return { page: 'orchestration', query: { tab: 'source' } }
     case 'trigger': return record ? { page: 'orchestration', id: record, query: { tab: 'trigger', ...compact({ trigger: text('trigger') }) } }

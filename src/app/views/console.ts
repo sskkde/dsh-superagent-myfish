@@ -6,6 +6,18 @@
  */
 import type { OnboardingProfileRecord, OnboardingStatus } from 'dsh-my-fish'
 import type { FiveLayerAuditItem } from '../channel-binding.ts'
+import {
+  STICKER_FALLBACK_TAG,
+  STICKER_MAX_COUNT,
+  STICKER_MAX_IMAGE_BYTES,
+  STICKER_MAX_TOTAL_BYTES,
+  STICKER_MIME_TYPES,
+  STICKER_PRESET_TAGS,
+  type StickerImage,
+  type StickerIngestResult,
+  type StickerRecord,
+  type StickerTagSummary,
+} from '../../stickers/index.ts'
 import { PROFILE_REQUIRED_FIELDS } from './myfish.ts'
 
 export type ConsoleComponentId = 'core' | 'super-agent' | 'qq-bridge' | 'memory-ov'
@@ -821,4 +833,142 @@ export function consoleMemoryDrain(result: unknown): ConsoleMemoryDrainView {
     failed: numOf(root.failed), skipped: numOf(root.skipped), held: numOf(root.held), pendingQueueCount: numOf(root.pendingQueueCount),
     heldCount: numOf(root.heldCount), drainedAt: textOf(root.drainedAt),
     ...(typeof root.reason === 'string' ? { reason: textOf(root.reason) } : {}) }
+}
+
+/* ── T06 #88: chat sticker library ───────────────────────────────────────────────────────────────────────── */
+
+/** One browser-safe sticker row: id, sanitized leaf filename and metadata only — never a directory or absolute path. */
+export interface ConsoleStickerItemView {
+  readonly id: string
+  readonly filename: string
+  readonly mime: string
+  readonly bytes: number
+  readonly sha256: string
+  readonly tags: readonly string[]
+  readonly source: string
+  readonly createdAt: string
+  readonly lastSentAt: string | null
+}
+
+export interface ConsoleStickerTagView {
+  readonly tag: string
+  readonly count: number
+  readonly preset: boolean
+  readonly fallback: boolean
+}
+
+export interface ConsoleStickerCapacityView {
+  readonly count: number
+  readonly maxCount: number
+  readonly totalBytes: number
+  readonly maxTotalBytes: number
+  readonly maxImageBytes: number
+}
+
+export interface ConsoleStickersInstalledView {
+  readonly installed: true
+  readonly stickers: readonly ConsoleStickerItemView[]
+  readonly tags: readonly ConsoleStickerTagView[]
+  readonly presetTags: readonly string[]
+  readonly fallbackTag: string
+  readonly capacity: ConsoleStickerCapacityView
+  readonly generatedAt: string
+}
+export type ConsoleStickersView = ConsoleStickersInstalledView | { readonly installed: false }
+
+export interface ConsoleStickerUploadViewAdded {
+  readonly ok: true
+  readonly status: 'added' | 'duplicate'
+  readonly sticker: ConsoleStickerItemView
+  readonly tagsApplied: readonly string[]
+  readonly fallbackUsed: boolean
+}
+export type ConsoleStickerUploadView = ConsoleStickerUploadViewAdded | { readonly ok: false; readonly reason: string }
+export interface ConsoleStickerMutationView {
+  readonly ok: true
+  readonly sticker: ConsoleStickerItemView
+}
+export interface ConsoleStickerDeleteView {
+  readonly ok: true
+  readonly id: string
+}
+export interface ConsoleStickerPreviewView {
+  readonly id: string
+  readonly mime: string
+  readonly bytes: number
+  readonly dataUrl: string
+}
+
+/** Allowlist one stored record; unknown or unexpected fields (paths, raw buffers) can never leak through. */
+export function consoleStickerItemView(record: StickerRecord): ConsoleStickerItemView {
+  return redactSecrets<ConsoleStickerItemView>({
+    id: textOf(record.id),
+    // Defense in depth: even a legacy/corrupt index row may only contribute a leaf name, never a directory.
+    filename: (textOf(record.filename).replace(/\\/gu, '/').split('/').pop() ?? ''),
+    mime: textOf(record.mime),
+    bytes: numOf(record.bytes),
+    sha256: textOf(record.sha256),
+    tags: Array.isArray(record.tags) ? record.tags.filter((tag): tag is string => typeof tag === 'string').map(tag => textOf(tag)) : [],
+    source: textOf(record.source),
+    createdAt: textOf(record.createdAt),
+    lastSentAt: record.lastSentAt === null ? null : textOf(record.lastSentAt),
+  })
+}
+
+export function consoleStickerTagView(summary: StickerTagSummary): ConsoleStickerTagView {
+  return { tag: textOf(summary.tag), count: numOf(summary.count), preset: summary.preset === true, fallback: summary.fallback === true }
+}
+
+/**
+ * Build the sticker console view: optional tag filter over the full record list, tag counts, preset/fallback labels and
+ * capacity statistics (the capacity always describes the whole library, not only the filtered page).
+ */
+export function consoleStickersView(input: {
+  stickers: readonly StickerRecord[]
+  tags: readonly StickerTagSummary[]
+  tag?: string
+  now?: () => string
+}): ConsoleStickersInstalledView {
+  const all = input.stickers.map(consoleStickerItemView)
+  const tag = input.tag?.trim()
+  const stickers = tag === undefined || tag === '' ? all : all.filter(item => item.tags.includes(tag))
+  const totalBytes = all.reduce((sum, item) => sum + item.bytes, 0)
+  return {
+    installed: true,
+    stickers,
+    tags: input.tags.map(consoleStickerTagView),
+    presetTags: [...STICKER_PRESET_TAGS],
+    fallbackTag: STICKER_FALLBACK_TAG,
+    capacity: {
+      count: all.length,
+      maxCount: STICKER_MAX_COUNT,
+      totalBytes,
+      maxTotalBytes: STICKER_MAX_TOTAL_BYTES,
+      maxImageBytes: STICKER_MAX_IMAGE_BYTES,
+    },
+    generatedAt: (input.now ?? (() => new Date().toISOString()))(),
+  }
+}
+
+export function consoleStickerUploadView(result: StickerIngestResult): ConsoleStickerUploadView {
+  if (!result.ok) return { ok: false, reason: textOf(result.reason) }
+  return {
+    ok: true,
+    status: result.status === 'duplicate' ? 'duplicate' : 'added',
+    sticker: consoleStickerItemView(result.record),
+    tagsApplied: Array.isArray(result.tagsApplied) ? result.tagsApplied.filter((tag): tag is string => typeof tag === 'string').map(tag => textOf(tag)) : [],
+    fallbackUsed: result.fallbackUsed === true,
+  }
+}
+
+/** Safe preview: a data URL JSON body with a whitelisted image MIME type; no path or raw filesystem handle is exposed. */
+export function consoleStickerPreviewView(image: StickerImage): ConsoleStickerPreviewView {
+  // Only the four whitelisted image MIME types may become a data URL; anything else degrades to opaque bytes.
+  const mime = (STICKER_MIME_TYPES as readonly string[]).includes(image.record.mime) ? image.record.mime : 'application/octet-stream'
+  return {
+    id: textOf(image.record.id),
+    mime,
+    bytes: numOf(image.record.bytes, image.data.byteLength),
+    dataUrl: `data:${mime};base64,${image.data.toString('base64')}`,
+  }
 }

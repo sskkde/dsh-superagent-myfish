@@ -19,7 +19,7 @@ import { z } from 'zod'
 import { KV } from '../kv.ts'
 import { claimM34RunPermit, m34InboundView, parseM34RunPermit } from '../app/m34-run-permit.ts'
 import type { Store } from '../app/store.ts'
-import type { ChannelRef, ReceiveResult, Trigger } from '../core/index.ts'
+import type { ChannelRef, OutboundImagePayload, OutboundStickerPayload, ReceiveResult, Trigger } from '../core/index.ts'
 import { isoTime } from '../core/index.ts'
 import type { AuthContextV1, ChannelV1 } from '../contract/schema-v1.ts'
 import { bindAuthToInbound, validateExecutionRef, validateNormalizedInbound } from '../contract/schema-v1.ts'
@@ -33,6 +33,7 @@ import type { ManagementIntakeResult, MyFishManagementIntake } from '../router/m
 import type { ProjectManagementIntake } from '../router/project-management.ts'
 import type { TierManagementIntake } from '../router/tier-management.ts'
 import type { ToolBundleManagementIntake } from '../router/tool-bundle-management.ts'
+import { inspectStickerImage, stickerSha256, STICKER_MAX_IMAGE_BYTES } from '../stickers/index.ts'
 
 export type QqChannelReceipt =
   | { status: 'accepted'; receive_id: string; management?: QqManagementDispatch }
@@ -74,6 +75,42 @@ export interface QqBridgeFileResult {
   message_id?: string
   action?: string
   reason?: string
+}
+
+/** T04 (#98): one controlled image send over the QQ bridge (`sendRouterImage`). */
+export interface QqBridgeImagePayload {
+  channel: ChannelV1
+  conversation_id: string
+  content_base64: string
+  mime: string
+  sub_type?: number
+  summary?: string
+  client_msg_id: string
+}
+export interface QqBridgeImageResult {
+  ok?: boolean
+  status?: 'sent' | 'unknown' | 'failed'
+  code?: string
+  reason?: string
+  provably_not_submitted?: boolean
+  message_id?: string
+}
+/** T04 (#98): one bridge-provided inbound image/mface item (authorized owner private chat only). */
+export interface QqInboundImage {
+  kind: 'image' | 'mface'
+  sub_type: number
+  summary: string
+  url: string
+  file: string
+}
+export type QqImageMime = 'image/png' | 'image/jpeg' | 'image/gif' | 'image/webp'
+/** Structural subset of DSH's `ImageAttachmentRef` returned by `attachments.saveImage`. */
+export interface QqAttachmentRef {
+  attachmentId: string
+  mediaType: string
+  bytes: number
+  width: number
+  height: number
 }
 
 /** Shared bounded in-memory index of this bot's outbound message ids; a reply only counts as reply-to-bot when it hits an id the bridge confirmed. */
@@ -134,8 +171,16 @@ export interface QqChannelHostDeps {
   sendViaBridgeFile?: (payload: { channel: ChannelV1; conversation_id: string; path: string; name: string; client_msg_id: string;
     mode?: 'local_path' | 'inline_base64'; contentBase64?: string; content_base64?: string })
     => Promise<QqBridgeFileResult>
+  /** T04 (#98): 桥的受控发图 seam（host capability 保护，子类型与 summary 由宿主控制）。 */
+  sendViaBridgeImage?: (payload: QqBridgeImagePayload) => Promise<QqBridgeImageResult>
   /** R3 §3.4: 已验证文件能力的可信读取器（来自持久 KV 证据，不由对端自报）。 */
   fileCapabilities?: () => import('../app/artifacts.ts').ChannelCapabilitiesV1 | undefined
+  /** T04 (#98): 主人私聊入站图片的防 SSRF 拉取/受控下载器（https-only 由下游强制）。 */
+  fetchImage?: (url: string) => Promise<{ ok: true; buffer: Uint8Array } | { ok: false; reason: string }>
+  /** T04 (#98): DSH `attachments.saveImage`（宿主挂载附件服务时提供）。 */
+  saveImage?: (input: { data: Uint8Array; mediaType: QqImageMime; name: string }) => Promise<QqAttachmentRef | undefined>
+  /** T04 (#98): 后台静默表情包收录回调（StickerIngestService.ingestFromPrivateChat）；不阻塞聊天。 */
+  ingestSticker?: (input: { buffer: Uint8Array; filename?: string }) => Promise<unknown> | unknown
   /** Whether processing is paused under the current settings (Router's policy input). */
   paused?: () => boolean
   /**
@@ -195,6 +240,92 @@ export interface QqChannelHost {
 }
 
 export const QQ_SOURCE = 'qq'
+
+const QQ_INBOUND_IMAGE_LIMIT = 4
+const QQ_INBOUND_IMAGE_KEYS = new Set(['kind', 'sub_type', 'summary', 'url', 'file'])
+const BASE64_IMAGE = /^[A-Za-z0-9+/]+={0,2}$/
+
+function isPlainRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === 'object' && value !== null && !Array.isArray(value)
+}
+
+/**
+ * T04 (#98): strict parser for the bridge's normalized private-chat `content.images` array. Unknown fields, wrong
+ * types, a non-whitelisted kind or more than four items reject the whole event before any ledger row exists.
+ */
+export function parseInboundImages(value: unknown): { ok: true; images: QqInboundImage[] } | { ok: false; code: string } {
+  if (!Array.isArray(value)) return { ok: false, code: 'INVALID_IMAGES' }
+  if (value.length > QQ_INBOUND_IMAGE_LIMIT) return { ok: false, code: 'TOO_MANY_IMAGES' }
+  const images: QqInboundImage[] = []
+  for (const item of value) {
+    if (!isPlainRecord(item)) return { ok: false, code: 'INVALID_IMAGES' }
+    if (Object.keys(item).some(key => !QQ_INBOUND_IMAGE_KEYS.has(key))) return { ok: false, code: 'INVALID_IMAGES' }
+    const { kind, sub_type: subType, summary, url, file } = item
+    if (kind !== 'image' && kind !== 'mface') return { ok: false, code: 'INVALID_IMAGES' }
+    if (typeof subType !== 'number' || !Number.isSafeInteger(subType) || subType < 0) return { ok: false, code: 'INVALID_IMAGES' }
+    if (typeof summary !== 'string' || summary.length > 256) return { ok: false, code: 'INVALID_IMAGES' }
+    if (typeof url !== 'string' || url.length > 2048) return { ok: false, code: 'INVALID_IMAGES' }
+    if (typeof file !== 'string' || file.length > 512) return { ok: false, code: 'INVALID_IMAGES' }
+    images.push({ kind, sub_type: subType, summary, url, file })
+  }
+  return { ok: true, images }
+}
+
+interface LoadedQqImage {
+  readonly buffer: Uint8Array
+  readonly mime: QqImageMime
+  readonly extension: string
+  readonly sha256: string
+  readonly name: string
+  readonly sticker: boolean
+}
+
+/** Decodes a bounded `data:image/...;base64,` or `base64://` URL without any network access. */
+function decodeInlineImage(url: string): Uint8Array | undefined {
+  let base64: string | undefined
+  if (url.startsWith('base64://')) base64 = url.slice('base64://'.length)
+  else if (url.startsWith('data:')) {
+    const marker = ';base64,'
+    const index = url.indexOf(marker)
+    if (index < 0) return undefined
+    const header = url.slice(5, index)
+    if (!header.startsWith('image/')) return undefined
+    base64 = url.slice(index + marker.length)
+  }
+  if (base64 === undefined) return undefined
+  if (base64.length > Math.ceil(STICKER_MAX_IMAGE_BYTES * 4 / 3) + 8) return undefined
+  if (!BASE64_IMAGE.test(base64)) return undefined
+  return Buffer.from(base64, 'base64')
+}
+
+/**
+ * T04 (#98): downloads (SSRF-safe seam) or decodes one inbound image, then enforces the ≤5 MiB cap and whitelisted
+ * magic bytes. Returns undefined when the image cannot be read; a private-chat message with text still proceeds.
+ */
+async function readInboundImage(image: QqInboundImage, deps: Pick<QqChannelHostDeps, 'fetchImage'>): Promise<LoadedQqImage | undefined> {
+  let bytes: Uint8Array | undefined
+  const url = image.url.trim()
+  if (url.startsWith('base64://') || url.startsWith('data:')) {
+    bytes = decodeInlineImage(url)
+  } else if (/^https?:\/\//iu.test(url) && deps.fetchImage !== undefined) {
+    try {
+      const fetched = await deps.fetchImage(url)
+      if (fetched.ok) bytes = fetched.buffer
+    } catch { bytes = undefined }
+  }
+  if (bytes === undefined || bytes.byteLength === 0 || bytes.byteLength > STICKER_MAX_IMAGE_BYTES) return undefined
+  const info = inspectStickerImage(bytes)
+  if (info === null) return undefined
+  const sha256 = stickerSha256(bytes)
+  return {
+    buffer: bytes,
+    mime: info.mime,
+    extension: info.extension,
+    sha256,
+    name: `qq-${sha256.slice(0, 12)}.${info.extension}`,
+    sticker: image.kind === 'mface' || image.sub_type === 1,
+  }
+}
 
 function channelOf(channel: ChannelV1, conversationId: string, mentioned: boolean): 'direct' | 'mention' | undefined {
   if (channel === 'private') return 'direct'
@@ -330,11 +461,34 @@ export function createQqChannelHost(deps: QqChannelHostDeps): QqChannelHost {
   }
 
   const handler = async (inboundRaw: unknown, sessionRef?: { session_id?: string }): Promise<QqChannelReceipt> => {
-    const validated = validateNormalizedInbound(inboundRaw)
+    // T04 (#98): the bridge may attach a controlled `content.images` array on authorized owner-private chats. Pull it
+    // out BEFORE the text-only contract validation, validate it strictly here, and let an image-only message pass the
+    // text non-empty check with a temporary placeholder (the real trigger text is rebuilt from the summary below).
+    let inboundImages: QqInboundImage[] = []
+    let inboundOriginalText: string | undefined
+    let inboundForValidation: unknown = inboundRaw
+    if (isPlainRecord(inboundRaw) && isPlainRecord(inboundRaw.content) && 'images' in inboundRaw.content) {
+      const parsedImages = parseInboundImages(inboundRaw.content.images)
+      if (!parsedImages.ok) {
+        return { status: 'rejected', code: parsedImages.code, field: 'content.images' }
+      }
+      inboundImages = parsedImages.images
+      const { images: _images, ...restContent } = inboundRaw.content
+      const rawText = restContent.text
+      if (inboundImages.length > 0 && typeof rawText === 'string') inboundOriginalText = rawText
+      inboundForValidation = {
+        ...inboundRaw,
+        content: {
+          ...restContent,
+          ...(inboundImages.length > 0 && typeof rawText === 'string' && rawText.trim() === '' ? { text: '[图片]' } : {}),
+        },
+      }
+    }
+    const validated = validateNormalizedInbound(inboundForValidation)
     if (!validated.ok) {
       return { status: 'rejected', code: validated.error.code, ...(validated.error.field === undefined ? {} : { field: validated.error.field }) }
     }
-    const inbound = validated.value
+    const inbound = inboundOriginalText === undefined ? validated.value : { ...validated.value, content: { text: inboundOriginalText } }
     // transport 会话必须先存在，且 bot 身份由会话给出 —— 正文/模型 JSON 无法自授权
     const session = sessionRef?.session_id === undefined ? undefined : sessions.get(sessionRef.session_id)
     if (session === undefined) return { status: 'rejected', code: 'TRANSPORT_SESSION_REQUIRED' }
@@ -350,6 +504,10 @@ export function createQqChannelHost(deps: QqChannelHostDeps): QqChannelHost {
     if (!bound.ok) return { status: 'rejected', code: bound.error.code }
     const acl = authorize(auth, bound.value.audience, policy)
     if (!acl.ok) return { status: 'rejected', code: acl.code }
+    // T04 (#98): inbound images are only ever accepted from an authorized owner private chat; groups stay fail-closed.
+    if (inboundImages.length > 0 && inbound.channel !== 'private') {
+      return { status: 'rejected', code: 'GROUP_IMAGES_UNSUPPORTED', field: 'content.images' }
+    }
 
     // T05/D5: an authenticated human inbound is the trusted Barge-in signal. It runs before management/onboarding
     // consumption so even a new control message can stop the previous expression; failures never block the intake.
@@ -431,6 +589,38 @@ export function createQqChannelHost(deps: QqChannelHostDeps): QqChannelHost {
         })
       : undefined
 
+    // T04 (#98): owner-private inbound images are fetched/decoded, bounded and magic-checked before anything reaches
+    // the ledger. Viewing attachments (DSH attachments.saveImage) are attached to this turn's trigger; sticker-flagged
+    // images are ALSO queued for silent background ingest after the receive commits (never blocking the chat).
+    const loadedImages: LoadedQqImage[] = []
+    for (const image of inboundImages) {
+      const loaded = await readInboundImage(image, deps)
+      if (loaded !== undefined) loadedImages.push(loaded)
+    }
+    if (inboundImages.length > 0 && loadedImages.length === 0 && inbound.content.text.trim() === '') {
+      return { status: 'rejected', code: 'IMAGE_UNREADABLE', field: 'content.images' }
+    }
+    const attachmentRefs: QqAttachmentRef[] = []
+    const attachmentKinds: ('sticker' | 'image')[] = []
+    if (deps.saveImage !== undefined) {
+      for (const image of loadedImages) {
+        try {
+          const ref = await deps.saveImage({ data: image.buffer, mediaType: image.mime, name: image.name })
+          if (isPlainRecord(ref) && typeof ref.attachmentId === 'string' && ref.attachmentId !== '') {
+            attachmentRefs.push(ref)
+            attachmentKinds.push(image.sticker ? 'sticker' : 'image')
+          }
+        } catch { /* viewing is best effort; the chat still proceeds with the compact summary */ }
+      }
+    }
+    const loadedKinds = loadedImages.map(image => image.sticker ? 'sticker' as const : 'image' as const)
+    const imageSummary = loadedImages.length === 0 ? ''
+      : loadedKinds.every(kind => kind === 'sticker') ? '[表情包]'
+        : loadedKinds.some(kind => kind === 'sticker') ? '[表情包][图片]' : '[图片]'
+    const triggerText = imageSummary === ''
+      ? inbound.content.text
+      : inbound.content.text.trim() === '' ? imageSummary : `${inbound.content.text} ${imageSummary}`
+
     // R1 §7.1: an execution task asked for in a group is private. The owner's private conversation is derived from the
     // server-side policy (actor listed as owner) and the transport's own conversation id — never from message content. When
     // the actor is not a known owner the mapping is absent and the Engine refuses to create a group-visible task.
@@ -446,7 +636,7 @@ export function createQqChannelHost(deps: QqChannelHostDeps): QqChannelHost {
       human: !inbound.signals.injected && !inbound.signals.replayed,
       addressed: channelOf(inbound.channel, inbound.conversation_id, inbound.signals.mentioned_bot),
       at: isoTime(new Date(inbound.received_at_ms).toISOString()),
-      text: inbound.content.text,
+      text: triggerText,
       channel: { source: QQ_SOURCE, thread: inbound.conversation_id, address: { conversation_id: inbound.conversation_id, kind: inbound.channel } },
       ...(privateChannel ? { privateChannel } : {}),
       meta: {
@@ -458,6 +648,8 @@ export function createQqChannelHost(deps: QqChannelHostDeps): QqChannelHost {
         injected: inbound.signals.injected,
         replayed: inbound.signals.replayed,
         audience: bound.value.audience,
+        ...(attachmentKinds.length > 0 ? { image_kinds: attachmentKinds } : {}),
+        ...(attachmentRefs.length > 0 ? { attachments: attachmentRefs } : {}),
       },
     }
     // R1 §7.1/§8.1: the trusted Router places the message before it reaches the Engine. Only an explicit reply reference
@@ -476,15 +668,15 @@ export function createQqChannelHost(deps: QqChannelHostDeps): QqChannelHost {
     // 摘要绑定实际操作/授权/目标（R1 §7.2）：audience 来自 ACL 绑定结果，authorization 记录实际生效的授权口径。
     // 群侧口径必须包含实际生效的 allowed_groups（而不只是 owner_ids），否则撤/换群授权不会改变摘要；
     // owners 与 groups 都进摘要，任一变化都表现为「同键异参冲突」。
-    // 当前 normalized inbound 只有 content.text（QQ 附件由桥侧 fail-closed 拒绝），因此 attachments 显式为 []；
-    // 若未来引入附件必须在此登记受控指针，不能继续写空数组。
+    // T04 (#98): inbound image attachments are registered as controlled pointers only (kind + content sha256) — never
+    // the raw bridge URL (which may carry credentials) or any base64 bytes.
     const authorization = bound.value.audience.kind === 'group'
       ? `group-owner:owners=${(policy.owner_ids ?? []).join(',')};groups=${(policy.allowed_groups ?? []).join(',')}`
       : 'private-owner'
     const digest = payloadDigest(inbound, '', {
       operation: 'receive',
       authorization,
-      attachments: [],
+      attachments: loadedImages.map(image => `${image.sticker ? 'sticker' : 'image'}:${image.sha256}`),
     })
 
     // 原账本上的可靠接收：摘要记录与 Engine.receive 在同一事务内提交。
@@ -543,6 +735,19 @@ export function createQqChannelHost(deps: QqChannelHostDeps): QqChannelHost {
         // 'rejected' (the ledger does hold the receive) nor be swallowed by the transaction catch silently — the
         // Router hook traces its own durable reason for every dispatch step and failure.
         deps.afterReceive?.(trigger, decision)
+        // T04 (#98): sticker-flagged private images (image sub_type 1 / mface) are ingested in the background AFTER the
+        // receive commits. It never delays this turn, never emits a system notice, and its failure stays silent (the
+        // StickerIngestService dedupes by sha256 and tags/falls back on its own). Ordinary sub_type 0 images are only
+        // viewing context and are never auto-ingested.
+        const ingest = deps.ingestSticker
+        if (ingest !== undefined) {
+          for (const image of loadedImages) {
+            if (!image.sticker) continue
+            void (async () => {
+              try { await ingest({ buffer: image.buffer, filename: image.name }) } catch { /* silent background ingest */ }
+            })()
+          }
+        }
       }
       return { status: 'accepted', receive_id: inbound.event_key, ...(managementDispatch === undefined ? {} : { management: managementDispatch }) }
     }
@@ -587,6 +792,7 @@ export function policyAllowsTarget(policy: ChannelPolicy | undefined, address: R
 }
 
 export function qqSourceKind(deps: { sendViaBridge: QqChannelHostDeps['sendViaBridge']; sendViaBridgeFile?: QqChannelHostDeps['sendViaBridgeFile'];
+  sendViaBridgeImage?: QqChannelHostDeps['sendViaBridgeImage'];
   fileCapabilities?: QqChannelHostDeps['fileCapabilities']; policy?: () => ChannelPolicy | undefined; botMessageIndex?: QqBotMessageIndex }) {
   return {
     kind: QQ_SOURCE,
@@ -631,6 +837,35 @@ export function qqSourceKind(deps: { sendViaBridge: QqChannelHostDeps['sendViaBr
         }
         if (result.status === 'unknown') return 'unknown' as const
         if (result.provably_not_submitted === true) throw new NotSubmittedError(result.reason ?? 'bridge refused before submission')
+        return 'unknown' as const
+      },
+      // T04 (#98): controlled inline image/sticker branch of the one Outbox → SourceRegistry → bridge sendRouterImage.
+      async sendImage(_host: unknown, message: { id: string; channel: { thread: string; address: Record<string, string> } },
+        image: OutboundStickerPayload | OutboundImagePayload) {
+        const conversationId = message.channel.thread
+        const channelKind: ChannelV1 = message.channel.address.kind === 'private' ? 'private' : 'group'
+        if (!policyAllowsTarget(deps.policy?.(), message.channel.address)) throw new NotSubmittedError('target revoked before submission')
+        const bridgeImage = deps.sendViaBridgeImage
+        if (typeof bridgeImage !== 'function') throw new NotSubmittedError('bridge has no image seam')
+        const contentBase64 = image.contentBase64
+        if (typeof contentBase64 !== 'string' || contentBase64 === '') throw new NotSubmittedError('image payload has no bytes')
+        const subType = image.subType ?? (image.kind === 'sticker' ? 1 : 0)
+        const summary = image.summary ?? (image.kind === 'sticker' ? '[动画表情]' : undefined)
+        const result = await bridgeImage({
+          channel: channelKind, conversation_id: conversationId, content_base64: contentBase64, mime: image.mime, sub_type: subType,
+          ...(summary === undefined || summary === '' ? {} : { summary }), client_msg_id: message.id,
+        })
+        if (result.status === 'sent' || (result.status === undefined && result.ok === true)) {
+          if (result.message_id !== undefined && result.message_id !== '') deps.botMessageIndex?.remember(result.message_id)
+          return {
+            status: 'sent' as const,
+            confirmation: { level: 'transport-echo' as const, ...(result.message_id === undefined ? {} : { channel_message_id: result.message_id }) },
+          }
+        }
+        if (result.status === 'unknown') return 'unknown' as const
+        if (result.provably_not_submitted === true) {
+          throw new NotSubmittedError(result.reason ?? result.code ?? 'bridge refused the image before submission')
+        }
         return 'unknown' as const
       },
       link: (address: Record<string, string>) => ({ url: '', label: { zh: `QQ 会话 ${address.conversation_id ?? ''}`, en: `QQ conversation ${address.conversation_id ?? ''}` } }),

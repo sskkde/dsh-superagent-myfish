@@ -16,7 +16,7 @@ import { dirname, join } from 'node:path'
 import { lockSync } from 'proper-lockfile'
 import {
     executionRefOf, executionMatches, Engine, key, liveTicket, runningAssignment, latestAssignment, latestReport, reasonText, threadKey, ticketStage, DIRECT_MAX_DISPATCHES, DIRECT_MAX_TOOL_MS, ticketDeliveryMode,
-    type ChannelRef, type DialogueRoleDeliveryBinding, type EngineForSettings, type OutboundMessage, type ReceiveResult, type RoutePlan, type Ticket, type Trigger, type TriggerDisposition, UserError
+    type ChannelRef, type DialogueRoleDeliveryBinding, type EngineForSettings, type ExecutionRef, type OutboundMessage, type ReceiveResult, type RoutePlan, type Ticket, type Trigger, type TriggerDisposition, UserError
 } from '../core/index.ts'
 import { allowedSender, policyVersion, ProjectNameSchema, settingsPolicy, type DialogueConfig, type JevSettings, type RoleModel } from '../policy.ts'
 import { SourceRegistry } from '../sources/registry.ts'
@@ -106,7 +106,8 @@ import { mainTools, type MainToolsHost } from './tools/main.ts'
 import { executorTools, type ExecutorToolsHost, type WorkerToolBundleRequest } from './tools/executor.ts'
 import { issueToolBundleApproval, type ToolBundleApplyResult } from '../router/tool-bundle-management.ts'
 import { classifyBundleRequest } from '../router/tool-bundle-policy.ts'
-import { createUserMessage } from '@deepseek-ai/dsh-llm'
+import { createUserMessage, type LlmCallConfig, type PreparedLlmCall } from '@deepseek-ai/dsh-llm'
+import type { ImageAttachmentRef, ImageMediaType } from '@deepseek-ai/dsh-attachment'
 import { z } from 'zod'
 import { validateDialogueFinal, executionStateProjection } from '../core/replies.ts'
 import { AdmissionBarrier, type AdmissionRecord, type AdmissionStore } from '../router/admission.ts'
@@ -135,6 +136,11 @@ import {
     type TestDirectoryConfig,
 } from '../sources/myfish-test-directory.ts'
 import { randomUUID } from 'node:crypto'
+import {
+    createStickerConsolePort, StickerIngestService, StickerStore, STICKER_AUTO_FILL_MIN_TAG_COUNT, STICKER_MAX_IMAGE_BYTES,
+    type StickerConsolePort, type StickerImage, type StickerRecord, type StickerVisionReview, type StickerVisionReviewRequest, type StickerVisionReviewer,
+    type StickerWebCandidateInput,
+} from '../stickers/index.ts'
 
 
 /** Dispatch budget of one role turn (R2 §8.3): at most four real dispatches per logical session and decision turn.
@@ -170,14 +176,18 @@ const ATTACH_FOLLOWUP_WINDOW_MS = 30 * 60_000
  * durable direct budget (two dispatches, 10s of tool time for the WHOLE ticket).
  */
 const TASK_TOOLS: readonly string[] = ['orchestrator_read', 'orchestrator_thread_unrelated', 'orchestrator_thread_follow', 'orchestrator_trigger_handback', 'orchestrator_report']
-/** T05/D1: the complete Dialogue expression surface; all three names are scope-local (registered by `decorateRole`). */
-const DIALOGUE_TOOLS: readonly string[] = ['send_bubble', 'react_emoji', 'finish_turn']
+/** T05/D1: the complete Dialogue expression surface; all names are scope-local (registered by `decorateRole`). */
+const DIALOGUE_TOOLS: readonly string[] = ['send_bubble', 'send_sticker', 'react_emoji', 'finish_turn']
 /** T05/D2: a bounded single turn can never exceed its bubble quota plus one reaction and one finish call. */
 const DIALOGUE_MAX_TOOL_DISPATCHES = 12
 /** T07/D5: the read-only OpenViking memory tools (owner private and group Brain decision turns). */
 const BRAIN_MEMORY_READ_TOOLS: readonly string[] = ['memory_search', 'memory_read']
 /** T07/D5: the write/delete OpenViking memory tools (strictly owner-private real-human decision turns). */
 const BRAIN_MEMORY_WRITE_TOOLS: readonly string[] = ['memory_remember', 'memory_forget']
+/** T05 (#99): read-only sticker library tools (owner private and group Brain decision turns). */
+const BRAIN_STICKER_READ_TOOLS: readonly string[] = ['sticker_list']
+/** T05 (#99): sticker library write/ingest tools (strictly owner-private real-human decision turns). */
+const BRAIN_STICKER_WRITE_TOOLS: readonly string[] = ['sticker_ingest_current_image', 'sticker_ingest_url', 'sticker_update_tags', 'sticker_delete']
 /**
  * D4 (#59) / D5 (#60): the Brain's auxiliary tools. They are read-through context helpers (never terminal decisions):
  * they are projected to the single sentinel `{ brain_aux_op: true }`, never call `exec.concludeTurn()`, and are bounded
@@ -185,11 +195,23 @@ const BRAIN_MEMORY_WRITE_TOOLS: readonly string[] = ['memory_remember', 'memory_
  * OpenViking memory tools (`memory_search` / `memory_read` / `memory_remember` / `memory_forget`), reusing the same
  * projection, digest-set membership, dispatch ledger and per-turn cap below.
  */
-const BRAIN_AUX_TOOLS: readonly string[] = ['read_ticket_report', ...BRAIN_MEMORY_READ_TOOLS, ...BRAIN_MEMORY_WRITE_TOOLS]
+const BRAIN_AUX_TOOLS: readonly string[] = ['read_ticket_report', ...BRAIN_MEMORY_READ_TOOLS, ...BRAIN_MEMORY_WRITE_TOOLS,
+    ...BRAIN_STICKER_READ_TOOLS, ...BRAIN_STICKER_WRITE_TOOLS]
 /** At most six auxiliary tool calls in one Brain decision turn (the T07 memory tools share this same cap). */
 const BRAIN_AUX_MAX_DISPATCHES = 6
 /** T07/D5 per-tool auxiliary caps, checked in the same centralized reservation path (`memory_forget` ≤3 per turn). */
-const BRAIN_AUX_PER_TOOL_MAX: Readonly<Partial<Record<string, number>>> = { memory_forget: 3 }
+const BRAIN_AUX_PER_TOOL_MAX: Readonly<Partial<Record<string, number>>> = {
+    memory_forget: 3,
+    sticker_ingest_current_image: 2,
+    sticker_ingest_url: 2,
+    sticker_update_tags: 3,
+    sticker_delete: 3,
+}
+/** T05 (#99): model-visible trigger images are bounded per turn (the channel accepts at most four). */
+const MAX_MODEL_IMAGE_ATTACHMENTS = 4
+/** T05 (#99): bounded anti-repeat memory for sticker selection (must stay above the per-tag candidate count). */
+const STICKER_RECENT_GLOBAL_LIMIT = 16
+const STICKER_RECENT_SESSION_LIMIT = 8
 /** T07/D5 OpenViking memory tool bounds (enforced before the plugin/wire call). */
 const MEMORY_SEARCH_DEFAULT_LIMIT = 8
 const MEMORY_SEARCH_MAX_LIMIT = 20
@@ -600,6 +622,8 @@ interface DialogueToolTurnState {
     readonly typingEnabled: boolean
     readonly typingChannel: 'private' | 'group' | 'task'
     bubbles: number
+    /** T05 (#99): stickers claimed in this turn; the hard limit is one. */
+    stickers: number
     /** Next bubble index claimed synchronously; parallel tool calls must not all observe the same count. */
     nextBubbleIndex: number
     /** Serial tail of the bubble pipeline: bubble i waits for i-1 before typing/waiting/emitting. */
@@ -682,9 +706,87 @@ function dialogueToolProtocol(dialogue: DialogueConfig, notice: boolean, resultD
     }
     // #94 D3: `react_emoji` is a group-only expression; private chats always answer with natural text bubbles.
     if (group) {
-        return `\n本轮必须使用工具表达：用 send_bubble({text}) 分条回复（普通闲聊私聊最多 ${dialogue.maxBubblesPrivate} 条、群聊最多 ${dialogue.maxBubblesGroup} 条，每条不超过 ${dialogue.maxBubbleChars} 字）；可先 react_emoji 再 send_bubble，或 react_emoji + finish_turn({mode:'silent'}) 只贴表情；结束时调用 finish_turn({mode:'done'|'silent'})。不要直接输出裸文本。`
+        return `\n本轮必须使用工具表达：用 send_bubble({text}) 分条回复（普通闲聊私聊最多 ${dialogue.maxBubblesPrivate} 条、群聊最多 ${dialogue.maxBubblesGroup} 条，每条不超过 ${dialogue.maxBubbleChars} 字）；可先 react_emoji 再 send_bubble，或 react_emoji + finish_turn({mode:'silent'}) 只贴表情；需要表情包时用 send_sticker({tag}) 从给定可用标签中选一张（单轮最多 1 张）；结束时调用 finish_turn({mode:'done'|'silent'})。不要直接输出裸文本。`
     }
-    return `\n本轮必须使用工具表达：用 send_bubble({text}) 分条回复（普通闲聊私聊最多 ${dialogue.maxBubblesPrivate} 条、群聊最多 ${dialogue.maxBubblesGroup} 条，每条不超过 ${dialogue.maxBubbleChars} 字）；直接使用 send_bubble 回复，结束时调用 finish_turn({mode:'done'})。不要直接输出裸文本。`
+    return `\n本轮必须使用工具表达：用 send_bubble({text}) 分条回复（普通闲聊私聊最多 ${dialogue.maxBubblesPrivate} 条、群聊最多 ${dialogue.maxBubblesGroup} 条，每条不超过 ${dialogue.maxBubbleChars} 字）；需要表情包时用 send_sticker({tag}) 从给定可用标签中选一张（单轮最多 1 张）；直接使用 send_bubble 回复，结束时调用 finish_turn({mode:'done'})。不要直接输出裸文本。`
+}
+
+/**
+ * T05/D5 (#99): the ONLY sticker information injected into Dialogue — compact tag names from
+ * `StickerStore.listAvailableTags()`. Filenames, paths, counts and full manifests never enter the prompt.
+ */
+export function dialogueStickerTagPrompt(tags: readonly string[]): string {
+    const unique: string[] = []
+    for (const raw of tags) {
+        if (typeof raw !== 'string') continue
+        const tag = raw.trim()
+        if (tag === '' || unique.includes(tag)) continue
+        unique.push(tag)
+        if (unique.length >= 40) break
+    }
+    if (unique.length === 0) return '\n当前暂无可用表情包标签（不要调用 send_sticker）。'
+    return `\n当前可用表情包标签（仅写标签名，供 send_sticker 选择；单轮最多 1 张）：${unique.join('、')}。`
+}
+
+/** T05/D6 (#99): only direct HTTPS image URLs are candidate auto-fill material; SSRF checks still run in ingest. */
+function isHttpsStickerImageUrl(raw: string): boolean {
+    try {
+        const url = new URL(raw)
+        return url.protocol === 'https:' && /\.(?:png|jpe?g|gif|webp)$/iu.test(url.pathname)
+    } catch { return false }
+}
+
+/** T05 (#99): parse the reviewer's closed JSON reply; malformed output yields `{}` (tag fallback / quality rejection). */
+function parseStickerReviewText(text: string): StickerVisionReview {
+    const trimmed = text.trim()
+    const start = trimmed.indexOf('{')
+    const end = trimmed.lastIndexOf('}')
+    if (start < 0 || end <= start) return {}
+    try {
+        const parsed: unknown = JSON.parse(trimmed.slice(start, end + 1))
+        if (!isPlainObject(parsed)) return {}
+        const approved = typeof parsed.approved === 'boolean' ? parsed.approved : undefined
+        const tags = Array.isArray(parsed.tags) ? parsed.tags.filter((tag): tag is string => typeof tag === 'string') : undefined
+        return { ...(approved === undefined ? {} : { approved }), ...(tags === undefined ? {} : { tags }) }
+    } catch { return {} }
+}
+
+/** T05 (#99): validate one controlled `trigger.meta.attachments[]` entry (owner-private image reference, never a path). */
+function controlledImageAttachmentRef(raw: unknown): ImageAttachmentRef | undefined {
+    if (!isPlainObject(raw)) return undefined
+    const { attachmentId, mediaType, bytes, width, height } = raw
+    if (typeof attachmentId !== 'string' || attachmentId.trim() === '' || attachmentId.length > 256) return undefined
+    if (mediaType !== 'image/png' && mediaType !== 'image/jpeg' && mediaType !== 'image/gif' && mediaType !== 'image/webp') return undefined
+    if (typeof bytes !== 'number' || !Number.isSafeInteger(bytes) || bytes <= 0 || bytes > STICKER_MAX_IMAGE_BYTES) return undefined
+    if (typeof width !== 'number' || !Number.isSafeInteger(width) || width <= 0 || width > 8192) return undefined
+    if (typeof height !== 'number' || !Number.isSafeInteger(height) || height <= 0 || height > 8192) return undefined
+    return {
+        attachmentId: attachmentId as ImageAttachmentRef['attachmentId'], mediaType,
+        bytes, width, height,
+    }
+}
+
+/** T05 (#99): controlled image references attached to one trigger, paired with the channel's ordinary/image kind. */
+function controlledTriggerImages(trigger: Trigger): { ref: ImageAttachmentRef; ordinary: boolean }[] {
+    const meta = trigger.meta
+    const attachments = isPlainObject(meta) && Array.isArray(meta.attachments) ? meta.attachments : []
+    const kinds = isPlainObject(meta) && Array.isArray(meta.image_kinds) ? meta.image_kinds : []
+    const images: { ref: ImageAttachmentRef; ordinary: boolean }[] = []
+    for (let index = 0; index < attachments.length && images.length < MAX_MODEL_IMAGE_ATTACHMENTS; index += 1) {
+        const ref = controlledImageAttachmentRef(attachments[index])
+        if (ref === undefined) continue
+        const kind = kinds[index]
+        images.push({ ref, ordinary: kind === undefined || kind === 'image' })
+    }
+    return images
+}
+
+/** T05 (#99): compact, path-free view of one sticker record for model-facing tool results. */
+function compactStickerRecord(record: StickerRecord): Record<string, unknown> {
+    return {
+        id: record.id, tags: [...record.tags], mime: record.mime, bytes: record.bytes,
+        source: record.source, createdAt: record.createdAt, lastSentAt: record.lastSentAt,
+    }
 }
 
 /** Invoke DSH's native `exec.concludeTurn()` when the host provides it (older harnesses and fixtures may not). */
@@ -1274,6 +1376,14 @@ export class Runtime extends Service implements SourceHost {
     private readonly dialogueDrainTimers = new Map<string, NodeJS.Timeout>()
     /** T05/D3/D4/D5: live tool-turn state, barge-in controller and bridge ports (private chat typing + emoji reaction). */
     private readonly dialogueToolTurns = new Map<string, DialogueToolTurnState>()
+    /** T05 (#99): shared sticker library rooted at `<stateDir>/stickers/`; `stickerIngest` is also consumed by T04's inbound hook. */
+    stickerStore: StickerStore
+    stickerIngest: StickerIngestService
+    /** Host/test seam for background auto-fill candidate discovery; production falls back to `ctx.web.search`. */
+    private stickerAutoFillCandidateSource?: (tag: string) => Promise<readonly StickerWebCandidateInput[]>
+    /** T05 (#99): bounded recent sticker ids for global/session anti-repeat selection. */
+    private readonly stickerRecentIds: string[] = []
+    private readonly stickerRecentBySession = new Map<string, string[]>()
     /** D9: last observed tool-loop mode per logical Dialogue session; a hot change fences the reused Session profile. */
     private readonly dialogueToolLoopModes = new Map<string, boolean>()
     /** #46 D3: last observed model signature per logical Brain/Dialogue session; a hot change rotates its generation. */
@@ -1585,6 +1695,8 @@ export class Runtime extends Service implements SourceHost {
                 get github() { return runtime.context({ kind: 'github', health: ['github'] }) },
                 requestPass: () => { passes.request() }, sendReplies: () => outbox.sent(),
                 onToolBundleRequest: request => this.handleWorkerToolBundleRequest(request),
+                canIngestStickerUrl: ticket => this.canIngestStickerUrl(ticket),
+                ingestStickerUrl: input => this.ingestStickerUrlForWorker(input),
                 quietly: run => { this.quiet++; try { return run() } finally { this.quiet-- } }
             }
             // R2 product composition: approvals and admission live in the same Store as the ticket ledger; role sessions,
@@ -1841,6 +1953,9 @@ export class Runtime extends Service implements SourceHost {
                 },
             }
             this.roleSessions = new RoleSessions(roleHost)
+            // T05 (#99): one shared sticker library/ingest service for inbound capture, Dialogue sending, Brain tools and console.
+            const stickerStore = this.stickerStore = new StickerStore({ stateDir: machine.stateDir })
+            this.stickerIngest = new StickerIngestService({ store: stickerStore, reviewer: this.createStickerReviewer() })
             this.onboarding = new OnboardingRuntime({
                 store: this.store,
                 profile: () => this.myFish(),
@@ -3171,6 +3286,8 @@ export class Runtime extends Service implements SourceHost {
             // `{ installed: false }` through the HTTP layer instead of failing the whole console.
             qqControl: () => runtime.qqBridgeControl(),
             memoryControl: () => runtime.openVikingMemoryControl(),
+            // T05 (#99): the shared sticker console port consumed by T06's `/console/stickers` routes.
+            stickerConsole: () => runtime.stickerConsole(),
             syncOwnerProfile: fields => runtime.onboarding.syncOwnerProfile(fields),
             restartOnboarding: () => runtime.onboarding.restartOnboarding(),
             // T07: the T06 optional cold-start / workspace-ledger ports, bound to this Runtime.
@@ -3188,6 +3305,80 @@ export class Runtime extends Service implements SourceHost {
             settingsLiveStatus: () => runtime.settingsLiveStatus(),
             probeQqFileCapability: () => runtime.probeQqFileCapability(),
             setQqFileCapabilityEnabled: enabled => runtime.setQqFileCapabilityEnabled(enabled),
+        }
+    }
+    /** T05 (#99): sticker console port bound to the shared Runtime store/ingest (T06 `HttpHost.stickerConsole` consumes it). */
+    stickerConsole(): StickerConsolePort {
+        return createStickerConsolePort(this.stickerStore, this.stickerIngest)
+    }
+    /** T05 (#99): the shared ingest service under its T04-discovery alias (same object as `stickerIngest`). */
+    get stickerIngestService(): StickerIngestService { return this.stickerIngest }
+    /** Host/test seam: install the candidate URL loader used by owner-private background sticker auto-fill. */
+    setStickerAutoFillCandidateSource(source: (tag: string) => Promise<readonly StickerWebCandidateInput[]>): void {
+        this.stickerAutoFillCandidateSource = source
+    }
+    /** T05 (#99): the effective Dialogue model route used by the lightweight multimodal sticker reviewer. */
+    private dialogueModelRoute(): { provider: string; model: string; reasoningEffort?: string } | undefined {
+        try {
+            const roleModel = this.store.settings().models.dialogue
+            const yamlModel = this.machine.dialogueModel
+            const configRoute = roleModel !== null && roleModel !== undefined ? roleModel : yamlModel
+            if (configRoute !== undefined) return trustedModelRoute(configRoute, roleModel !== null && roleModel !== undefined ? 'models' : 'dialogueModel')
+            return hostDefaultModelRoute(this.ctx)
+        } catch { return undefined }
+    }
+    /**
+     * T05 (#99): production sticker reviewer bound to the existing Dialogue lightweight multimodal route. The wrapper
+     * is always returned and resolves the host attachment store and LLM service lazily on every review call, so a
+     * Runtime constructed before those services mount still reviews once they are available. Missing services, the
+     * prepared call's image modality, or the route are surfaced as throws so ingest safely falls back to `待整理`
+     * (tag mode) or rejects the candidate (quality mode). No network or model call happens here.
+     */
+    private createStickerReviewer(): StickerVisionReviewer {
+        const runtime = this
+        return {
+            async reviewImage(request: StickerVisionReviewRequest): Promise<StickerVisionReview> {
+                const attachments = runtime.ctx.get('attachments' as never) as
+                    | { saveImage?: (input: { data: Buffer; mediaType: ImageMediaType; name: string }) => Promise<ImageAttachmentRef> } | undefined
+                const llm = runtime.ctx.get('llm' as never) as
+                    | { prepareCall?: (config: LlmCallConfig, signal?: AbortSignal) => Promise<PreparedLlmCall> } | undefined
+                const route = runtime.dialogueModelRoute()
+                if (route === undefined) throw new Error('STICKER_REVIEW_ROUTE_UNAVAILABLE')
+                if (attachments === undefined || llm === undefined) throw new Error('STICKER_REVIEW_SERVICES_UNAVAILABLE')
+                const saveImage = attachments.saveImage
+                const prepareCall = llm.prepareCall
+                if (typeof saveImage !== 'function' || typeof prepareCall !== 'function') {
+                    throw new Error('STICKER_REVIEW_SERVICES_UNAVAILABLE')
+                }
+                const prepared = await prepareCall.call(llm, {
+                    provider: route.provider, model: route.model, maxTokens: 512, temperature: 0,
+                }, request.signal)
+                if (Array.isArray(prepared.inputModalities) && !prepared.inputModalities.includes('image')) {
+                    throw new Error('STICKER_REVIEW_MODEL_NO_IMAGE')
+                }
+                if (typeof prepared.stream !== 'function') throw new Error('STICKER_REVIEW_STREAM_UNAVAILABLE')
+                const saved = await saveImage.call(attachments, {
+                    data: Buffer.from(request.image), mediaType: request.mime, name: `sticker-${request.sha256.slice(0, 12)}`,
+                })
+                const instructions = request.mode === 'quality'
+                    ? `Judge whether this image is a suitable chat sticker: no obvious ads or broken content, and it fits the target tag "${request.targetTag ?? request.suggestedTags[0] ?? ''}". Return JSON {"approved": true|false, "tags": ["标签1", ...]} with 1-3 concise Chinese tags (prefer existing tags).`
+                    : 'Choose 1-3 concise Chinese tags for this chat sticker, preferring existing tags. Return JSON {"tags": ["标签1", ...]}.'
+                const prompt = `${instructions}\nExisting tags: ${request.existingTags.slice(0, 30).join('、')}\nSuggested tags: ${request.suggestedTags.slice(0, 10).join('、')}\nSource: ${request.source}`
+                const message = createUserMessage({
+                    content: [{ type: 'text', text: prompt }, { type: 'image', attachment: saved }],
+                    source: { kind: 'user', origin: 'myfish-router' },
+                })
+                let deltaText = ''
+                let blockText = ''
+                for await (const chunk of prepared.stream({
+                    ...prepared.config, provider: prepared.config.provider, model: prepared.config.model,
+                    messages: [message], system: 'You review chat stickers. Return only one compact JSON object with no prose.', signal: request.signal,
+                })) {
+                    if (chunk.type === 'text-delta') deltaText += chunk.text
+                    else if (chunk.type === 'block-end' && chunk.block.type === 'text') blockText += chunk.block.text
+                }
+                return parseStickerReviewText(blockText !== '' ? blockText : deltaText)
+            },
         }
     }
     // ---- R2 product roles: Router → Brain/Dialogue through the real composition root (R2 §8).
@@ -4439,7 +4630,9 @@ export class Runtime extends Service implements SourceHost {
             // delete memory even if a stale/forged call reaches this path (belt and suspenders over the tool profile).
             const audience = this.brainAudienceOfJob(job)
             if (!this.brainAuxToolsFor(audience).includes(toolName)) {
-                return BRAIN_MEMORY_WRITE_TOOLS.includes(toolName) ? 'MEMORY_WRITE_NOT_ALLOWED' : 'BRAIN_AUX_NOT_ALLOWED'
+                return BRAIN_MEMORY_WRITE_TOOLS.includes(toolName) ? 'MEMORY_WRITE_NOT_ALLOWED'
+                    : BRAIN_STICKER_WRITE_TOOLS.includes(toolName) ? 'STICKER_WRITE_NOT_ALLOWED'
+                        : 'BRAIN_AUX_NOT_ALLOWED'
             }
             if (budget.auxDispatches >= BRAIN_AUX_MAX_DISPATCHES) return 'BRAIN_AUX_DISPATCH_LIMIT'
             const toolCap = BRAIN_AUX_PER_TOOL_MAX[toolName]
@@ -4462,7 +4655,7 @@ export class Runtime extends Service implements SourceHost {
      */
     private brainAuxToolsFor(audience: 'group' | 'private' | 'task'): readonly string[] {
         if (audience === 'task') return []
-        if (audience === 'group') return ['read_ticket_report', ...BRAIN_MEMORY_READ_TOOLS]
+        if (audience === 'group') return ['read_ticket_report', ...BRAIN_MEMORY_READ_TOOLS, ...BRAIN_STICKER_READ_TOOLS]
         return BRAIN_AUX_TOOLS
     }
     /** T07/D5: the trusted audience of one Brain job (a callback turn falls back to its callback channel). */
@@ -4641,6 +4834,44 @@ export class Runtime extends Service implements SourceHost {
                 uri: z.string().min(1).describe('Exact single viking:// memory file URI to delete.'),
             }).strict(),
             (args) => this.memoryForget(session, args as { uri: string })) as never
+        // T05 (#99): controlled sticker library management. `sticker_list` is read-only for both audiences; every write
+        // tool is owner-private only (profile, reservation and runtime gates all re-check the audience). No tool ever
+        // returns a filename or filesystem path.
+        register('sticker_list',
+            'List the chat sticker library: tag names with image counts, plus compact sticker entries (id, tags) optionally filtered by tag. Read-only, available in owner private and group chats; never call this to decide the trigger.',
+            z.object({
+                tag: z.string().max(64).optional().describe('Optional tag filter (exact tag name).'),
+                limit: z.number().int().min(1).max(50).optional().describe('Maximum sticker entries to return (1-50, default 20).'),
+            }).strict(),
+            (args) => this.stickerList(session, args as { tag?: string; limit?: number })) as never
+        register('sticker_ingest_current_image',
+            'Owner private chat only: store an ordinary image/screenshot from this turn into the chat sticker library (the user explicitly asked to save it). Never use for group chats or without an explicit owner request.',
+            z.object({
+                attachment_index: z.number().int().min(0).max(3).optional().describe('0-based index among this turn\'s ordinary image attachments (default 0).'),
+                tags: z.array(z.string().max(64)).max(3).optional().describe('Optional explicit tags (1-3); omitted means auto-tag.'),
+            }).strict(),
+            (args) => this.stickerIngestCurrentImage(session, args as { attachment_index?: number; tags?: string[] })) as never
+        register('sticker_ingest_url',
+            'Owner private chat only: save candidate HTTPS image URLs (for example search results) into the sticker library. Every URL goes through SSRF-safe download and multimodal quality review; rejected candidates are reported by reason code only.',
+            z.object({
+                urls: z.array(z.string().max(2048)).min(1).max(6).describe('1-6 candidate HTTPS image URLs.'),
+                tag: z.string().max(64).optional().describe('Optional target tag the images are searched for.'),
+                tags: z.array(z.string().max(64)).max(3).optional().describe('Optional extra tag hints.'),
+            }).strict(),
+            (args) => this.stickerIngestUrl(session, args as { urls: string[]; tag?: string; tags?: string[] })) as never
+        register('sticker_update_tags',
+            'Owner private chat only: replace all tags on one stored sticker. Resolve the sticker id with sticker_list first.',
+            z.object({
+                sticker_id: z.string().min(1).max(128).describe('Sticker id returned by sticker_list.'),
+                tags: z.array(z.string().max(64)).min(1).max(3).describe('Replacement tags (1-3).'),
+            }).strict(),
+            (args) => this.stickerUpdateTags(session, args as { sticker_id: string; tags: string[] })) as never
+        register('sticker_delete',
+            'Owner private chat only: delete one stored sticker from the chat sticker library. Resolve the sticker id with sticker_list first.',
+            z.object({
+                sticker_id: z.string().min(1).max(128).describe('Sticker id returned by sticker_list.'),
+            }).strict(),
+            (args) => this.stickerDelete(session, args as { sticker_id: string })) as never
     }
     /**
      * T05/D1–D5: register the Dialogue role's three scope-local expression tools. The execute closures resolve the
@@ -4663,6 +4894,12 @@ export class Runtime extends Service implements SourceHost {
                 text: z.string().trim().min(1).max(2000).describe('One short natural sentence for this bubble.'),
             }).strict(),
             (args, exec) => this.dialogueSendBubble(session, args, exec)) as never
+        register('send_sticker',
+            'Send one chat sticker from the library by tag. Use only tags from the provided available-sticker-tag list. At most one sticker per turn; combine with send_bubble or send it alone before finish_turn({mode:"done"}).',
+            z.object({
+                tag: z.string().trim().min(1).max(64).describe('One available sticker tag name.'),
+            }).strict(),
+            (args, exec) => this.dialogueSendSticker(session, args, exec)) as never
         register('react_emoji',
             'React to the message that triggered this turn with one semantic emoji. The target message is bound by the host; never supply a message id or a raw emoji id. At most once per turn. Combine with send_bubble, or with finish_turn({mode:"silent"}) for an emoji-only reply.',
             z.object({
@@ -5258,6 +5495,144 @@ export class Runtime extends Service implements SourceHost {
         }
         if (response === undefined || response.ok !== true) return { ok: false, code: memoryErrorCode(response?.code, 'DELETE_FAILED') }
         return { ok: true, uri }
+    }
+    /**
+     * T05 (#99): shared gate of the Brain sticker tools. Decision turns only; the audience-gated profile is re-checked
+     * on every call so a group turn can never see or invoke a write/ingest tool. Writes additionally require the
+     * strict owner-private human gate shared with the memory tools.
+     */
+    private stickerToolGate(session: string, toolName: string): { ok: true; job: BrainJob } | { ok: false; code: string } {
+        const job = this.brainJobs.get(session)
+        if (job === undefined) return { ok: false, code: 'BRAIN_JOB_MISSING' }
+        if (job.callback !== undefined) return { ok: false, code: 'STICKER_NOT_DECISION_TURN' }
+        if (!this.brainAuxToolsFor(this.brainAudienceOfJob(job)).includes(toolName)) return { ok: false, code: 'STICKER_WRITE_NOT_ALLOWED' }
+        return { ok: true, job }
+    }
+    /** T05 (#99): compact tag counts and path-free sticker entries; read-only and available in group chats. */
+    private stickerList(session: string, args: { tag?: string; limit?: number }): Record<string, unknown> {
+        const gate = this.stickerToolGate(session, 'sticker_list')
+        if (!gate.ok) return { ok: false, code: gate.code }
+        try {
+            const tags = this.stickerStore.listTagsWithCounts().map(summary => ({
+                tag: summary.tag, count: summary.count, preset: summary.preset, fallback: summary.fallback,
+            }))
+            const tag = typeof args.tag === 'string' ? args.tag.trim() : ''
+            const rawLimit = typeof args.limit === 'number' && Number.isFinite(args.limit) ? Math.trunc(args.limit) : 20
+            const limit = Math.max(1, Math.min(50, rawLimit))
+            const records = this.stickerStore.list(tag === '' ? {} : { tag })
+            return { ok: true, tags, stickers: records.slice(0, limit).map(compactStickerRecord), total: records.length, limit }
+        } catch { return { ok: false, code: 'STICKER_STORE_UNAVAILABLE' } }
+    }
+    /** T05 (#99): explicit owner request to store an ordinary current-turn image (never automatic, never in groups). */
+    private async stickerIngestCurrentImage(session: string, args: { attachment_index?: number; tags?: string[] }): Promise<Record<string, unknown>> {
+        const gate = this.stickerToolGate(session, 'sticker_ingest_current_image')
+        if (!gate.ok) return { ok: false, code: gate.code }
+        if (!this.canWriteOwnerMemory(gate.job)) return { ok: false, code: 'STICKER_WRITE_NOT_ALLOWED' }
+        const images: ImageAttachmentRef[] = []
+        for (const trigger of gate.job.triggers) {
+            for (const image of controlledTriggerImages(trigger)) if (image.ordinary) images.push(image.ref)
+        }
+        const rawIndex = typeof args.attachment_index === 'number' && Number.isFinite(args.attachment_index) ? Math.trunc(args.attachment_index) : 0
+        const ref = images[Math.max(0, Math.min(images.length - 1, rawIndex))]
+        if (ref === undefined) return { ok: false, code: 'STICKER_CURRENT_IMAGE_UNAVAILABLE' }
+        const attachments = this.ctx.get('attachments' as never) as
+            | { readImage?: (ref: ImageAttachmentRef, signal?: AbortSignal) => Promise<{ data: Uint8Array }> } | undefined
+        const readImage = attachments?.readImage
+        if (typeof readImage !== 'function' || attachments === undefined) return { ok: false, code: 'STICKER_ATTACHMENT_UNAVAILABLE' }
+        const read = await readImage.call(attachments, ref, this.lifetime).catch(() => null)
+        if (read === null) return { ok: false, code: 'STICKER_ATTACHMENT_UNAVAILABLE' }
+        const data = read.data
+        const ingest = this.stickerIngest
+        const tags = (args.tags ?? []).map(tag => tag.trim()).filter(tag => tag !== '')
+        let result: Awaited<ReturnType<StickerIngestService['ingestFromPrivateChat']>> | undefined
+        try {
+            if (typeof ingest.ingestFromPrivateChat !== 'function') return { ok: false, code: 'STICKER_INGEST_UNAVAILABLE' }
+            result = await ingest.ingestFromPrivateChat(tags.length > 0 ? { buffer: data, tags } : { buffer: data })
+        } catch { return { ok: false, code: 'STICKER_INGEST_FAILED' } }
+        if (result === undefined) return { ok: false, code: 'STICKER_INGEST_FAILED' }
+        if (!result.ok) return { ok: false, code: 'STICKER_INGEST_REJECTED', reason: result.reason }
+        return {
+            ok: true, status: result.status, sticker: compactStickerRecord(result.record),
+            tagsApplied: [...result.tagsApplied], fallbackUsed: result.fallbackUsed,
+        }
+    }
+    /** T05 (#99): owner-requested web/source candidate URLs; SSRF download and multimodal quality review live in ingest. */
+    private async stickerIngestUrl(session: string, args: { urls: string[]; tag?: string; tags?: string[] }): Promise<Record<string, unknown>> {
+        const gate = this.stickerToolGate(session, 'sticker_ingest_url')
+        if (!gate.ok) return { ok: false, code: gate.code }
+        if (!this.canWriteOwnerMemory(gate.job)) return { ok: false, code: 'STICKER_WRITE_NOT_ALLOWED' }
+        return await this.ingestStickerUrlCandidates(args)
+    }
+    /**
+     * T05/D6 (#99): a Worker may ingest web-found sticker URLs only for a live ticket opened by a genuine owner-private
+     * human message. Group-origin tickets (including group tasks with a verified private `taskChannel`) stay read-only.
+     */
+    private canIngestStickerUrl(ticket: Ticket): boolean {
+        if (!liveTicket(ticket)) return false
+        if (ticket.taskChannel !== undefined) return false
+        const trigger = this.store.triggers.get(ticket.origin.triggerId)
+        if (trigger === undefined || trigger.human !== true) return false
+        if (trigger.channel?.address?.kind !== 'private') return false
+        const owner = this.managementOwnerId()
+        return owner !== '' && trigger.actor.id === owner
+    }
+    /** T05/D6 (#99): shared candidate ingestion behind the Brain decision tool and the Worker URL-ingest bridge. */
+    private async ingestStickerUrlCandidates(args: { urls: string[]; tag?: string; tags?: string[] }): Promise<Record<string, unknown>> {
+        const urls = args.urls.map(url => url.trim()).filter(url => url !== '').slice(0, 6)
+        if (urls.length === 0) return { ok: false, code: 'STICKER_URL_REQUIRED' }
+        const ingest = this.stickerIngest
+        if (typeof ingest.ingestWebSearch !== 'function') return { ok: false, code: 'STICKER_INGEST_UNAVAILABLE' }
+        const tag = typeof args.tag === 'string' && args.tag.trim() !== '' ? args.tag.trim() : undefined
+        const suggestedTags = (args.tags ?? []).map(item => item.trim()).filter(item => item !== '')
+        const candidates = urls.map(url => ({ url, ...(suggestedTags.length === 0 ? {} : { suggestedTags }) }))
+        let result: Awaited<ReturnType<StickerIngestService['ingestWebSearch']>> | undefined
+        try {
+            result = await ingest.ingestWebSearch({ candidates, ...(tag === undefined ? {} : { tag }) })
+        } catch { return { ok: false, code: 'STICKER_INGEST_FAILED' } }
+        if (result === undefined) return { ok: false, code: 'STICKER_INGEST_FAILED' }
+        return {
+            ok: true,
+            added: result.added.map(compactStickerRecord),
+            attempts: result.attempts.map(attempt => ({
+                status: attempt.status,
+                ...(attempt.reason === undefined ? {} : { reason: attempt.reason }),
+            })),
+        }
+    }
+    /** T05/D6 (#99): Worker bridge; the owner-private check is repeated at call time (belt and suspenders). */
+    private async ingestStickerUrlForWorker(input: { ticketId: string; execution: ExecutionRef; urls: string[]; tag?: string; tags?: string[] }): Promise<Record<string, unknown>> {
+        try {
+            const ticket = this.store.tickets.get(input.ticketId)
+            if (ticket === undefined || !this.canIngestStickerUrl(ticket)) return { ok: false, code: 'STICKER_WRITE_NOT_ALLOWED' }
+            return await this.ingestStickerUrlCandidates({
+                urls: input.urls,
+                ...(input.tag === undefined ? {} : { tag: input.tag }),
+                ...(input.tags === undefined ? {} : { tags: input.tags }),
+            })
+        } catch {
+            return { ok: false, code: 'STICKER_INGEST_FAILED' }
+        }
+    }
+    /** T05 (#99): owner-private tag replacement for one stored sticker. */
+    private stickerUpdateTags(session: string, args: { sticker_id: string; tags: string[] }): Record<string, unknown> {
+        const gate = this.stickerToolGate(session, 'sticker_update_tags')
+        if (!gate.ok) return { ok: false, code: gate.code }
+        if (!this.canWriteOwnerMemory(gate.job)) return { ok: false, code: 'STICKER_WRITE_NOT_ALLOWED' }
+        try {
+            const record = this.stickerStore.updateTags(args.sticker_id, args.tags)
+            if (record === null) return { ok: false, code: 'STICKER_NOT_FOUND' }
+            return { ok: true, sticker: compactStickerRecord(record) }
+        } catch { return { ok: false, code: 'STICKER_STORE_UNAVAILABLE' } }
+    }
+    /** T05 (#99): owner-private deletion of one stored sticker. */
+    private stickerDelete(session: string, args: { sticker_id: string }): Record<string, unknown> {
+        const gate = this.stickerToolGate(session, 'sticker_delete')
+        if (!gate.ok) return { ok: false, code: gate.code }
+        if (!this.canWriteOwnerMemory(gate.job)) return { ok: false, code: 'STICKER_WRITE_NOT_ALLOWED' }
+        try {
+            if (!this.stickerStore.remove(args.sticker_id)) return { ok: false, code: 'STICKER_NOT_FOUND' }
+            return { ok: true, removed: true, sticker_id: args.sticker_id }
+        } catch { return { ok: false, code: 'STICKER_STORE_UNAVAILABLE' } }
     }
     /** D4 (#59): the conclusion summary of a sealed/ready report (preferred sanitized `report.summary`, else body). */
     private recentSummaryText(report: Ticket['assignments'][number]['report'] | undefined, deliveryText: string, audience: 'private' | 'group'): string {
@@ -6529,7 +6904,9 @@ export class Runtime extends Service implements SourceHost {
         let completed = false
         const watchdog = this.armIdleWatchdog('brain', job, agent)
         try {
-            agent.followup(createUserMessage({ content: [{ type: 'text', text: prompt }], source: { kind: 'user', origin: 'myfish-router' } }))
+            // T05 (#99): the Brain sees the same controlled owner-private trigger images as the Dialogue turn.
+            const imageBlocks = await this.modelImageBlocksForTriggers(job.triggers, agent)
+            agent.followup(createUserMessage({ content: [{ type: 'text', text: prompt }, ...imageBlocks], source: { kind: 'user', origin: 'myfish-router' } }))
             this.traceRouter('brain-followup-sent', { logicalSessionId: job.logicalSessionId, triggerIds: job.triggers.map(trigger => trigger.id) })
             await agent.whenIdle()
             completed = true
@@ -7098,7 +7475,11 @@ export class Runtime extends Service implements SourceHost {
         job: DialogueJob, agent: Agent, text: string, inbound: boolean, inboundRef: { id: string | null },
     ): Promise<{ text: string; messageId: string | null }> {
         const from = agent.session.snapshotEvents().length
-        const message = createUserMessage({ content: [{ type: 'text', text }], source: { kind: 'user', origin: 'myfish-router' } })
+        // T05 (#99): pass controlled trigger image attachments into the current turn's multimodal model input.
+        const imageBlocks = inbound ? await this.modelImageBlocksForTriggers([job.trigger], agent) : []
+        const message = createUserMessage({
+            content: [{ type: 'text', text }, ...imageBlocks], source: { kind: 'user', origin: 'myfish-router' },
+        })
         if (inbound && job.captureInbound === true) {
             this.recordInboundCapture(message.id, job.trigger, job.audience)
             inboundRef.id = message.id
@@ -7111,6 +7492,52 @@ export class Runtime extends Service implements SourceHost {
             await agent.whenIdle()
         } finally { clearTimeout(watchdog) }
         return assistantMessageSince(agent, from)
+    }
+    /**
+     * T05 (#99): validated controlled image references from trigger `meta.attachments`, bounded per turn.
+     * Only the exact media type, byte size and dimensions the channel already checked enter a model message.
+     */
+    private async modelImageBlocksForTriggers(
+        triggers: readonly Trigger[], agent: Agent,
+    ): Promise<{ type: 'image'; attachment: ImageAttachmentRef }[]> {
+        const refs: ImageAttachmentRef[] = []
+        const seen = new Set<string>()
+        for (const trigger of triggers) {
+            for (const image of controlledTriggerImages(trigger)) {
+                if (seen.has(image.ref.attachmentId)) continue
+                seen.add(image.ref.attachmentId)
+                refs.push(image.ref)
+                if (refs.length >= MAX_MODEL_IMAGE_ATTACHMENTS) break
+            }
+            if (refs.length >= MAX_MODEL_IMAGE_ATTACHMENTS) break
+        }
+        if (refs.length === 0) return []
+        if (!(await this.modelSupportsImages(agent))) return []
+        return refs.map(attachment => ({ type: 'image' as const, attachment }))
+    }
+    /**
+     * T05 (#99): best-effort model capability check. An unknown route or missing resolver keeps the image blocks
+     * (DSH performs its own request validation); an explicit text-only capability drops them instead of failing the turn.
+     */
+    private async modelSupportsImages(agent: Agent): Promise<boolean> {
+        try {
+            const raw = agent as unknown as {
+                options?: { provider?: unknown; model?: unknown }
+                session?: { requestHeader?: () => { config?: { provider?: unknown; model?: unknown } } | undefined }
+            }
+            const header = raw.session?.requestHeader?.()?.config
+            const provider = typeof header?.provider === 'string' ? header.provider : typeof raw.options?.provider === 'string' ? raw.options.provider : undefined
+            const model = typeof header?.model === 'string' ? header.model : typeof raw.options?.model === 'string' ? raw.options.model : undefined
+            if (provider === undefined || model === undefined) return true
+            const llm = this.ctx.get('llm' as never) as
+                | { resolveModelInfo?: (provider: string, model: string, signal?: AbortSignal) => Promise<{ inputModalities?: readonly string[] }> }
+                | undefined
+            if (typeof llm?.resolveModelInfo !== 'function') return true
+            try {
+                const info = await llm.resolveModelInfo(provider, model, this.lifetime)
+                return !Array.isArray(info?.inputModalities) || info.inputModalities.includes('image')
+            } catch { return true }
+        } catch { return true }
     }
     /**
      * #79 T04/D4: the first Dialogue user message of a same-audience human ticket (delayed ack, fast-path
@@ -7228,7 +7655,7 @@ export class Runtime extends Service implements SourceHost {
             notice, resultDelivery, allowSilent: !notice && !resultDelivery,
             typingEnabled: dialogue.typingEnabled && job.audience === 'private',
             typingChannel: job.channel?.address.kind === 'group' ? 'group' : job.audience,
-            bubbles: 0, nextBubbleIndex: 0, bubbleTail: Promise.resolve(),
+            bubbles: 0, stickers: 0, nextBubbleIndex: 0, bubbleTail: Promise.resolve(),
             emojis: 0, emojiSuccesses: 0, steps: 0, turnEventStart: agent.session.snapshotEvents().length,
             interrupted: false, concluded: false, typingStarted: false,
             sent: [], captureByMessage: new Map(),
@@ -7238,7 +7665,13 @@ export class Runtime extends Service implements SourceHost {
         try {
             const seed = rotated ? this.roleHandoffSeed(job.logicalSessionId, 'dialogue') : ''
             const group = job.audience === 'group'
-            let reply = await this.askDialogue(job, agent, `${job.prompt}${dialogueToolProtocol(dialogue, notice, resultDelivery, group)}${seed}\n\n现在时间：${now}`, true, inboundRef)
+            let stickerPrompt = ''
+            if (!notice) {
+                let stickerTags: string[] = []
+                try { stickerTags = this.stickerStore.listAvailableTags() } catch { /* a damaged index must not break chatting */ }
+                stickerPrompt = dialogueStickerTagPrompt(stickerTags)
+            }
+            let reply = await this.askDialogue(job, agent, `${job.prompt}${dialogueToolProtocol(dialogue, notice, resultDelivery, group)}${stickerPrompt}${seed}\n\n现在时间：${now}`, true, inboundRef)
             if (controller.signal.aborted) state.interrupted = true
             // D7: no tool call + a non-empty bare text -> one short correction round; never silently lose a real
             // sentence. The first text need not already pass validation: any direct text is the wrong protocol.
@@ -7246,7 +7679,7 @@ export class Runtime extends Service implements SourceHost {
                 this.traceRouter('dialogue-tool-loop-bare-text', {
                     logicalSessionId: job.logicalSessionId, triggerId: job.trigger.id, messageId: reply.messageId,
                 })
-                const correctionTools = group ? 'send_bubble / react_emoji / finish_turn' : 'send_bubble / finish_turn'
+                const correctionTools = group ? 'send_bubble / send_sticker / react_emoji / finish_turn' : 'send_bubble / send_sticker / finish_turn'
                 reply = await this.askDialogue(job, agent,
                     `你刚才直接输出了文本。请改用 ${correctionTools} 工具完成本轮回复；不要再输出裸文本。`, false, inboundRef)
                 if (controller.signal.aborted) state.interrupted = true
@@ -7264,7 +7697,8 @@ export class Runtime extends Service implements SourceHost {
                 } else {
                     await this.dialogueFallbackOrSilent(state)
                 }
-            } else if (!state.interrupted && state.sent.length === 0
+            } else if (!state.interrupted
+                && (state.notice ? state.bubbles === 0 : state.sent.length === 0)
                 && (state.notice || state.resultDelivery || (state.emojiSuccesses === 0 && !state.concluded))) {
                 // D1: a task notice must always end with its one complete text bubble — even if the model only reacted
                 // with an emoji or finished `done` without text. Ordinary chat may end silently only when it did not
@@ -7399,11 +7833,13 @@ export class Runtime extends Service implements SourceHost {
     }
     /** The assistant message that carried the tool call currently executing, for multi-bubble capture binding. */
     private currentAssistantMessageId(state: DialogueToolTurnState): string | null {
-        const events = state.agent.session.snapshotEvents().slice(state.turnEventStart).filter(event => event.type === 'assistant/message')
-        const last = events.at(-1)
-        if (last?.type !== 'assistant/message') return null
-        const id = (last.data.message as { id?: unknown }).id
-        return typeof id === 'string' && id !== '' ? id : null
+        try {
+            const events = state.agent.session.snapshotEvents().slice(state.turnEventStart).filter(event => event.type === 'assistant/message')
+            const last = events.at(-1)
+            if (last?.type !== 'assistant/message') return null
+            const id = (last.data.message as { id?: unknown }).id
+            return typeof id === 'string' && id !== '' ? id : null
+        } catch { return null }
     }
     /** T05/D4: `send_bubble` tool body. */
     private async dialogueSendBubble(logicalSessionId: string, args: { text: string }, exec: ToolRunContext): Promise<Record<string, unknown>> {
@@ -7463,6 +7899,197 @@ export class Runtime extends Service implements SourceHost {
             return { ok: true, index, receipt_id: emitted.receiptId, bubbles: state.bubbles, remaining: Math.max(0, state.maxBubbles - state.bubbles) }
         } finally { release() }
     }
+    /**
+     * T05 (#99): `send_sticker` tool body. At most one sticker per turn; the pick avoids recently sent ids and the
+     * unique Outbox carries the controlled bytes. Owner-private turns with a thin target tag (<2) also trigger the
+     * background auto-fill check without waiting on it; group turns never trigger auto-fill.
+     */
+    private async dialogueSendSticker(logicalSessionId: string, args: { tag: string }, exec: ToolRunContext): Promise<Record<string, unknown>> {
+        const state = this.dialogueToolTurns.get(logicalSessionId)
+        const refused = this.dialogueToolGuard(state, exec)
+        if (refused !== undefined || state === undefined) return { ok: false, code: refused ?? 'DIALOGUE_TURN_NOT_ACTIVE' }
+        if (state.notice) return { ok: false, code: 'STICKER_NOTICE_FORBIDDEN' }
+        if (!Number.isFinite(state.stickers)) state.stickers = 0
+        const tag = typeof args.tag === 'string' ? args.tag.trim() : ''
+        if (tag === '') return { ok: false, code: 'STICKER_TAG_INVALID' }
+        if (state.stickers >= 1) return { ok: false, code: 'STICKER_TURN_LIMIT' }
+        const store = this.stickerStore
+        let picked: StickerRecord | null = null
+        try {
+            const recent = [...this.stickerRecentIds, ...(this.stickerRecentBySession.get(logicalSessionId) ?? [])]
+            picked = store.pickRandomByTag(tag, { recentIds: recent })
+        } catch { return { ok: false, code: 'STICKER_STORE_UNAVAILABLE' } }
+        if (this.isOwnerPrivateStickerAudience(state.job)) {
+            try {
+                if (store.list({ tag }).length < STICKER_AUTO_FILL_MIN_TAG_COUNT) this.scheduleStickerAutoFill(tag)
+            } catch { /* auto-fill is best-effort and never affects the reply */ }
+        }
+        if (picked === null) return { ok: false, code: 'STICKER_TAG_UNAVAILABLE' }
+        let image: StickerImage | null = null
+        try { image = store.readImage(picked.id) } catch { image = null }
+        if (image === null) return { ok: false, code: 'STICKER_IMAGE_MISSING' }
+        // Claim the single sticker slot and serialized position synchronously so parallel calls cannot double-send.
+        state.stickers += 1
+        const index = state.nextBubbleIndex
+        state.nextBubbleIndex += 1
+        const previous = state.bubbleTail
+        let release!: () => void
+        const current = new Promise<void>(resolve => { release = resolve })
+        state.bubbleTail = previous.catch(() => {}).then(() => current)
+        try {
+            await previous
+            if (state.interrupted || state.controller.signal.aborted) {
+                state.interrupted = true
+                concludeToolTurn(exec)
+                return { ok: false, code: 'USER_INTERRUPTED' }
+            }
+            if (state.concluded) return { ok: false, code: 'TURN_CONCLUDED' }
+            if (index > 0) {
+                const delay = computeBubbleDelayMs('[表情包]', { index })
+                if (delay > 0) {
+                    await this.dialogueTyping(state, 'typing')
+                    const aborted = await this.waitForDialogueDelay(delay, state.controller.signal)
+                    await this.dialogueTyping(state, 'stop')
+                    if (aborted || state.controller.signal.aborted) {
+                        state.interrupted = true
+                        concludeToolTurn(exec)
+                        return { ok: false, code: 'USER_INTERRUPTED' }
+                    }
+                    if (state.concluded) return { ok: false, code: 'TURN_CONCLUDED' }
+                }
+            }
+            const emitted = await this.emitDialogueSticker(state, picked, tag, image, index, this.currentAssistantMessageId(state))
+            if (!emitted.ok) {
+                if (emitted.code === 'USER_INTERRUPTED') { state.interrupted = true; concludeToolTurn(exec) }
+                return { ok: false, code: emitted.code }
+            }
+            return { ok: true, index, receipt_id: emitted.receiptId, sticker_id: picked.id, tag, stickers: state.stickers, remaining: 0 }
+        } finally { release() }
+    }
+    /** T05 (#99): one actual sticker write through the unique Outbox, with compact summary bookkeeping. */
+    private async emitDialogueSticker(
+        state: DialogueToolTurnState, picked: StickerRecord, tag: string, image: StickerImage, index: number, captureMessageId: string | null,
+    ): Promise<{ ok: true; receiptId: string } | { ok: false; code: string }> {
+        if (state.interrupted || state.controller.signal.aborted) return { ok: false, code: 'USER_INTERRUPTED' }
+        const channel = state.job.channel ?? state.job.trigger.channel
+        if (channel === undefined) return { ok: false, code: 'DIALOGUE_CHANNEL_MISSING' }
+        const receiptId = dialogueBubbleReceiptId(state.job.receiptId, index)
+        const summary = `[表情包: ${tag}]`
+        try {
+            // Send point of the E03 four-barrier, re-evaluated for every expression (text or sticker).
+            this.admission.assert(state.job.scope)
+            this.roleSessions.validateCurrent(state.roleInput)
+            this.admission.assert(state.job.scope)
+            this.assertSourcesCurrent(state.logicalSessionId, state.job.generation)
+            if (state.interrupted || state.controller.signal.aborted) return { ok: false, code: 'USER_INTERRUPTED' }
+            this.outbox.send({
+                id: receiptId, channel, text: summary, kind: state.job.kind,
+                ...(state.job.ticketId === undefined ? {} : { ticketId: state.job.ticketId }),
+                ...(state.job.execution === undefined ? {} : { execution: state.job.execution }),
+                sticker: {
+                    kind: 'sticker', stickerId: picked.id, tag, mime: picked.mime,
+                    contentBase64: image.data.toString('base64'), subType: 1, summary: '[动画表情]',
+                },
+                roleSession: this.dialogueRoleSession(state.roleInput, state.handle.agentSessionId),
+            })
+        } catch (error) {
+            this.traceRouter('dialogue-sticker-refused', {
+                logicalSessionId: state.logicalSessionId, receiptId, error: taskErrorCode(error),
+            })
+            return { ok: false, code: taskErrorCode(error) }
+        }
+        this.rememberStickerSent(state.logicalSessionId, picked.id)
+        state.sent.push({ receiptId, text: summary, index })
+        if (captureMessageId !== null && captureMessageId !== '') {
+            const bound = state.captureByMessage.get(captureMessageId) ?? []
+            bound.push(receiptId)
+            state.captureByMessage.set(captureMessageId, bound)
+        }
+        this.traceRouter('dialogue-sticker-sent', {
+            logicalSessionId: state.logicalSessionId, receiptId, index, stickerId: picked.id, tag,
+        })
+        return { ok: true, receiptId }
+    }
+    /** T05 (#99): bounded global/session recent-sticker memory used to avoid consecutive repeats. */
+    private rememberStickerSent(logicalSessionId: string, stickerId: string): void {
+        const push = (list: string[], id: string, limit: number): void => {
+            const existing = list.indexOf(id)
+            if (existing >= 0) list.splice(existing, 1)
+            list.push(id)
+            while (list.length > limit) list.shift()
+        }
+        push(this.stickerRecentIds, stickerId, STICKER_RECENT_GLOBAL_LIMIT)
+        const session = this.stickerRecentBySession.get(logicalSessionId) ?? []
+        push(session, stickerId, STICKER_RECENT_SESSION_LIMIT)
+        this.stickerRecentBySession.set(logicalSessionId, session)
+        while (this.stickerRecentBySession.size > 128) {
+            const oldest = this.stickerRecentBySession.keys().next().value
+            if (oldest === undefined) break
+            this.stickerRecentBySession.delete(oldest)
+        }
+    }
+    /** T05 (#99): only a genuine owner-private human turn may trigger background sticker auto-fill. */
+    private isOwnerPrivateStickerAudience(job: DialogueJob): boolean {
+        if (job.audience !== 'private') return false
+        const trigger = job.trigger
+        const channel = job.channel ?? trigger.channel
+        if (channel === undefined || channel.address.kind !== 'private') return false
+        if (trigger.human !== true) return false
+        const meta = trigger.meta
+        if (meta?.injected === true || meta?.replayed === true || meta?.control === true) return false
+        const owner = this.managementOwnerId()
+        if (owner === '') return false
+        return trigger.actor.id === owner
+    }
+    /** T05 (#99): fire-and-forget background auto-fill; never blocks or fails the Dialogue reply. */
+    private scheduleStickerAutoFill(tag: string): void {
+        void this.runStickerAutoFill(tag).catch(error => {
+            this.traceRouter('sticker-auto-fill-failed', { tag, error: taskErrorCode(error) })
+        })
+    }
+    /** T05/D6 (#99): owner-private auto-fill subject to the ingest service's daily limit (10) and tag cooldown. */
+    private async runStickerAutoFill(tag: string): Promise<void> {
+        const ingest = this.stickerIngest
+        if (ingest === undefined || ingest === null || typeof ingest.autoFill !== 'function') return
+        if (typeof ingest.autoFillStatus === 'function') {
+            try {
+                const status = ingest.autoFillStatus(tag, { audience: 'owner_private' })
+                if (status?.allowed !== true) return
+            } catch { return }
+        }
+        try {
+            if (this.stickerStore.list({ tag }).length >= STICKER_AUTO_FILL_MIN_TAG_COUNT) return
+        } catch { return }
+        let candidates: readonly StickerWebCandidateInput[]
+        try {
+            candidates = this.stickerAutoFillCandidateSource !== undefined
+                ? await this.stickerAutoFillCandidateSource(tag)
+                : await this.defaultStickerAutoFillCandidates(tag)
+        } catch { candidates = [] }
+        try {
+            await ingest.autoFill({ audience: 'owner_private', tag, candidates })
+        } catch (error) {
+            this.traceRouter('sticker-auto-fill-failed', { tag, error: taskErrorCode(error) })
+        }
+    }
+    /** T05/D6 (#99): production candidate discovery through the host web-search seam; direct HTTPS image URLs only. */
+    private async defaultStickerAutoFillCandidates(tag: string): Promise<StickerWebCandidateInput[]> {
+        const web = this.ctx.get('web' as never) as
+            | { search?: (request: { query: string; maxResults?: number }, signal?: AbortSignal) => Promise<{ sources?: readonly { url?: unknown }[] }> }
+            | undefined
+        if (web === undefined || web === null || typeof web.search !== 'function') return []
+        let result: { sources?: readonly { url?: unknown }[] } | undefined
+        try { result = await web.search({ query: `${tag} 表情包`, maxResults: 6 }, this.lifetime) } catch { return [] }
+        const sources = Array.isArray(result?.sources) ? result.sources : []
+        const candidates: StickerWebCandidateInput[] = []
+        for (const source of sources) {
+            const url = source?.url
+            if (typeof url !== 'string' || !isHttpsStickerImageUrl(url)) continue
+            candidates.push({ url, suggestedTags: [tag] })
+            if (candidates.length >= 6) break
+        }
+        return candidates
+    }
     /** T05/D3: `react_emoji` tool body; the target message id is always the host-bound `source_event_id`. */
     private async dialogueReactEmoji(logicalSessionId: string, args: { emoji: string }, exec: ToolRunContext): Promise<Record<string, unknown>> {
         const state = this.dialogueToolTurns.get(logicalSessionId)
@@ -7507,7 +8134,7 @@ export class Runtime extends Service implements SourceHost {
         if (args.mode === 'silent' && !state.allowSilent) return { ok: false, code: 'SILENT_FORBIDDEN' }
         state.concluded = true
         concludeToolTurn(exec)
-        return { ok: true, mode: args.mode, bubbles: state.bubbles }
+        return { ok: true, mode: args.mode, bubbles: state.bubbles, stickers: state.stickers }
     }
     /**
      * A ticket was created: the acknowledgement is composed by Dialogue from a closed notice request, never by the decider.

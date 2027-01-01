@@ -1,6 +1,7 @@
 /** Reliable outbound message delivery backed by persistent receipts and retried reply effects. */
 import { createHash } from 'node:crypto'
-import { latestAssignment, runningAssignment, type DialogueRoleDeliveryBinding, type OutboundMessage, type Outbox as OutboxPort, type ReplyStatus, type Ticket } from '../core/index.ts'
+import { latestAssignment, runningAssignment, type DialogueRoleDeliveryBinding, type OutboundImagePayload, type OutboundMessage,
+  type OutboundStickerPayload, type Outbox as OutboxPort, type ReplyStatus, type Ticket } from '../core/index.ts'
 import type { Commands } from '../infra/commands.ts'
 import { checkedImText } from '../infra/text.ts'
 import type { SourceRegistry } from '../sources/registry.ts'
@@ -12,6 +13,37 @@ import type { Store } from './store.ts'
 
 const addressKey = (channel: OutboundMessage['channel']): string => `${channel.source}:${channel.address.kind}:${channel.address.conversation_id}`
 const toTaskChannel = (channel: OutboundMessage['channel'], task: OutboundMessage['channel']): boolean => addressKey(channel) === addressKey(task)
+
+/** T04 (#98): single-image hard cap shared with the bridge and the sticker library. */
+export const OUTBOUND_IMAGE_MAX_BYTES = 5 * 1024 * 1024
+const OUTBOUND_IMAGE_MIMES: ReadonlySet<string> = new Set(['image/png', 'image/jpeg', 'image/gif', 'image/webp'])
+const BASE64_PATTERN = /^[A-Za-z0-9+/]+={0,2}$/
+
+/** Compact, de-identified canonical summary: tag text is stripped of control/bracket characters and bounded. */
+function compactImageSummary(payload: OutboundStickerPayload | OutboundImagePayload): string {
+  if (payload.kind !== 'sticker') return '[图片]'
+  const tag = payload.tag.replace(/[\u0000-\u001f\u007f\[\]<>]/g, ' ').replace(/\s+/g, ' ').trim().slice(0, 32)
+  return `[表情包: ${tag === '' ? '表情包' : tag}]`
+}
+
+/** Validate the controlled in-memory image payload before anything is queued or persisted. */
+function validateOutboundImagePayload(payload: OutboundStickerPayload | OutboundImagePayload): void {
+  if (!OUTBOUND_IMAGE_MIMES.has(payload.mime)) throw new Error('IMAGE_INTENT_INVALID: unsupported mime')
+  if (typeof payload.contentBase64 !== 'string' || payload.contentBase64 === '') {
+    throw new Error('IMAGE_INTENT_INVALID: contentBase64 is required')
+  }
+  if (!BASE64_PATTERN.test(payload.contentBase64)) throw new Error('IMAGE_INTENT_INVALID: contentBase64 is not base64')
+  if (Buffer.from(payload.contentBase64, 'base64').byteLength > OUTBOUND_IMAGE_MAX_BYTES) {
+    throw new Error('IMAGE_INTENT_INVALID: image exceeds 5 MiB')
+  }
+  if (payload.subType !== undefined && (!Number.isSafeInteger(payload.subType) || payload.subType < 0)) {
+    throw new Error('IMAGE_INTENT_INVALID: subType')
+  }
+  if (payload.kind === 'sticker') {
+    if (typeof payload.stickerId !== 'string' || payload.stickerId.trim() === '') throw new Error('IMAGE_INTENT_INVALID: stickerId')
+    if (typeof payload.tag !== 'string' || payload.tag.trim() === '') throw new Error('IMAGE_INTENT_INVALID: sticker tag')
+  }
+}
 
 function isDialogueRoleBinding(value: unknown): value is DialogueRoleDeliveryBinding {
   if (typeof value !== 'object' || value === null) return false
@@ -77,6 +109,8 @@ export interface OutboxHost {
  * Messages wait while processing is paused or their source is unavailable, and settle as dropped when the target conversation is ignored or gone.
  */
 export class Outbox implements OutboxPort {
+  /** In-memory image bytes keyed by intent id; never persisted (a receipt carries only the compact marker/summary). */
+  private readonly imagePayloads = new Map<string, OutboundStickerPayload | OutboundImagePayload>()
   constructor(private readonly host: OutboxHost) {
     host.effects.handle('reply', (_payload, id) => this.deliver(id), { limit: () => host.paused() ? 0 : 1, retry: [5000, 300_000] })
     // R1 §7.3 recovery: residual `sending` attempts converge to `unknown` (may have submitted)
@@ -85,6 +119,11 @@ export class Outbox implements OutboxPort {
   }
   /** Record a message receipt and enqueue its delivery effect atomically; duplicate message IDs are ignored. */
   send(message: OutboundMessage): void {
+    if (message.sticker !== undefined && message.image !== undefined) {
+      throw new Error('IMAGE_INTENT_AMBIGUOUS: a message carries one sticker or image payload')
+    }
+    const imagePayload = message.sticker ?? message.image
+    if (imagePayload !== undefined) validateOutboundImagePayload(imagePayload)
     // Validate IM reply length here; acknowledgements are already validated when decided.
     if (message.kind === 'reply' && message.channel.source === 'feishu') checkedImText(message.text)
     // R1 §7.2: every ticket-bound intent names its exact owner; a ticketId-only path (or a ref for another ticket) is refused
@@ -104,7 +143,37 @@ export class Outbox implements OutboxPort {
       }
     }
     const { store, effects } = this.host
-    store.atomic(() => { if (store.receipts.add(message)) effects.enqueue('reply', message.id, {}) })
+    if (imagePayload === undefined) {
+      store.atomic(() => { if (store.receipts.add(message)) effects.enqueue('reply', message.id, {}) })
+      return
+    }
+    // T04 (#98): only the compact de-identified summary and byte-less metadata reach SQLite. The bytes ride the
+    // in-memory map until this Outbox dispatches the one intent; they are never written to the durable receipt, an
+    // attempt row or memory capture.
+    const summary = compactImageSummary(imagePayload)
+    let persisted: OutboundMessage
+    if (imagePayload.kind === 'sticker') {
+      const stripped: OutboundStickerPayload = {
+        kind: 'sticker', stickerId: imagePayload.stickerId, tag: imagePayload.tag, mime: imagePayload.mime,
+        ...(imagePayload.subType === undefined ? {} : { subType: imagePayload.subType }),
+        ...(imagePayload.summary === undefined ? {} : { summary: imagePayload.summary }),
+      }
+      persisted = { ...message, text: summary, sticker: stripped }
+    } else {
+      const stripped: OutboundImagePayload = {
+        kind: 'image', mime: imagePayload.mime,
+        ...(imagePayload.imageId === undefined ? {} : { imageId: imagePayload.imageId }),
+        ...(imagePayload.subType === undefined ? {} : { subType: imagePayload.subType }),
+        ...(imagePayload.summary === undefined ? {} : { summary: imagePayload.summary }),
+      }
+      persisted = { ...message, text: summary, image: stripped }
+    }
+    let added = false
+    store.atomic(() => {
+      added = store.receipts.add(persisted)
+      if (added) effects.enqueue('reply', message.id, {})
+    })
+    if (added) this.imagePayloads.set(message.id, imagePayload)
   }
   status(id: string): ReplyStatus | undefined { return this.host.store.receipts.get(id)?.status }
   /**
@@ -185,6 +254,7 @@ export class Outbox implements OutboxPort {
   }
   withdraw(id: string): void {
     const { store, effects } = this.host
+    this.imagePayloads.delete(id)
     store.atomic(() => { if (store.receipts.withdraw(id)) effects.cancel('reply', id) })
   }
   sent(): Promise<void> { return this.host.effects.idle('reply') }
@@ -238,6 +308,9 @@ export class Outbox implements OutboxPort {
     const { store, sources, commands } = this.host
     const receipt = store.receipts.get(id)
     if (receipt?.status !== 'pending') return
+    const imageIntent = receipt.sticker ?? receipt.image
+    const imagePayload = imageIntent === undefined ? undefined : this.imagePayloads.get(id)
+    const forgetImage = (): void => { if (imageIntent !== undefined) this.imagePayloads.delete(id) }
     /** D10: tell the host a file delivery did not go out, with a redacted reason code only. */
     const artifactFailed = (reason: string, mayHaveSubmitted = false): void => {
       this.host.onArtifactDeliveryFailed?.({ intentId: receipt.id, ticketId: receipt.ticketId, reason, mayHaveSubmitted })
@@ -245,6 +318,7 @@ export class Outbox implements OutboxPort {
     // R1 §7.2: an intent composed under a superseded Assignment, or one that asks to acknowledge a terminal ticket, is never
     // dispatched. The check runs at the submit entry against the live ledger, not at composition time.
     if (this.stale(receipt)) {
+      forgetImage()
       store.atomic(() => {
         store.deliveries.settle(receipt.id, 'superseded', receipt.delivery?.may_have_submitted === true)
         store.receipts.settle(receipt, 'channelIgnored')
@@ -256,12 +330,14 @@ export class Outbox implements OutboxPort {
     // Hold later messages for the same ticket and conversation behind an earlier pending message until it exceeds the failure threshold.
     if (store.receipts.behind(id, FAILURES_BEFORE_ERROR)) throw new Later('An earlier message of this ticket to this conversation waits')
     if (!sources.channelAllowed(receipt.channel)) {
+      forgetImage()
       store.receipts.settle(receipt, 'channelIgnored')
       if (receipt.artifact !== undefined) artifactFailed('CHANNEL_NOT_ALLOWED')
       return
     }
     const durable = sources.instance(receipt.channel.source) !== undefined && sources.durable(receipt.channel.source)
     if (!durable && this.host.requireDurableDelivery === true) {
+      forgetImage()
       store.atomic(() => {
         store.deliveries.settle(id, 'failed', false)
         store.receipts.settle(receipt, 'channelIgnored')
@@ -269,6 +345,21 @@ export class Outbox implements OutboxPort {
       if (receipt.artifact !== undefined) artifactFailed('DURABLE_DELIVERY_REQUIRED')
       return
     }
+    if (imageIntent !== undefined && imagePayload === undefined) {
+      // The image bytes existed only in memory. After a restart (or a dropped payload) the promise can never be
+      // fulfilled: fail closed, provably not submitted, instead of sending the text summary in its place.
+      forgetImage()
+      store.atomic(() => {
+        if (durable) store.deliveries.settle(id, 'failed', false)
+        store.receipts.settle(receipt, 'channelIgnored')
+      })
+      return
+    }
+    const dispatch: OutboundMessage = imagePayload === undefined
+      ? receipt
+      : imagePayload.kind === 'sticker'
+        ? { ...receipt, sticker: imagePayload }
+        : { ...receipt, image: imagePayload }
     if (durable) {
       // R1 §7.3: durable attempt ledger. unknown/sent are terminal (never re-sent); the attempt is committed BEFORE
       // dispatch and `may_have_submitted` immediately before the external submit (R3 §3.4). Only a provably-not-submitted
@@ -389,10 +480,11 @@ export class Outbox implements OutboxPort {
         // a crash or timeout conservatively means unknown, whatever the local code believes it "had time to do".
         if (receipt.roleSession !== undefined && (!this.dialogueDeliveryAllowed(receipt)
           || store.receipts.get(id)?.status !== 'pending')) {
+          forgetImage()
           this.dropDialogueReceipt(receipt, attemptId, staged)
           return
         }
-        if (receipt.artifact === undefined) {
+        if (receipt.artifact === undefined && imageIntent === undefined) {
           const reservation = this.host.reserveTextAttempt?.(receipt)
           if (reservation !== undefined && !reservation.ok) {
             store.atomic(() => {
@@ -409,7 +501,7 @@ export class Outbox implements OutboxPort {
           : staged.deliveryMode === 'inline_base64'
             ? { path: '', bytes: staged.bytes, sha256: staged.packageSha256, mode: 'inline_base64', contentBase64: staged.contentBase64 }
             : { path: staged.stagingPath, bytes: staged.bytes, sha256: staged.packageSha256, mode: 'local_path' }
-        sent = await sources.send(receipt, commands, sendStaged)
+        sent = await sources.send(dispatch, commands, sendStaged)
       } catch (error) {
         if (error instanceof NotSubmittedError) {
           store.atomic(() => store.deliveries.resolveAttempt(id, attemptId!, 'not_submitted', undefined, 'NOT_SUBMITTED'))
@@ -420,6 +512,7 @@ export class Outbox implements OutboxPort {
           throw new Later(`Not submitted; retrying: ${String(error.message).slice(0, 200)}`)
         }
         // Unexplained failure: converge to unknown (may have submitted); plain retries never re-send.
+        forgetImage()
         store.atomic(() => store.deliveries.resolveAttempt(id, attemptId!, 'unknown', undefined, 'SUBMIT_OUTCOME_UNCLEAR'))
         store.atomic(() => store.deliveries.settle(id, 'unknown', true))
         artifactFailed('SUBMIT_OUTCOME_UNCLEAR', true)
@@ -440,6 +533,7 @@ export class Outbox implements OutboxPort {
       }
       const result = typeof sent === 'string' ? { status: sent } : sent
       if (result.status === 'unknown') {
+        forgetImage()
         store.atomic(() => store.deliveries.resolveAttempt(id, attemptId!, 'unknown', undefined, 'OUTCOME_UNKNOWN'))
         store.atomic(() => store.deliveries.settle(id, 'unknown', true))
         artifactFailed('OUTCOME_UNKNOWN', true)
@@ -468,6 +562,7 @@ export class Outbox implements OutboxPort {
         return
       }
       // 成功发送时把渠道确认层级与渠道消息 id 一并落到 attempt 上（§7.3：回执要绑定确认层级）。
+      forgetImage()
       store.atomic(() => store.deliveries.settle(id, 'sent', true, result.confirmation))
       store.receipts.settle(receipt, result.status === 'gone' ? 'channelGone' : 'sent')
       if (staged !== undefined) this.host.artifacts?.releaseStage(staged.stagingId)
@@ -481,14 +576,21 @@ export class Outbox implements OutboxPort {
       artifactFailed('DURABLE_DELIVERY_REQUIRED')
       return
     }
+    if (imageIntent !== undefined && imagePayload === undefined) {
+      forgetImage()
+      store.atomic(() => store.receipts.settle(receipt, 'channelIgnored'))
+      return
+    }
     if (receipt.roleSession !== undefined && (!this.dialogueDeliveryAllowed(receipt)
       || store.receipts.get(id)?.status !== 'pending')) {
+      forgetImage()
       this.dropDialogueReceipt(receipt)
       return
     }
-    const sent = await sources.send(receipt, commands)
+    const sent = await sources.send(dispatch, commands)
     if (sent === 'waiting') throw new Later('The Source is not installed')
     const result = typeof sent === 'string' ? { status: sent } : sent
+    forgetImage()
     store.receipts.settle(receipt, result.status === 'gone' ? 'channelGone' : 'sent')
   }
 }
