@@ -155,6 +155,9 @@ const ROLE_MAX_ELAPSED_MS = 120_000
 const ROLE_TURN_IDLE_TIMEOUT_MS = 120_000
 const BRAIN_PENDING_MAX_RETRIES = 3
 const BRAIN_RETRY_BASE_MS = 1_000
+/** #101 D1: ordinary user trigger decisions and Worker/result callbacks use independent Brain queue lanes. */
+const BRAIN_TRIGGER_LANE = 'trigger'
+const BRAIN_CALLBACK_LANE = 'callback'
 const BRAIN_COLD_IDLE_MS = 60 * 60_000
 const DIALOGUE_COLD_IDLE_MS = 8 * 60 * 60_000
 const ROLE_HISTORY_LIMIT = 16
@@ -1310,7 +1313,10 @@ export class Runtime extends Service implements SourceHost {
     readonly admission: AdmissionBarrier
     /** D6: the Dialogue plain-chat queue, configured from `settings.dialogue` (debounced + typing extension). */
     readonly roleQueues: RoleQueues
-    /** Brain decisions and pipeline notices keep the legacy zero-delay queue so control/task paths never wait on chat debounce. */
+    /**
+     * Brain decisions and pipeline notices keep the legacy zero-delay queue so control/task paths never wait on chat
+     * debounce. #101 D1: ordinary Brain triggers and Worker/result callbacks additionally use independent lanes.
+     */
     private readonly immediateQueues: RoleQueues
     readonly roleSessions: RoleSessions
     /** T06: first-run onboarding / daily profile-edit orchestrator consumed at the trusted QQ intake seam. */
@@ -1363,6 +1369,12 @@ export class Runtime extends Service implements SourceHost {
     private environmentWatcher?: TestDirectoryWatcher
     private readonly roleBudgets = new Map<string, RoleBudget>()
     private readonly brainJobs = new Map<string, BrainJob>()
+    /**
+     * #101 D1: triggers that own a queued item or an in-flight decision turn (pending = durable record in
+     * `KV.router.pendingTriggers`; queued/running = reserved here; decided = removed from pending by `brain_decide`;
+     * retry = released here with `attempts`/`nextRetryAt` persisted for the next rescan). A trigger is added on
+     * enqueue and released only when its own batch turn finishes or is released for retry.
+     */
     private readonly queuedBrainTriggers = new Set<string>()
     private readonly pendingRetryTimers = new Map<string, NodeJS.Timeout>()
     /** Per-agent-session fingerprints for incremental Router context blocks (projects, context, future capability bundles). */
@@ -6416,7 +6428,8 @@ export class Runtime extends Service implements SourceHost {
             if (this.queuedBrainTriggers.has(record.triggerId)) continue
             const trigger = this.store.triggers.get(record.triggerId)
             if (trigger === undefined || trigger.channel === undefined) continue
-            const queued = this.immediateQueues.enqueue('brain', logicalSessionId, { id: trigger.id, at: Date.parse(record.at) || Date.now() })
+            // #101 D1: user triggers are queued on the trigger lane; callbacks are consumed from a separate lane.
+            const queued = this.immediateQueues.enqueue('brain', logicalSessionId, { id: trigger.id, at: Date.parse(record.at) || Date.now() }, BRAIN_TRIGGER_LANE)
             if (!queued.accepted) {
                 this.traceRouter('brain-queue-refused', { logical: logicalSessionId, triggerId: trigger.id, code: queued.code ?? 'unknown' })
                 continue
@@ -6428,16 +6441,20 @@ export class Runtime extends Service implements SourceHost {
         if (base === undefined) return
         this.traceRouter('brain-enqueued', { logical: logicalSessionId, triggerIds: due.map(record => record.triggerId) })
         this.schedule(`brain:${logicalSessionId}`, async () => {
-            const batch = this.immediateQueues.next('brain', logicalSessionId)
+            const batch = this.immediateQueues.next('brain', logicalSessionId, BRAIN_TRIGGER_LANE)
             if (batch === undefined) return
-            for (const item of batch.items) this.queuedBrainTriggers.delete(item.id)
             const job = this.batchBrainJob(base!, batch.items.map(item => item.id))
             try {
                 if (job !== undefined) await this.brainTurn(job)
             } catch (error) {
                 if (job !== undefined) await this.retryPendingBrainJob(job, error)
                 this.ctx.logger.warn('dsh-superagent: Brain batch failed for %s: %s', logicalSessionId, String(error))
-            } finally { this.immediateQueues.complete('brain', logicalSessionId, batch.batchId) }
+            } finally {
+                this.immediateQueues.complete('brain', logicalSessionId, batch.batchId, BRAIN_TRIGGER_LANE)
+                // #101 D1: keep each trigger reserved while it runs and release it only after its turn completed or was
+                // released for retry; releasing at dequeue let a rescan enqueue the same trigger a second time.
+                for (const item of batch.items) this.queuedBrainTriggers.delete(item.id)
+            }
         })
     }
     private async retryPendingBrainJob(job: BrainJob, error: unknown): Promise<void> {
@@ -6612,7 +6629,7 @@ export class Runtime extends Service implements SourceHost {
     private enqueueBrainCallback(callback: BrainCallback, origin: Trigger): void {
         const audience: 'group' | 'private' = callback.channel.address.kind === 'private' ? 'private' : 'group'
         const logical = `brain:${audience}:${callback.channel.thread}`
-        const queued = this.immediateQueues.enqueue('brain', logical, { id: callback.eventId, at: Date.now() })
+        const queued = this.immediateQueues.enqueue('brain', logical, { id: callback.eventId, at: Date.now() }, BRAIN_CALLBACK_LANE)
         if (!queued.accepted) {
             this.traceRouter('brain-callback-queue-refused', { logical, eventId: callback.eventId, code: queued.code ?? 'unknown' })
             return
@@ -6624,7 +6641,7 @@ export class Runtime extends Service implements SourceHost {
         this.roleScopes.set(logical, job.scope)
         this.traceRouter('brain-callback-enqueued', { logical, eventId: callback.eventId, ticketId: callback.ticketId })
         this.schedule(`brain:${logical}`, async () => {
-            const batch = this.immediateQueues.next('brain', logical)
+            const batch = this.immediateQueues.next('brain', logical, BRAIN_CALLBACK_LANE)
             try {
                 await this.brainTurn(job)
             } catch (error) {
@@ -6633,7 +6650,7 @@ export class Runtime extends Service implements SourceHost {
                 if (job.callback?.consumed !== true) this.enqueueBrainProgressNotice(job, undefined, undefined, true, 'brain-callback-fallback')
                 throw error
             } finally {
-                if (batch !== undefined) this.immediateQueues.complete('brain', logical, batch.batchId)
+                if (batch !== undefined) this.immediateQueues.complete('brain', logical, batch.batchId, BRAIN_CALLBACK_LANE)
             }
         })
     }
@@ -8682,7 +8699,7 @@ export class Runtime extends Service implements SourceHost {
             eventId, ticketId: ticket.id, ...(assignment === undefined ? {} : { assignmentId: assignment.id }), state: 'result',
             summary: '任务结果已产出，等待交付', channel, resultDeliveryText: text,
         }
-        const queued = this.immediateQueues.enqueue('brain', logical, { id: eventId, at: Date.now() })
+        const queued = this.immediateQueues.enqueue('brain', logical, { id: eventId, at: Date.now() }, BRAIN_CALLBACK_LANE)
         if (!queued.accepted) {
             this.traceRouter('result-delivery-queue-refused', { logical, eventId, ticketId: ticket.id, code: queued.code ?? 'unknown' })
             return
@@ -8695,14 +8712,14 @@ export class Runtime extends Service implements SourceHost {
         this.roleScopes.set(logical, job.scope)
         this.traceRouter('brain-callback-enqueued', { logical, eventId, ticketId: ticket.id, result: true })
         this.schedule(`brain:${logical}`, async () => {
-            const batch = this.immediateQueues.next('brain', logical)
+            const batch = this.immediateQueues.next('brain', logical, BRAIN_CALLBACK_LANE)
             try {
                 await this.brainTurn(job)
             } catch (error) {
                 if (job.callback?.consumed !== true) this.enqueueResultDeliveryFallback(job, callback, origin)
                 throw error
             } finally {
-                if (batch !== undefined) this.immediateQueues.complete('brain', logical, batch.batchId)
+                if (batch !== undefined) this.immediateQueues.complete('brain', logical, batch.batchId, BRAIN_CALLBACK_LANE)
             }
         })
     }
@@ -8773,7 +8790,7 @@ export class Runtime extends Service implements SourceHost {
             eventId, ticketId: ticket.id, ...(assignment === undefined ? {} : { assignmentId: assignment.id }), state: 'gated',
             summary: summary !== '' ? summary : '完整文档或附件已封存在控制台。', channel, gatedFile: true, title: ticket.title,
         }
-        const queued = this.immediateQueues.enqueue('brain', logical, { id: eventId, at: Date.now() })
+        const queued = this.immediateQueues.enqueue('brain', logical, { id: eventId, at: Date.now() }, BRAIN_CALLBACK_LANE)
         if (!queued.accepted) return false
         this.store.set(key, { schema_version: 1, at: new Date().toISOString(), kind: 'report' })
         this.store.set(`myfish:file-gated:${ticket.id}`, { eventId, at: new Date().toISOString() })
@@ -8784,14 +8801,14 @@ export class Runtime extends Service implements SourceHost {
         this.roleScopes.set(logical, job.scope)
         this.traceRouter('brain-callback-enqueued', { logical, eventId, ticketId: ticket.id, gated: true })
         this.schedule(`brain:${logical}`, async () => {
-            const batch = this.immediateQueues.next('brain', logical)
+            const batch = this.immediateQueues.next('brain', logical, BRAIN_CALLBACK_LANE)
             try {
                 await this.brainTurn(job)
             } catch (error) {
                 if (job.callback?.consumed !== true) this.enqueueBrainProgressNotice(job, undefined, undefined, true, 'brain-callback-fallback')
                 throw error
             } finally {
-                if (batch !== undefined) this.immediateQueues.complete('brain', logical, batch.batchId)
+                if (batch !== undefined) this.immediateQueues.complete('brain', logical, batch.batchId, BRAIN_CALLBACK_LANE)
             }
         })
         return true

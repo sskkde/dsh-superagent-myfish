@@ -63,6 +63,41 @@ function qqGroup(overrides: Partial<Trigger> = {}): Trigger {
   }
 }
 
+/** A local delegated running ticket on the group channel: its report callback and new group messages share one Brain session. */
+function seedRunningGroupTicket(current: Host, id: string): { ticketId: string; assignmentId: string; trigger: Trigger } {
+  const trigger = feishu(id, '@bot 执行任务')
+  current.runtime.store.triggers.save(trigger)
+  const ticketId = `ticket-${id}`
+  current.runtime.store.triggers.saveDisposition(trigger.id, { fanout: [ticketId], decisionId: `decision-${ticketId}`, at: trigger.at })
+  const assignmentId = `assignment-${id}`
+  const channel = trigger.channel!
+  const ticket = {
+    id: ticketId, title: `ticket ${id}`, decisionId: `decision-${ticketId}`,
+    mandate: { strength: 'explicit', policyVersion: 'p1', basis: { via: 'addressed', addressed: 'mention' },
+      actor: { source: trigger.source, id: trigger.actor.id }, scope: `feishu:group:${channel.thread}` },
+    channels: [trigger.channel],
+    assignments: [{ id: assignmentId, state: 'running', createdAt: trigger.at, startedAt: trigger.at, mode: 'delegated' }],
+    inputs: [], undelivered: [], createdAt: trigger.at, updatedAt: trigger.at,
+    origin: { triggerId: trigger.id, triggerIds: [trigger.id] }, ledgerRevision: 1,
+    execution: { backend: 'local', project: 'general', directory: join(current.directory, 'general'),
+      tier: 'read-only', baseTier: 'read-only', tierSource: 'global', tierRevision: 't', projectRevision: 'p', name: 'general', assignment: '' },
+  }
+  current.runtime.store.tickets.save(ticket as never)
+  return { ticketId, assignmentId, trigger }
+}
+
+/** Queue one ordinary group message into the Brain conversation, as the Router does after receive. */
+function sendBrainTrigger(current: Host, trigger: Trigger): void {
+  current.runtime.receive(trigger)
+  current.runtime.afterReceive(trigger, { action: 'brain', reason: 'ADDRESSED', ticketId: null, needsClarification: false })
+}
+
+const queuedBrainTriggers = (current: Host): Set<string> =>
+  (current.runtime as unknown as { queuedBrainTriggers: Set<string> }).queuedBrainTriggers
+
+const allPendingBrain = (current: Host): unknown[] => current.runtime.store.keys(KV.router.pendingTriggers.prefix)
+  .flatMap(key => current.runtime.store.get<unknown[]>(key) ?? [])
+
 describe('R2 product Runtime composition', () => {
   it('constructs the Router/role services in the product Runtime, not in a fixture', () => {
     expect(h.runtime.approvals).toBeInstanceOf(Approvals)
@@ -658,5 +693,107 @@ describe('R2 product Runtime composition', () => {
     h.runtime.afterReceive(trigger, { action: 'dialogue', reason: 'chat', ticketId: null, needsClarification: false })
     await new Promise(resolve => setTimeout(resolve, 50))
     expect(roleSessions()).toHaveLength(0)
+  })
+})
+
+describe('#101 Brain callback and user trigger queue isolation (product path)', () => {
+  it('runs one Worker callback and two concurrent Brain triggers exactly once each', async () => {
+    await h.stop()
+    h = await startRuntime(undefined, { local: true })
+    setRoleCore(h)
+    const seeded = seedRunningGroupTicket(h, 'product-callback')
+    const first = feishu('11601', '@bot 执行任务')
+    const second = feishu('11602', '@bot 执行任务')
+    const isRole = (call: { sessionId: string }): boolean => call.sessionId.startsWith('role-')
+    // The Worker callback is enqueued first; both user messages arrive before any role turn starts.
+    h.runtime.engine.report({ ticketId: seeded.ticketId, assignmentId: seeded.assignmentId, ownerEpoch: 1 },
+      { state: 'blocked', summary: 'need input' })
+    sendBrainTrigger(h, first)
+    sendBrainTrigger(h, second)
+
+    await until(() => h.deliveries.mock.calls.some(([call]) => isRole(call)
+      && call.text.includes('Trusted Worker callback') && call.text.includes(seeded.ticketId)))
+    const callbackCall = h.deliveries.mock.calls.map(([call]) => call)
+      .find(call => isRole(call) && call.text.includes('Trusted Worker callback') && call.text.includes(seeded.ticketId))!
+    // The callback runs first; both user triggers remain reserved and pending in their own lane.
+    expect([...queuedBrainTriggers(h)].sort()).toEqual([first.id, second.id].sort())
+    const callbackIndex = h.deliveries.mock.calls.findIndex(([call]) =>
+      call.sessionId === callbackCall.sessionId && call.text === callbackCall.text)
+    const eventId = String(h.runtime.store.keys('myfish:router:trace:')
+      .map(key => h.runtime.store.get<Record<string, unknown>>(key))
+      .find(entry => entry?.kind === 'brain-callback-enqueued' && entry.ticketId === seeded.ticketId)!.eventId)
+    await h.runTool(callbackCall.sessionId, 'brain_progress_notify', { event_id: eventId, action: 'silent' })
+    endTurn(callbackCall.sessionId)
+
+    await until(() => h.deliveries.mock.calls.some(([call]) => isRole(call)
+      && call.text.includes('Only decide listed trigger cards') && call.text.includes(first.id) && call.text.includes(second.id)))
+    const decisionCall = h.deliveries.mock.calls.map(([call]) => call)
+      .find(call => isRole(call) && call.text.includes('Only decide listed trigger cards')
+        && call.text.includes(first.id) && call.text.includes(second.id))!
+    expect(decisionCall.sessionId).toBe(callbackCall.sessionId)
+    const decisionIndex = h.deliveries.mock.calls.findIndex(([call]) =>
+      call.sessionId === decisionCall.sessionId && call.text === decisionCall.text)
+    expect(decisionIndex).toBeGreaterThan(callbackIndex)
+    expect(h.deliveries.mock.calls.filter(([call]) => isRole(call)
+      && call.text.includes('Only decide listed trigger cards'))).toHaveLength(1)
+    for (const trigger of [first, second]) {
+      expect(await h.runTool(decisionCall.sessionId, 'brain_decide', { trigger_id: trigger.id, kind: 'ignore', reason: 'not needed' }))
+        .toMatchObject({ decision: 'ignore' })
+    }
+    endTurn(decisionCall.sessionId)
+    await until(() => queuedBrainTriggers(h).size === 0)
+    await until(() => allPendingBrain(h).length === 0)
+    const callbackTraces = h.runtime.store.keys('myfish:router:trace:')
+      .map(key => h.runtime.store.get<Record<string, unknown>>(key))
+      .filter(entry => entry?.kind === 'brain-callback-enqueued' && entry.ticketId === seeded.ticketId)
+    expect(callbackTraces).toHaveLength(1)
+  })
+
+  it('keeps the pending user triggers after a callback failure and recovers them after a restart', async () => {
+    await h.stop()
+    h = await startRuntime(undefined, { local: true, keep: true })
+    setRoleCore(h)
+    const seeded = seedRunningGroupTicket(h, 'product-restart-callback')
+    const first = feishu('11611', '@bot 执行任务')
+    const second = feishu('11612', '@bot 执行任务')
+    const runtime = h.runtime as unknown as { brainTurn: (job: { callback?: unknown }) => Promise<void> }
+    const originalBrainTurn = runtime.brainTurn.bind(h.runtime)
+    let injectedFailures = 0
+    runtime.brainTurn = async job => {
+      if (job.callback !== undefined) {
+        injectedFailures += 1
+        throw new Error('injected callback failure')
+      }
+      return originalBrainTurn(job)
+    }
+    h.runtime.engine.report({ ticketId: seeded.ticketId, assignmentId: seeded.assignmentId, ownerEpoch: 1 },
+      { state: 'blocked', summary: 'need input' })
+    sendBrainTrigger(h, first)
+    sendBrainTrigger(h, second)
+    const failureTraces = () => h.runtime.store.keys('myfish:router:trace:')
+      .map(key => h.runtime.store.get<Record<string, unknown>>(key))
+      .filter(entry => entry?.kind === 'turn-failure' && String(entry.error).includes('injected callback failure'))
+    await until(() => failureTraces().length === 1)
+    await until(() => h.deliveries.mock.calls.some(([call]) => call.sessionId.startsWith('role-')
+      && call.text.includes('Only decide listed trigger cards') && call.text.includes(first.id) && call.text.includes(second.id)))
+    expect([...queuedBrainTriggers(h)].sort()).toEqual([first.id, second.id].sort())
+    expect(injectedFailures).toBe(1)
+
+    const directory = h.directory
+    await h.stop()
+    h = await startRuntime(undefined, { directory, keep: true, local: true })
+    setRoleCore(h)
+    await until(() => h.deliveries.mock.calls.some(([call]) => call.sessionId.startsWith('role-')
+      && call.text.includes('Only decide listed trigger cards') && call.text.includes(first.id) && call.text.includes(second.id)))
+    const recoveredCall = h.deliveries.mock.calls.map(([call]) => call)
+      .find(call => call.sessionId.startsWith('role-') && call.text.includes('Only decide listed trigger cards')
+        && call.text.includes(first.id) && call.text.includes(second.id))!
+    for (const trigger of [first, second]) {
+      expect(await h.runTool(recoveredCall.sessionId, 'brain_decide', { trigger_id: trigger.id, kind: 'ignore', reason: 'not needed' }))
+        .toMatchObject({ decision: 'ignore' })
+    }
+    endTurn(recoveredCall.sessionId)
+    await until(() => queuedBrainTriggers(h).size === 0)
+    await until(() => allPendingBrain(h).length === 0)
   })
 })
