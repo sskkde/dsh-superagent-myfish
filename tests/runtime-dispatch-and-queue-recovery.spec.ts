@@ -11,6 +11,7 @@ import { startRuntime, type Host } from './fixtures/host.ts'
 const OWNER = '10001'
 const T0 = '2026-12-27T00:00:00.000Z'
 const TOKEN = 't06-dispatch-test-token'
+const JEV_KEY = 'MYFISH_T06_JEV_FIX_KEY'
 const PRIVATE_CHANNEL: ChannelRef = { source: 'qq', thread: OWNER, address: { conversation_id: OWNER, kind: 'private' } }
 
 type QueueInternals = {
@@ -19,12 +20,17 @@ type QueueInternals = {
       => { accepted: boolean; code?: string }
     cancel: (role: 'brain' | 'dialogue', sessionId: string, lane?: string) => string[]
   }
+  roleQueues: {
+    enqueue: (role: 'brain' | 'dialogue', sessionId: string, item: { id: string; at: number })
+      => { accepted: boolean; code?: string }
+  }
   processQueueRetry: (id: string) => void
 }
 const queueInternals = (host: Host): QueueInternals => host.runtime as unknown as QueueInternals
 
 let host: Host | undefined
 afterEach(async () => {
+  delete process.env[JEV_KEY]
   vi.useRealTimers()
   await host?.stop()
   host = undefined
@@ -222,6 +228,222 @@ describe('durable dispatch intent recovery (#102)', () => {
     await until(() => host!.deliveries.mock.calls.some(([call]) => call.sessionId.startsWith('role-')
       && call.text.includes('请简短自然地确认对方指的是哪一个任务') && call.text.includes('继续')))
     expect(host.runtime.store.get<DispatchIntentRecord>(intentKey)?.state).toBe('queued')
+  })
+
+  it('expires an aged Brain→Dialogue handoff intent without replaying Dialogue after restart', async () => {
+    host = await startRuntime(undefined, { local: true, keep: true })
+    setRoleCore(host)
+    // Keep the debounced Dialogue turn from draining before the simulated aged crash window.
+    await host.runtime.settings.save('dialogue', { debounceCoalesceMs: 10_000, debounceMaxWaitMs: 10_000 },
+      host.runtime.store.blockRevision('dialogue'), 'panel')
+    const internals = queueInternals(host)
+    const logical = `dialogue:private:${OWNER}`
+    for (let index = 0; index < 32; index++) {
+      expect(internals.roleQueues.enqueue('dialogue', logical, { id: `fill-dialogue-${index}`, at: 0 }).accepted).toBe(true)
+    }
+    const { channel, sessionId } = createTestChannel(host, (trigger, decision) => host!.runtime.afterReceive(trigger, decision))
+    expect((await channel.handler(inbound('evt-handoff-expired', '你好'), { session_id: sessionId })).status).toBe('accepted')
+    const triggerId = eventKey('evt-handoff-expired')
+    const intentKey = KV.router.dispatchIntent(triggerId)
+    const brain = await brainPromptFor(host, triggerId)
+    expect(await host.runTool(brain.sessionId, 'brain_decide', {
+      trigger_id: triggerId, kind: 'ignore', reason: 'no active ticket',
+    })).toMatchObject({ decision: 'ignore' })
+    host.agents.get(brain.sessionId)!.status = 'idle'
+    await until(() => host!.runtime.store.get<DispatchIntentRecord>(intentKey)?.dialogue !== undefined)
+    const intent = host.runtime.store.get<DispatchIntentRecord>(intentKey)!
+    // The receive decision stays `brain`; only the handoff marker identifies the Dialogue chat dispatch.
+    expect(intent).toMatchObject({ role: 'brain', action: 'brain', state: 'queued', dialogue: { bypass: false } })
+    expect(intent.dialogue?.handoff).toBeDefined()
+    // A refused handoff persists the same five-minute receive-time window on the durable retry record.
+    const retryKey = KV.router.retryQueue(`dialogue-chat:${triggerId}`)
+    expect(host.runtime.store.get<QueueRetryRecord>(retryKey)).toMatchObject({
+      kind: 'dialogue-chat', role: 'dialogue', payloadId: triggerId, createdAtMs: intent.createdAtMs,
+    })
+    expect(host.runtime.store.get<QueueRetryRecord>(retryKey)?.expiresAtMs).toBe(intent.createdAtMs + 300_000)
+    const enqueuedBefore = traces(host, 'dialogue-enqueued').filter(entry => entry.triggerId === triggerId).length
+    host.runtime.store.set(intentKey, { ...intent, createdAtMs: Date.now() - 300_001 })
+    const directory = host.directory
+    await host.stop()
+    host = undefined
+    host = await startRuntime(undefined, { directory, keep: true, local: true })
+    setRoleCore(host)
+    expect(host.runtime.store.get<DispatchIntentRecord>(intentKey)).toMatchObject({ state: 'expired' })
+    expect(host.runtime.store.get<QueueRetryRecord>(retryKey)).toBeUndefined()
+    await new Promise(resolve => setTimeout(resolve, 50))
+    expect(traces(host, 'dialogue-enqueued').filter(entry => entry.triggerId === triggerId)).toHaveLength(enqueuedBefore)
+    expect(host.deliveries.mock.calls.some(([call]) => call.sessionId.startsWith('role-')
+      && (call.text.includes('请按你的日常说话风格') || call.text.includes('请简短自然地确认')))).toBe(false)
+  })
+
+  it('expires an aged Jev bypass handoff intent without replaying Dialogue after restart', async () => {
+    process.env[JEV_KEY] = 'test-only'
+    host = await startRuntime(undefined, { local: true, keep: true })
+    setRoleCore(host)
+    await host.runtime.settings.save('dialogue', { debounceCoalesceMs: 10_000, debounceMaxWaitMs: 10_000 },
+      host.runtime.store.blockRevision('dialogue'), 'panel')
+    await host.runtime.settings.save('jev', {
+      enabled: true, provider: 'openai-chat', mode: 'bypass',
+      endpoint: 'https://example.invalid', model: 'small-chat-model', apiKeyEnv: JEV_KEY,
+    }, host.runtime.store.blockRevision('jev'), 'panel')
+    host.runtime.setJevTransport({ send: async request => ({
+      schema_version: 1, request_id: request.request_id, question_revision: request.question_revision,
+      input_sha256: request.input_sha256, received_at: new Date().toISOString(),
+      signal: { kind: 'route', intent: 'chat', confidence: 0.95 },
+    }) })
+    const trigger = {
+      id: 't06-jev-bypass-trigger', source: 'qq', threads: [{ source: 'qq', id: OWNER }],
+      actor: { source: 'qq', id: OWNER }, human: true, addressed: 'direct' as const, at: T0,
+      text: '你好，今天天气不错', channel: PRIVATE_CHANNEL, meta: {},
+    } as Trigger
+    host.runtime.store.triggers.save(trigger as never)
+    const intentKey = KV.router.dispatchIntent(trigger.id)
+    const seeded: DispatchIntentRecord = {
+      schema_version: 1, eventKey: trigger.id, triggerId: trigger.id, role: 'brain', action: 'brain',
+      reason: 'ADDRESSED', ticketId: null, needsClarification: false,
+      logicalSessionId: `brain:private:${OWNER}`, routeGeneration: 1, createdAtMs: Date.now(), state: 'pending',
+    }
+    host.runtime.store.set(intentKey, seeded)
+    host.runtime.afterReceive(trigger, { action: 'brain', reason: 'ADDRESSED', ticketId: null, needsClarification: false })
+    await until(() => host!.runtime.store.get<DispatchIntentRecord>(intentKey)?.dialogue?.bypass === true)
+    const intent = host.runtime.store.get<DispatchIntentRecord>(intentKey)!
+    expect(intent).toMatchObject({ role: 'brain', action: 'brain', state: 'queued', dialogue: { bypass: true } })
+    expect(host.deliveries.mock.calls.some(([call]) => call.sessionId.startsWith('role-')
+      && call.text.includes('Only decide listed trigger cards'))).toBe(false)
+    const enqueuedBefore = traces(host, 'dialogue-enqueued').filter(entry => entry.triggerId === trigger.id).length
+    host.runtime.store.set(intentKey, { ...intent, createdAtMs: Date.now() - 300_001 })
+    const directory = host.directory
+    await host.stop()
+    host = undefined
+    host = await startRuntime(undefined, { directory, keep: true, local: true })
+    setRoleCore(host)
+    expect(host.runtime.store.get<DispatchIntentRecord>(intentKey)).toMatchObject({ state: 'expired' })
+    await new Promise(resolve => setTimeout(resolve, 50))
+    expect(traces(host, 'dialogue-enqueued').filter(entry => entry.triggerId === trigger.id)).toHaveLength(enqueuedBefore)
+    expect(host.deliveries.mock.calls.some(([call]) => call.sessionId.startsWith('role-'))).toBe(false)
+  })
+
+  it('marks every trigger in a Dialogue batch delivered when the Outbox receipt exists before the mark', async () => {
+    host = await startRuntime(undefined, { local: true, keep: true })
+    setRoleCore(host)
+    seedOpenTickets(host)
+    await host.runtime.settings.save('dialogue', {
+      toolLoopEnabled: false, debounceCoalesceMs: 500, debounceMaxWaitMs: 500,
+    }, host.runtime.store.blockRevision('dialogue'), 'panel')
+    // Simulate a crash after the batch Outbox receipt was written but before markDialogueDispatchDelivered ran.
+    const runtime = host.runtime as unknown as { markDialogueDispatchDelivered(triggerIds: readonly string[]): void }
+    runtime.markDialogueDispatchDelivered = () => {}
+    const { channel, sessionId } = createTestChannel(host, (trigger, decision) => host!.runtime.afterReceive(trigger, decision))
+    expect((await channel.handler(inbound('evt-batch-a', '继续'), { session_id: sessionId })).status).toBe('accepted')
+    expect((await channel.handler(inbound('evt-batch-b', '继续'), { session_id: sessionId })).status).toBe('accepted')
+    const firstId = eventKey('evt-batch-a')
+    const secondId = eventKey('evt-batch-b')
+    const firstKey = KV.router.dispatchIntent(firstId)
+    const secondKey = KV.router.dispatchIntent(secondId)
+    const logical = `dialogue:private:${OWNER}`
+    await until(() => host!.runtime.roleSessions.agentSessionIdOf(logical) !== undefined)
+    const dialogueSession = host.runtime.roleSessions.agentSessionIdOf(logical)!
+    await until(() => host!.deliveries.mock.calls.some(([call]) => call.sessionId === dialogueSession
+      && call.text.includes('发来多条消息')))
+    const agent = host.agents.get(dialogueSession) as unknown as {
+      status: string
+      session: { append(type: string, data: unknown): void }
+    }
+    agent.session.append('assistant/message', { message: { id: 'assistant-batch', content: [{ type: 'text', text: '好的。' }] } })
+    agent.status = 'idle'
+    const batchReceiptId = `dialogue:${firstId}`
+    await until(() => host!.runtime.store.receipts.get(batchReceiptId) !== undefined)
+    await until(() => traces(host!, 'dialogue-sent').some(entry => entry.receiptId === batchReceiptId))
+    expect(host.runtime.store.get<DispatchIntentRecord>(firstKey)).toMatchObject({
+      state: 'queued', dialogue: { receiptId: batchReceiptId },
+    })
+    expect(host.runtime.store.get<DispatchIntentRecord>(secondKey)).toMatchObject({
+      state: 'queued', dialogue: { receiptId: batchReceiptId },
+    })
+    const enqueuedBefore = traces(host, 'dialogue-enqueued')
+      .filter(entry => entry.triggerId === firstId || entry.triggerId === secondId).length
+    const directory = host.directory
+    await host.stop()
+    host = undefined
+    host = await startRuntime(undefined, { directory, keep: true, local: true })
+    setRoleCore(host)
+    expect(host.runtime.store.get<DispatchIntentRecord>(firstKey)).toMatchObject({ state: 'delivered' })
+    expect(host.runtime.store.get<DispatchIntentRecord>(secondKey)).toMatchObject({ state: 'delivered' })
+    await new Promise(resolve => setTimeout(resolve, 50))
+    expect(traces(host, 'dialogue-enqueued')
+      .filter(entry => entry.triggerId === firstId || entry.triggerId === secondId)).toHaveLength(enqueuedBefore)
+    expect(host.deliveries.mock.calls.some(([call]) => call.sessionId.startsWith('role-')
+      && (call.text.includes('发来多条消息') || call.text.includes('继续')))).toBe(false)
+    expect(host.runtime.store.receipts.get(batchReceiptId)).toBeDefined()
+  })
+
+  it('records the batch receipt for a legacy pendingIds Dialogue drain and recovers the whole batch', async () => {
+    host = await startRuntime(undefined, { local: true, keep: true })
+    setRoleCore(host)
+    await host.runtime.settings.save('dialogue', {
+      toolLoopEnabled: false, debounceCoalesceMs: 10_000, debounceMaxWaitMs: 10_000,
+    }, host.runtime.store.blockRevision('dialogue'), 'panel')
+    const triggers = ['t06-legacy-a', 't06-legacy-b'].map((id): Trigger => ({
+      id, source: 'qq', threads: [{ source: 'qq', id: OWNER }], actor: { source: 'qq', id: OWNER },
+      human: true, addressed: 'direct' as const, at: T0, text: '继续', channel: PRIVATE_CHANNEL, meta: {},
+    }))
+    for (const trigger of triggers) {
+      host.runtime.store.triggers.save(trigger as never)
+      const intent: DispatchIntentRecord = {
+        schema_version: 1, eventKey: trigger.id, triggerId: trigger.id, role: 'dialogue', action: 'dialogue',
+        reason: 'AMBIGUOUS_TICKET', ticketId: null, needsClarification: true,
+        logicalSessionId: `dialogue:private:${OWNER}`, routeGeneration: 1, createdAtMs: Date.now(), state: 'pending',
+      }
+      host.runtime.store.set(KV.router.dispatchIntent(trigger.id), intent)
+    }
+    const runtime = host.runtime as unknown as {
+      enqueueDialogue(trigger: Trigger, clarification: boolean): boolean
+      markDialogueDispatchDelivered(triggerIds: readonly string[]): void
+      roleQueues: { nextReadyAt?: unknown }
+    }
+    runtime.markDialogueDispatchDelivered = () => {}
+    expect(runtime.enqueueDialogue(triggers[0]!, true)).toBe(true)
+    expect(runtime.enqueueDialogue(triggers[1]!, true)).toBe(true)
+    // Force the drain into its legacy pendingIds branch (a host queue without a readiness clock).
+    runtime.roleQueues.nextReadyAt = undefined
+    const firstId = triggers[0]!.id
+    const secondId = triggers[1]!.id
+    const firstKey = KV.router.dispatchIntent(firstId)
+    const secondKey = KV.router.dispatchIntent(secondId)
+    const logical = `dialogue:private:${OWNER}`
+    await until(() => host!.runtime.roleSessions.agentSessionIdOf(logical) !== undefined)
+    const dialogueSession = host.runtime.roleSessions.agentSessionIdOf(logical)!
+    await until(() => host!.deliveries.mock.calls.some(([call]) => call.sessionId === dialogueSession
+      && call.text.includes('发来多条消息')))
+    const agent = host.agents.get(dialogueSession) as unknown as {
+      status: string
+      session: { append(type: string, data: unknown): void }
+    }
+    agent.session.append('assistant/message', { message: { id: 'assistant-legacy-batch', content: [{ type: 'text', text: '好的。' }] } })
+    agent.status = 'idle'
+    const batchReceiptId = `dialogue:${firstId}`
+    await until(() => host!.runtime.store.receipts.get(batchReceiptId) !== undefined)
+    await until(() => traces(host!, 'dialogue-sent').some(entry => entry.receiptId === batchReceiptId))
+    expect(host.runtime.store.get<DispatchIntentRecord>(firstKey)).toMatchObject({
+      state: 'queued', dialogue: { receiptId: batchReceiptId },
+    })
+    expect(host.runtime.store.get<DispatchIntentRecord>(secondKey)).toMatchObject({
+      state: 'queued', dialogue: { receiptId: batchReceiptId },
+    })
+    const enqueuedBefore = traces(host, 'dialogue-enqueued')
+      .filter(entry => entry.triggerId === firstId || entry.triggerId === secondId).length
+    const directory = host.directory
+    await host.stop()
+    host = undefined
+    host = await startRuntime(undefined, { directory, keep: true, local: true })
+    setRoleCore(host)
+    expect(host.runtime.store.get<DispatchIntentRecord>(firstKey)).toMatchObject({ state: 'delivered' })
+    expect(host.runtime.store.get<DispatchIntentRecord>(secondKey)).toMatchObject({ state: 'delivered' })
+    await new Promise(resolve => setTimeout(resolve, 50))
+    expect(traces(host, 'dialogue-enqueued')
+      .filter(entry => entry.triggerId === firstId || entry.triggerId === secondId)).toHaveLength(enqueuedBefore)
+    expect(host.deliveries.mock.calls.some(([call]) => call.sessionId.startsWith('role-')
+      && (call.text.includes('发来多条消息') || call.text.includes('继续')))).toBe(false)
   })
 })
 
