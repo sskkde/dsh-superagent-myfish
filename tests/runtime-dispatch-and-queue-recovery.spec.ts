@@ -6,6 +6,7 @@ import { KV, type DeadLetterRecord, type DispatchIntentRecord, type QueueRetryRe
 import { createQqChannelHost } from '../src/channel/qq-channel.ts'
 import type { ChannelRef, Trigger } from '../src/core/index.ts'
 import type { Decision } from '../src/router/decide.ts'
+import { SettingsSchema } from '../src/policy.ts'
 import { startRuntime, type Host } from './fixtures/host.ts'
 
 const OWNER = '10001'
@@ -45,8 +46,15 @@ const roleCore = (input: { role: 'brain' | 'dialogue'; audience: 'group' | 'priv
 })
 const coreSource = () => ({ revision: 'stub-core', snapshot: roleCore,
   management: { parse: () => ({ ok: false as const, code: 'NOT_A_COMMAND' }), execute: async () => ({ ok: false as const, code: 'NOT_A_COMMAND' }) } })
+/** The QQ Source's own member list lives in the same Settings; without it brain_decide rejects the owner as not_a_member. */
+function allowQqOwner(current: Host): void {
+  const settings = current.runtime.store.settings()
+  current.runtime.store.saveSettings(SettingsSchema.parse({ ...settings,
+    policy: { ...settings.policy, sources: { ...settings.policy.sources, qq: { allowed: [{ id: OWNER, name: 'Owner' }] } } } }))
+}
 const setRoleCore = (current: Host): void => {
   current.runtime.setCoreSource(coreSource)
+  allowQqOwner(current)
 }
 const until = async (predicate: () => boolean): Promise<void> => {
   await vi.waitFor(() => { expect(predicate()).toBe(true) }, { timeout: 5_000, interval: 20 })
@@ -107,7 +115,7 @@ function seedOpenTickets(current: Host): void {
   }
 }
 
-function seedRunningTicket(current: Host, id: string): { ticketId: string; assignmentId: string } {
+function seedRunningTicket(current: Host, id: string, options: { settledReport?: boolean } = {}): { ticketId: string; assignmentId: string } {
   const triggerId = `t06-running-origin-${id}`
   const trigger = {
     id: triggerId, source: 'qq', threads: [{ source: 'qq', id: OWNER }], actor: { source: 'qq', id: OWNER },
@@ -121,7 +129,8 @@ function seedRunningTicket(current: Host, id: string): { ticketId: string; assig
     mandate: { strength: 'explicit', policyVersion: 'p1', basis: { via: 'addressed', addressed: 'direct' },
       actor: { source: 'qq', id: OWNER }, scope: `qq:private:${OWNER}` },
     channels: [PRIVATE_CHANNEL],
-    assignments: [{ id: assignmentId, state: 'running', createdAt: T0, startedAt: T0, mode: 'delegated' }],
+    assignments: [{ id: assignmentId, state: 'running', createdAt: T0, startedAt: T0, mode: 'delegated',
+      ...(options.settledReport === true ? { report: { state: 'blocked', summary: 'awaiting approval', at: T0, revision: 1 } } : {}) }],
     inputs: [], undelivered: [], createdAt: T0, updatedAt: T0,
     origin: { triggerId, triggerIds: [triggerId] }, ledgerRevision: 1, taskChannel: PRIVATE_CHANNEL,
     execution: { backend: 'local', project: 'general', directory: '/tmp/general', tier: 'read-only',
@@ -190,7 +199,9 @@ describe('durable dispatch intent recovery (#102)', () => {
   it('consumes an approval reference after a crash between the receive commit and afterReceive', async () => {
     host = await startRuntime(undefined, { local: true, keep: true })
     setRoleCore(host)
-    const { ticketId, assignmentId } = seedRunningTicket(host, 'approval-crash')
+    // A settled report keeps executor.resume() from restarting the delegated Assignment (which would advance the owner
+    // epoch and correctly make this approval stale); the crash window under test is the approval recovery itself.
+    const { ticketId, assignmentId } = seedRunningTicket(host, 'approval-crash', { settledReport: true })
     const approvalId = 'aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee'
     host.runtime.approvals.request({
       id: approvalId, ticketId, assignmentId, ownerEpoch: 1, action: 'test.action', argsDigest: 'args-digest',

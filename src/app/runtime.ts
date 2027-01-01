@@ -6487,7 +6487,7 @@ export class Runtime extends Service implements SourceHost {
             this.store.delete(KV.router.retryQueue(id))
             this.store.set(KV.router.deadLetter(id), dead)
             this.traceRouter('queue-dead-letter', {
-                retryId: id, kind: input.kind, payloadId: input.payloadId,
+                retryId: id, queueKind: input.kind, payloadId: input.payloadId,
                 logicalSessionId: input.logicalSessionId, attempts, reason: dead.reason,
             })
             return 'dead_letter'
@@ -6509,7 +6509,7 @@ export class Runtime extends Service implements SourceHost {
         this.store.set(KV.router.retryQueue(id), record)
         this.scheduleQueueRetry(id, nextRetryAtMs)
         this.traceRouter('queue-retry-scheduled', {
-            retryId: id, kind: input.kind, role: input.role, payloadId: input.payloadId,
+            retryId: id, queueKind: input.kind, role: input.role, payloadId: input.payloadId,
             logicalSessionId: input.logicalSessionId, attempts, maxAttempts, nextRetryAtMs,
         })
         return 'retry'
@@ -6525,7 +6525,7 @@ export class Runtime extends Service implements SourceHost {
         }
         this.store.set(KV.router.deadLetter(record.id), dead)
         this.traceRouter('queue-dead-letter', {
-            retryId: record.id, kind: record.kind, payloadId: record.payloadId,
+            retryId: record.id, queueKind: record.kind, payloadId: record.payloadId,
             logicalSessionId: record.logicalSessionId, attempts: record.attempts, reason,
         })
     }
@@ -6607,7 +6607,7 @@ export class Runtime extends Service implements SourceHost {
             }
         } catch (error) {
             this.traceRouter('queue-retry-failed', {
-                retryId: record.id, kind: record.kind, payloadId: record.payloadId, error: taskErrorCode(error),
+                retryId: record.id, queueKind: record.kind, payloadId: record.payloadId, error: taskErrorCode(error),
             })
             const deferred = this.deferQueueRetry({
                 kind: record.kind, role: record.role, logicalSessionId: record.logicalSessionId,
