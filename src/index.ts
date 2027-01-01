@@ -145,14 +145,14 @@ export async function apply(ctx: Context, config: DeploymentConfig): Promise<voi
         | {
           setRouterHandler?: (handler: unknown, options?: { capability?: string }) => (() => void) | { ok: boolean; code?: string } | void
           sendRouterText?: (payload: { channel: 'private' | 'group'; conversation_id: string; text: string; client_msg_id: string }, options?: { capability?: string })
-            => Promise<{ status?: 'sent' | 'unknown' | 'failed'; ok?: boolean; code?: string; provably_not_submitted?: boolean; message_id?: string; reason?: string }>
+            => Promise<{ status?: 'sent' | 'unknown' | 'failed'; ok?: boolean; code?: string; provably_not_submitted?: boolean; retryable?: boolean; message_id?: string; reason?: string }>
           sendRouterFile?: (payload: { channel: 'private' | 'group'; conversation_id: string; path: string; name: string; client_msg_id: string;
             mode?: 'local_path' | 'inline_base64'; content_base64?: string }, options?: { capability?: string })
-            => Promise<{ status?: 'sent' | 'unknown' | 'failed'; ok?: boolean; code?: string; provably_not_submitted?: boolean; file_id?: string | null; message_id?: string; action?: string; reason?: string }>
+            => Promise<{ status?: 'sent' | 'unknown' | 'failed'; ok?: boolean; code?: string; provably_not_submitted?: boolean; retryable?: boolean; file_id?: string | null; message_id?: string; action?: string; reason?: string }>
           /** T04 (#98): controlled sticker/image outbound seam; same host capability and client_msg_id idempotency. */
           sendRouterImage?: (payload: { channel: 'private' | 'group'; conversation_id: string; content_base64: string; mime: string;
             sub_type?: number; summary?: string; client_msg_id: string }, options?: { capability?: string })
-            => Promise<{ ok?: boolean; status?: 'sent' | 'unknown' | 'failed'; code?: string; reason?: string; provably_not_submitted?: boolean; message_id?: string }>
+            => Promise<{ ok?: boolean; status?: 'sent' | 'unknown' | 'failed'; code?: string; reason?: string; provably_not_submitted?: boolean; retryable?: boolean; message_id?: string }>
           /** T05/D9: controlled, host-only router file capability probe (never exposed to model tools). */
           probeRouterFileCapability?: (options?: { capability?: string })
             => Promise<{ ok?: boolean; connected?: boolean; routerOnly?: boolean; modes?: readonly string[]; maxInlineBytes?: number; maxFileBytes?: number;
@@ -223,15 +223,34 @@ export async function apply(ctx: Context, config: DeploymentConfig): Promise<voi
       // would fail authentication.
       const currentToken = (): string | undefined => yamlTransportToken() || adoptedRouterToken
       const currentCapability = (): string => yamlHostCapability() || adoptedHostCapability || ''
+      // D3 (#109): bridge results carry a structured pre-submit refusal `{ ok: false, code, provably_not_submitted, retryable }`.
+      // A bridge that predates `status` but explicitly refuses with a code is a deterministic schema/protocol/auth refusal,
+      // not an uncertain transport outcome: map it to failed + provably_not_submitted + non-retryable. Only an unproven
+      // outcome without such a code stays `unknown` (never auto-resent).
+      type BridgeOutcomeFields = { status?: 'sent' | 'unknown' | 'failed'; ok?: boolean; code?: string; reason?: string;
+        retryable?: boolean; provably_not_submitted?: boolean }
+      const normalizeBridgeResult = <T extends BridgeOutcomeFields>(result: T, fallbackReason: string):
+        T & { status: 'sent' | 'unknown' | 'failed' } => {
+        if (result.status !== undefined) return result as T & { status: 'sent' | 'unknown' | 'failed' }
+        if (result.ok === true) return { ...result, status: 'sent' as const }
+        const code = typeof result.code === 'string' && result.code !== '' ? result.code : undefined
+        if (result.ok === false && code !== undefined) {
+          return { ...result, status: 'failed' as const, provably_not_submitted: true, retryable: false, code,
+            reason: result.reason ?? fallbackReason }
+        }
+        if (result.provably_not_submitted === true) {
+          return { ...result, status: 'failed' as const, provably_not_submitted: true,
+            ...(result.retryable === undefined ? {} : { retryable: result.retryable }),
+            reason: result.reason ?? code ?? fallbackReason }
+        }
+        return { ...result, status: 'unknown' as const, ...(code === undefined ? {} : { code }),
+          reason: result.reason ?? code ?? fallbackReason }
+      }
       const sendViaBridge = async (payload: { channel: 'private' | 'group'; conversation_id: string; text: string; client_msg_id: string })
         : Promise<QqBridgeSendResult> => {
         if (typeof bridge?.sendRouterText !== 'function') return { status: 'unknown', reason: 'bridge has no router send seam' }
         const result = await bridge.sendRouterText(payload, { capability: currentCapability() })
-        if (result.status === undefined) {
-          // 桥凭据缺失/不匹配或目标未授权：宿主不知道是否已提交，保守记 unknown（绝不自动重发）。
-          return { status: 'unknown', reason: result.code ?? 'bridge refused the host send' }
-        }
-        return result as QqBridgeSendResult
+        return normalizeBridgeResult(result, 'bridge refused the host send') as QqBridgeSendResult
       }
       // R3 §3.4 / D9 (#48): the controlled file seam of the same host capability. `inline_base64` carries the sealed bytes
       // for cross-container QQ delivery; `local_path` keeps the same-host staging path. A bridge without the seam is a
@@ -253,8 +272,7 @@ export async function apply(ctx: Context, config: DeploymentConfig): Promise<voi
           wire.mode = 'local_path'
         }
         const result = await bridge.sendRouterFile(wire, { capability: currentCapability() })
-        if (result.status === undefined) return { status: 'unknown', reason: result.code ?? 'bridge refused the host file send' }
-        return result as QqBridgeFileResult
+        return normalizeBridgeResult(result, 'bridge refused the host file send') as QqBridgeFileResult
       }
       // T04 (#98): controlled sticker/image outbound seam of the same host capability. A bridge without the seam is a
       // fail-closed refusal at the SourceKind layer (provably not submitted), never a downgrade to the text summary.
@@ -263,19 +281,8 @@ export async function apply(ctx: Context, config: DeploymentConfig): Promise<voi
           return { ok: false, status: 'failed', provably_not_submitted: true, reason: 'bridge has no router image seam' }
         }
         const result = await bridge.sendRouterImage(payload, { capability: currentCapability() })
-        if (result.status === undefined) {
-          if (result.ok === true) {
-            return { ok: true, status: 'sent', ...(result.message_id === undefined ? {} : { message_id: result.message_id }) }
-          }
-          return {
-            ok: false,
-            status: result.provably_not_submitted === true ? 'failed' : 'unknown',
-            ...(result.provably_not_submitted === true ? { provably_not_submitted: true } : {}),
-            ...(result.code === undefined ? {} : { code: result.code }),
-            ...(result.reason === undefined ? {} : { reason: result.reason }),
-          }
-        }
-        return { ...result, ok: result.ok ?? result.status === 'sent' }
+        const normalized = normalizeBridgeResult(result, 'bridge refused the host image send')
+        return { ...normalized, ok: result.ok ?? normalized.status === 'sent' }
       }
       // T04 (#98): owner-private inbound images reuse the SSRF-safe downloader and the sticker ingest service. T05 exposes
       // the shared Runtime service when present; otherwise a lazy instance rooted at the same `<stateDir>/stickers`.

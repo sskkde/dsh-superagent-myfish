@@ -35,10 +35,11 @@ interface OutboxRig {
   outbox: Outbox
   imageSends: QqBridgeImagePayload[]
   textSends: { text: string }[]
+  settled: { intentId: string; ticketId?: string; kind: 'text' | 'artifact' | 'image'; state: 'sent' | 'unknown' | 'failed'; reason?: string }[]
   close(): void
 }
 
-function outboxRig(): OutboxRig {
+function outboxRig(options: { imageBehavior?: () => QqBridgeImageResult } = {}): OutboxRig {
   const dir = mkdtempSync(join(tmpdir(), 'sticker-outbox-'))
   dirs.push(dir)
   const store = new Store(join(dir, 'orchestrator.sqlite'), () => {})
@@ -46,19 +47,21 @@ function outboxRig(): OutboxRig {
     () => 1_700_000_000_000)
   const imageSends: QqBridgeImagePayload[] = []
   const textSends: { text: string }[] = []
+  const settled: OutboxRig['settled'] = []
   const sendViaBridge = async (payload: { channel: 'private' | 'group'; conversation_id: string; text: string; client_msg_id: string }) => {
     textSends.push({ text: payload.text })
     return { status: 'sent' as const, message_id: `TXT-${textSends.length}` }
   }
   const sendViaBridgeImage = async (payload: QqBridgeImagePayload): Promise<QqBridgeImageResult> => {
     imageSends.push(payload)
-    return { ok: true, status: 'sent' as const, message_id: `IMG-${imageSends.length}` }
+    return options.imageBehavior?.() ?? { ok: true, status: 'sent' as const, message_id: `IMG-${imageSends.length}` }
   }
   const sources = new SourceRegistry(() => SettingsSchema.parse({ sources: { qq: { enabled: true, config: {} } } }))
   sources.register(qqSourceKind({ sendViaBridge, sendViaBridgeImage, policy: () => POLICY }) as never)
-  const outbox = new Outbox({ store, effects, sources, commands: {} as Commands, paused: () => false })
+  const outbox = new Outbox({ store, effects, sources, commands: {} as Commands, paused: () => false,
+    onDeliverySettled: info => { settled.push(info) } })
   effects.start()
-  return { store, outbox, imageSends, textSends, close: () => store.close() }
+  return { store, outbox, imageSends, textSends, settled, close: () => store.close() }
 }
 
 describe('T04 Outbox sticker/image outbound (docs #98)', () => {
@@ -82,6 +85,7 @@ describe('T04 Outbox sticker/image outbound (docs #98)', () => {
       sub_type: 1, summary: '[动画表情]', client_msg_id: 'intent-sticker-1',
     })
     expect(rig.textSends).toEqual([])
+    expect(rig.settled).toEqual([{ intentId: 'intent-sticker-1', kind: 'image', state: 'sent' }])
 
     const receipt = rig.store.receipts.get('intent-sticker-1')!
     expect(receipt.text).toBe('[表情包: 摸鱼]')
@@ -112,6 +116,46 @@ describe('T04 Outbox sticker/image outbound (docs #98)', () => {
     const receipt = rig.store.receipts.get('intent-image-1')!
     expect(receipt.text).toBe('[图片]')
     expect(JSON.stringify(receipt)).not.toContain(base64)
+    expect(rig.settled).toEqual([{ intentId: 'intent-image-1', kind: 'image', state: 'sent' }])
+    rig.close()
+  })
+
+  it('settles a non-retryable pre-submit image refusal as failed and never resends it', async () => {
+    const rig = outboxRig({ imageBehavior: () => ({ ok: false, status: 'failed', provably_not_submitted: true,
+      retryable: false, code: 'HOST_CAPABILITY_REQUIRED', reason: 'host capability required' }) })
+    const bytes = pngBytes()
+    const id = 'intent-image-refused'
+    rig.outbox.send({
+      id,
+      channel: { source: 'qq', thread: '10001', address: { kind: 'private', conversation_id: '10001' } },
+      text: '', kind: 'reply',
+      image: { kind: 'image', mime: 'image/png', contentBase64: bytes.toString('base64'), subType: 0 },
+    })
+    await rig.outbox.sent()
+    expect(rig.imageSends).toHaveLength(1)
+    expect(rig.store.deliveries.get(id)).toMatchObject({ state: 'failed', attempts: 1, may_have_submitted: false })
+    expect(rig.settled).toEqual([{ intentId: id, kind: 'image', state: 'failed', reason: 'HOST_CAPABILITY_REQUIRED' }])
+    await rig.outbox.sent()
+    expect(rig.imageSends).toHaveLength(1)
+    rig.close()
+  })
+
+  it('settles an uncertain image transport result as unknown and never resends it', async () => {
+    const rig = outboxRig({ imageBehavior: () => ({ ok: false, status: 'unknown', reason: 'upload timeout' }) })
+    const bytes = pngBytes()
+    const id = 'intent-image-unknown'
+    rig.outbox.send({
+      id,
+      channel: { source: 'qq', thread: '10001', address: { kind: 'private', conversation_id: '10001' } },
+      text: '', kind: 'reply',
+      image: { kind: 'image', mime: 'image/png', contentBase64: bytes.toString('base64'), subType: 0 },
+    })
+    await rig.outbox.sent()
+    expect(rig.imageSends).toHaveLength(1)
+    expect(rig.store.deliveries.get(id)).toMatchObject({ state: 'unknown', may_have_submitted: true })
+    expect(rig.settled).toEqual([{ intentId: id, kind: 'image', state: 'unknown', reason: 'OUTCOME_UNKNOWN' }])
+    await rig.outbox.sent()
+    expect(rig.imageSends).toHaveLength(1)
     rig.close()
   })
 
@@ -139,6 +183,7 @@ describe('T04 Outbox sticker/image outbound (docs #98)', () => {
     expect((rig.outbox as unknown as { imagePayloads: Map<string, unknown> }).imagePayloads.has(id)).toBe(false)
     expect(rig.imageSends).toHaveLength(0)
     expect(rig.textSends).toEqual([])
+    expect(rig.settled).toEqual([{ intentId: id, kind: 'image', state: 'failed', reason: 'DIALOGUE_MATERIAL_WITHDRAWN' }])
     rig.close()
   })
 })

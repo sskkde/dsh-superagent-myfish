@@ -96,7 +96,7 @@ export interface RecentTicketSummaryRecord {
   ticketId: string
   title: string
   completedAt: string
-  deliveryState: 'chat_delivered' | 'sealed_silent' | 'file_approval_sent' | 'file_sent' | 'gated'
+  deliveryState: 'queued' | 'file_approval_sent' | 'file_sent' | 'chat_delivered' | 'sealed_silent' | 'gated' | 'delivery_unknown' | 'delivery_failed'
   filename?: string
   summary: string
 }

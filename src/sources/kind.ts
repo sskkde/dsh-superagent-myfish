@@ -42,8 +42,21 @@ export interface SourcePolicyPart<P extends Record<string, unknown>> {
 /** UI link for a channel address; `triggerId` names the Trigger whose own deep link is preferred when available. */
 export interface ChannelLink { url: string; label: Localized; triggerId?: string }
 export type ChannelLinks = Partial<Pick<Deployment, 'repository' | 'feishu'>>
-/** The adapter proved the message was refused BEFORE submission: the Outbox may retry it within its bounded policy. */
-export class NotSubmittedError extends Error {}
+/**
+ * The adapter proved the message was refused BEFORE submission: the Outbox may retry it within its bounded policy.
+ * `retryable: false` marks a deterministic refusal (schema/auth/policy/oversize) that must settle failed immediately;
+ * `code` carries the bridge's structured refusal code for diagnostics.
+ */
+export class NotSubmittedError extends Error {
+  readonly retryable: boolean
+  readonly code?: string
+  constructor(message: string, options: { retryable?: boolean; code?: string } = {}) {
+    super(message)
+    this.name = 'NotSubmittedError'
+    this.retryable = options.retryable !== false
+    this.code = options.code
+  }
+}
 /**
  * What the transport actually confirmed for one send attempt (R1 §7.3: a receipt binds the intent, the attempt, the
  * target and the CONFIRMATION LEVEL — a bare `'sent'` string cannot say which of those a channel proved).

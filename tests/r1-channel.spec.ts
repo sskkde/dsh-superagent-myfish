@@ -71,11 +71,15 @@ function harness(options: HarnessOptions = {}, existingDir?: string) {
   const clock = { nowMs: Date.now() }
   const effects = new Effects(store, { claim: () => ({ set() {}, release() {}, get: () => ({ state: 'ready' as const, detail: '' }) }) }, () => clock.nowMs)
   const bridgeSends: { channel: string; conversation_id: string; text: string; client_msg_id: string }[] = []
-  const bridgeMode: { mode: 'ok' | 'unknown' | 'presubmit-refused' } = { mode: 'ok' }
+  const bridgeMode: { mode: 'ok' | 'unknown' | 'presubmit-refused' | 'presubmit-permanent' } = { mode: 'ok' }
   const sendViaBridge = async (payload: { channel: 'private' | 'group'; conversation_id: string; text: string; client_msg_id: string }) => {
     bridgeSends.push(payload)
     if (bridgeMode.mode === 'unknown') return { status: 'unknown' as const, reason: 'echo timeout' }
     if (bridgeMode.mode === 'presubmit-refused') return { status: 'failed' as const, provably_not_submitted: true, reason: 'refused pre-submission' }
+    if (bridgeMode.mode === 'presubmit-permanent') {
+      return { status: 'failed' as const, provably_not_submitted: true, retryable: false, code: 'HOST_CAPABILITY_REQUIRED',
+        reason: 'host capability required' }
+    }
     return { status: 'sent' as const, message_id: `MOCK-${bridgeSends.length}` }
   }
   // 与产物一致：入站 ACL 与出站授权读同一个 policy 取值点，出站每次派发都重新核。
@@ -500,6 +504,38 @@ describe('UT06 original Outbox durable attempts (simulated bridge)', () => {
     expect(reopened.deliveries.get(messageId)).toMatchObject({ state: 'unknown', may_have_submitted: true, attempts })
     expect(reopened.receipts.get(messageId)?.status).toBe('pending')
     reopened.close()
+  })
+
+  it('[UT06-NEG-03] a non-retryable pre-submit refusal settles failed directly and burns no retry', async () => {
+    const h = harness()
+    h.bridgeMode.mode = 'presubmit-permanent'
+    const accepted = await h.acceptTicket('task-7')
+    h.engine.reply({ purpose: 'acknowledgement', ticketId: accepted.decision.ticketId!, triggerId: 'qq:v1:90000:group:20001:task-7', text: '收到' })
+    await h.effects.idle('reply')
+    expect(h.bridgeSends).toHaveLength(1)
+    const messageId = h.bridgeSends[0]!.client_msg_id
+    expect(h.store.deliveries.get(messageId)).toMatchObject({ state: 'failed', attempts: 1, may_have_submitted: false })
+    expect(h.store.deliveries.get(messageId)?.attempts_detail?.at(-1)?.outcome).toBe('not_submitted')
+    // The terminal refusal does not schedule a retry even after the retry window passes.
+    h.advance(600_000)
+    await h.effects.idle('reply')
+    expect(h.bridgeSends).toHaveLength(1)
+    expect(h.store.deliveries.get(messageId)?.attempts).toBe(1)
+    h.close()
+  })
+
+  it('[UT06-NEG-04] the QQ SourceKind carries retryable and code from the bridge refusal', async () => {
+    const kind = qqSourceKind({
+      sendViaBridge: async () => ({ status: 'failed' as const, provably_not_submitted: true, retryable: false,
+        code: 'TARGET_NOT_ALLOWED', reason: 'target not allowed' }),
+      policy: () => ({ owner_ids: ['10001'], allowed_groups: ['20001'] }),
+    })
+    const message: OutboundMessage = {
+      id: 'bridge-refusal-1', text: 'hi', kind: 'reply',
+      channel: { source: 'qq', thread: '10001', address: { kind: 'private', conversation_id: '10001' } },
+    }
+    await expect(kind.channel.send({ commands: {} as Commands }, message))
+      .rejects.toMatchObject({ retryable: false, code: 'TARGET_NOT_ALLOWED' })
   })
 })
 

@@ -64,6 +64,8 @@ export interface TransportSession {
 export interface QqBridgeSendResult {
   status: 'sent' | 'unknown' | 'failed'
   provably_not_submitted?: boolean
+  retryable?: boolean
+  code?: string
   message_id?: string
   reason?: string
 }
@@ -72,6 +74,8 @@ export interface QqBridgeSendResult {
 export interface QqBridgeFileResult {
   status: 'sent' | 'unknown' | 'failed'
   provably_not_submitted?: boolean
+  retryable?: boolean
+  code?: string
   file_id?: string | null
   message_id?: string
   action?: string
@@ -94,6 +98,7 @@ export interface QqBridgeImageResult {
   code?: string
   reason?: string
   provably_not_submitted?: boolean
+  retryable?: boolean
   message_id?: string
 }
 /** T04 (#98): one bridge-provided inbound image/mface item (authorized owner private chat only). */
@@ -863,7 +868,10 @@ export function qqSourceKind(deps: { sendViaBridge: QqChannelHostDeps['sendViaBr
           }
         }
         if (result.status === 'unknown') return 'unknown' as const
-        if (result.provably_not_submitted === true) throw new NotSubmittedError(result.reason ?? 'bridge refused before submission')
+        if (result.provably_not_submitted === true) {
+          throw new NotSubmittedError(result.reason ?? result.code ?? 'bridge refused before submission',
+            { retryable: result.retryable !== false, ...(result.code === undefined ? {} : { code: result.code }) })
+        }
         return 'unknown' as const
       },
       // T04 (#98): controlled inline image/sticker branch of the one Outbox → SourceRegistry → bridge sendRouterImage.
@@ -891,7 +899,8 @@ export function qqSourceKind(deps: { sendViaBridge: QqChannelHostDeps['sendViaBr
         }
         if (result.status === 'unknown') return 'unknown' as const
         if (result.provably_not_submitted === true) {
-          throw new NotSubmittedError(result.reason ?? result.code ?? 'bridge refused the image before submission')
+          throw new NotSubmittedError(result.reason ?? result.code ?? 'bridge refused the image before submission',
+            { retryable: result.retryable !== false, ...(result.code === undefined ? {} : { code: result.code }) })
         }
         return 'unknown' as const
       },
@@ -926,7 +935,10 @@ export function qqSourceKind(deps: { sendViaBridge: QqChannelHostDeps['sendViaBr
           }
         }
         if (result.status === 'unknown') return 'unknown' as const
-        if (result.provably_not_submitted === true) throw new NotSubmittedError(result.reason ?? 'bridge refused the file before submission')
+        if (result.provably_not_submitted === true) {
+          throw new NotSubmittedError(result.reason ?? result.code ?? 'bridge refused the file before submission',
+            { retryable: result.retryable !== false, ...(result.code === undefined ? {} : { code: result.code }) })
+        }
         return 'unknown' as const
       },
     },

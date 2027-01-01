@@ -6,8 +6,9 @@ import { createHash } from 'node:crypto'
 import { mkdirSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { afterEach, describe, expect, it, vi } from 'vitest'
-import { key, type ChannelRef, type Ticket, type Trigger } from '../src/core/index.ts'
+import { key, type ChannelRef, type OutboundMessage, type Ticket, type Trigger } from '../src/core/index.ts'
 import { KV, type RecentTicketSummaryRecord } from '../src/kv.ts'
+import { qqSourceKind, type QqBridgeFileResult, type QqBridgeSendResult } from '../src/channel/qq-channel.ts'
 import type { ArtifactManifestV1 } from '../src/app/artifacts.ts'
 import { SettingsSchema } from '../src/policy.ts'
 import { startRuntime, type Host } from './fixtures/host.ts'
@@ -163,6 +164,37 @@ const runtimeInternals = (host: Host) => host.runtime as unknown as {
   reserveDispatch(logicalSessionId: string, toolName?: string): boolean | string
   budget(logicalSessionId: string): { dispatches: number; auxDispatches: number; auxEnabled: boolean; startedAt: number; argsDigest: string; epoch: number }
   brainJobs: Map<string, unknown>
+  outbox: { send(message: OutboundMessage): void; sent(): Promise<void> }
+}
+
+/** Register a test QQ SourceKind so the Outbox can durably settle ticket-bound sends. */
+function registerQqKind(host: Host, options: {
+  text?: () => Promise<QqBridgeSendResult>
+  file?: () => Promise<QqBridgeFileResult>
+} = {}): void {
+  host.runtime.sources.register(qqSourceKind({
+    sendViaBridge: async () => options.text?.() ?? { status: 'sent' as const, message_id: 'TXT-1' },
+    ...(options.file === undefined ? {} : { sendViaBridgeFile: async () => options.file!() }),
+    fileCapabilities: () => host.runtime.store.get(KV.channel.capability('qq')),
+    policy: () => ({ owner_ids: [OWNER], allowed_groups: [GROUP] }),
+  }) as never)
+}
+
+/** Drive the Brain result_delivery callback and its Dialogue relay so a real Outbox text receipt settles. */
+async function driveShortResult(host: Host, ticketId: string, text: string): Promise<void> {
+  await until(() => host.deliveries.mock.calls.some(([call]) => call.sessionId.startsWith('role-')
+    && call.text.includes('result_text') && call.text.includes(text)))
+  const brainCall = host.deliveries.mock.calls.map(([call]) => call)
+    .find(call => call.sessionId.startsWith('role-') && call.text.includes('result_text') && call.text.includes(text))!
+  await host.runTool(brainCall.sessionId, 'brain_progress_notify', { event_id: `result:${ticketId}:1`, action: 'notify' })
+  host.agents.get(brainCall.sessionId)!.status = 'idle'
+  await until(() => host.deliveries.mock.calls.some(([call]) => call.sessionId.startsWith('role-')
+    && call.text.includes('本轮是任务结果交付') && call.text.includes(text)))
+  const dialogueCall = host.deliveries.mock.calls.map(([call]) => call)
+    .find(call => call.sessionId.startsWith('role-') && call.text.includes('本轮是任务结果交付') && call.text.includes(text))!
+  expect(await host.runTool(dialogueCall.sessionId, 'send_bubble', { text })).toMatchObject({ ok: true })
+  expect(await host.runTool(dialogueCall.sessionId, 'finish_turn', { mode: 'done' })).toMatchObject({ ok: true })
+  host.agents.get(dialogueCall.sessionId)!.status = 'idle'
 }
 
 function approvalTrigger(id: string): Trigger {
@@ -177,20 +209,46 @@ function storeApprovalIngress(host: Host, trigger: Trigger): void {
     trigger_id: trigger.id, audience: { kind: 'owner_private' }, received_at_ms: Date.parse(T0) })
 }
 
+/** Seed a file-mode ticket, enable the QQ file capability and issue its approval card. */
+async function prepareFileApproval(host: Host, id: string,
+  sendFile: () => Promise<QqBridgeFileResult>): Promise<{ ticket: Ticket; approvalId: string }> {
+  host.runtime.setQqFileCapabilityTransport({
+    probe: async () => ({ ok: true, connected: true, routerOnly: true, modes: ['inline_base64', 'local_path'],
+      maxInlineBytes: 5 * 1024 * 1024, maxFileBytes: 50 * 1024 * 1024, implementation: 'test-bridge' }),
+    sendFile,
+  })
+  expect(await host.runtime.setQqFileCapabilityEnabled(true)).toMatchObject({ ok: true, enabled: true })
+  registerQqKind(host, { file: sendFile })
+  const channel = privateChannel()
+  const longBody = '结论：周报已生成。' + '详细内容。'.repeat(300)
+  const { ticket } = seedTicket(host, { id, title: 'Weekly report', deliveryMode: 'file', channel,
+    report: { summary: '结论：周报已生成，详见文件。', body: longBody } })
+  const sealed = seedSealedArtifact(host, ticket, longBody)
+  runtimeInternals(host).onArtifactPublished({ ticketId: ticket.id, ...sealed })
+  await until(() => host.deliveries.mock.calls.some(([call]) => call.sessionId.startsWith('role-')
+    && call.text.includes('result_text') && call.text.includes('周报已生成')))
+  const approvalId = host.runtime.store.keys(KV.approvals.request.prefix)[0]!.slice(KV.approvals.request.prefix.length)
+  return { ticket, approvalId }
+}
+
 describe('chat-first delivery and silent sealing (#58)', () => {
-  it('default chat short result goes through result_delivery and records chat_delivered without approvals', async () => {
+  it('default chat short result goes through result_delivery and marks chat_delivered only after the Outbox settles sent', async () => {
     const host = await makeHost(); h = host
+    registerQqKind(host)
     const channel = privateChannel()
     const { ticket } = seedTicket(host, { id: 'chat-short', channel, report: { summary: '结论：设备运行正常。', body: '结论：设备运行正常。' } })
     const sealed = seedSealedArtifact(host, ticket, '结论：设备运行正常。')
     runtimeInternals(host).onArtifactPublished({ ticketId: ticket.id, ...sealed })
-    await until(() => host.deliveries.mock.calls.some(([call]) => call.sessionId.startsWith('role-') && call.text.includes('result_text')
-      && call.text.includes('结论：设备运行正常。')))
+    // Submission records only `queued`: no durable receipt has settled yet.
+    expect(host.runtime.store.get<RecentTicketSummaryRecord[]>(KV.router.recentTicketSummaries(LOGICAL_PRIVATE))?.[0])
+      .toMatchObject({ ticketId: ticket.id, deliveryState: 'queued' })
     expect(host.runtime.store.receipts.list(ticket.id).filter(receipt => receipt.artifact !== undefined)).toHaveLength(0)
     expect(host.runtime.store.receipts.list(ticket.id).some(receipt => receipt.text.includes('封存文件待一次性发送批准'))).toBe(false)
     expect(traces(host, 'file-approval-gated')).toHaveLength(0)
-    expect(host.runtime.store.get<RecentTicketSummaryRecord[]>(KV.router.recentTicketSummaries(LOGICAL_PRIVATE))?.[0])
-      .toMatchObject({ ticketId: ticket.id, deliveryState: 'chat_delivered' })
+    // Only the Outbox durable `sent` receipt advances the summary.
+    await driveShortResult(host, ticket.id, '结论：设备运行正常。')
+    await until(() => host.runtime.store.get<RecentTicketSummaryRecord[]>(KV.router.recentTicketSummaries(LOGICAL_PRIVATE))?.[0]
+      ?.deliveryState === 'chat_delivered')
   })
 
   it('default chat long result speaks a <=1000 sanitized summary, silently seals the artifact and never issues an approval', async () => {
@@ -243,7 +301,7 @@ describe('chat-first delivery and silent sealing (#58)', () => {
       .toMatchObject({ ticketId: ticket.id, deliveryState: 'sealed_silent' })
   })
 
-  it('file mode speaks the conclusion summary and issues one approval when QQ file capability is on; approval moves the summary to file_sent', async () => {
+  it('file mode issues one approval and only the Outbox sent receipt advances the summary to file_sent', async () => {
     const host = await makeHost(); h = host
     host.runtime.setQqFileCapabilityTransport({
       probe: async () => ({ ok: true, connected: true, routerOnly: true, modes: ['inline_base64', 'local_path'],
@@ -251,6 +309,7 @@ describe('chat-first delivery and silent sealing (#58)', () => {
       sendFile: async () => ({ status: 'sent' as const, file_id: 'file-1' }),
     })
     expect(await host.runtime.setQqFileCapabilityEnabled(true)).toMatchObject({ ok: true, enabled: true })
+    registerQqKind(host, { file: async () => ({ status: 'sent' as const, file_id: 'file-1' }) })
     const channel = privateChannel()
     const summary = '结论：周报已生成，详见文件。'
     const longBody = '结论：周报已生成。' + '详细内容。'.repeat(300)
@@ -267,9 +326,53 @@ describe('chat-first delivery and silent sealing (#58)', () => {
     const approval = approvalTrigger(approvalId)
     storeApprovalIngress(host, approval)
     host.runtime.afterReceive(approval, { action: 'dialogue', reason: 'chat', ticketId: null, needsClarification: false })
+    // Consuming the approval only queues the one durable file intent.
     expect(host.runtime.store.get<RecentTicketSummaryRecord[]>(KV.router.recentTicketSummaries(LOGICAL_PRIVATE))?.[0])
-      .toMatchObject({ ticketId: ticket.id, deliveryState: 'file_sent', filename: sealed.filename })
+      .toMatchObject({ ticketId: ticket.id, deliveryState: 'queued', filename: sealed.filename })
     expect(host.runtime.store.receipts.get(approvalId)?.artifact).toBeDefined()
+    // The trusted file receipt (real file_id) advances it to file_sent.
+    await until(() => host.runtime.store.get<RecentTicketSummaryRecord[]>(KV.router.recentTicketSummaries(LOGICAL_PRIVATE))?.[0]
+      ?.deliveryState === 'file_sent')
+    expect(host.runtime.store.receipts.get(approvalId)?.status).toBe('sent')
+  })
+
+  it('maps a file-mode Outbox unknown receipt to delivery_unknown without resending', async () => {
+    const host = await makeHost(); h = host
+    let sends = 0
+    const { ticket, approvalId } = await prepareFileApproval(host, 'file-unknown', async () => {
+      sends += 1
+      return { status: 'unknown' as const, reason: 'upload timeout' }
+    })
+    const approval = approvalTrigger(approvalId)
+    storeApprovalIngress(host, approval)
+    host.runtime.afterReceive(approval, { action: 'dialogue', reason: 'chat', ticketId: null, needsClarification: false })
+    expect(host.runtime.store.get<RecentTicketSummaryRecord[]>(KV.router.recentTicketSummaries(LOGICAL_PRIVATE))?.[0])
+      .toMatchObject({ ticketId: ticket.id, deliveryState: 'queued' })
+    await until(() => host.runtime.store.get<RecentTicketSummaryRecord[]>(KV.router.recentTicketSummaries(LOGICAL_PRIVATE))?.[0]
+      ?.deliveryState === 'delivery_unknown')
+    await runtimeInternals(host).outbox.sent()
+    expect(sends).toBe(1)
+    expect(host.runtime.store.deliveries.get(approvalId)?.state).toBe('unknown')
+  })
+
+  it('maps a file-mode non-retryable pre-submit refusal to delivery_failed without burning retries', async () => {
+    const host = await makeHost(); h = host
+    let sends = 0
+    const { ticket, approvalId } = await prepareFileApproval(host, 'file-refused', async () => {
+      sends += 1
+      return { status: 'failed' as const, provably_not_submitted: true, retryable: false,
+        code: 'HOST_CAPABILITY_REQUIRED', reason: 'host capability required' }
+    })
+    const approval = approvalTrigger(approvalId)
+    storeApprovalIngress(host, approval)
+    host.runtime.afterReceive(approval, { action: 'dialogue', reason: 'chat', ticketId: null, needsClarification: false })
+    expect(host.runtime.store.get<RecentTicketSummaryRecord[]>(KV.router.recentTicketSummaries(LOGICAL_PRIVATE))?.[0])
+      .toMatchObject({ ticketId: ticket.id, deliveryState: 'queued' })
+    await until(() => host.runtime.store.get<RecentTicketSummaryRecord[]>(KV.router.recentTicketSummaries(LOGICAL_PRIVATE))?.[0]
+      ?.deliveryState === 'delivery_failed')
+    await runtimeInternals(host).outbox.sent()
+    expect(sends).toBe(1)
+    expect(host.runtime.store.deliveries.get(approvalId)?.state).toBe('failed')
   })
 
   it('file mode without QQ file capability uses the gated guidance and never issues an approval', async () => {
@@ -306,8 +409,54 @@ describe('chat-first delivery and silent sealing (#58)', () => {
     expect(traces(host, 'file-approval-group-suppressed').some(entry => entry.ticketId === ticket.id)).toBe(true)
     await until(() => host.deliveries.mock.calls.some(([call]) => call.sessionId.startsWith('role-') && call.text.includes('result_text')
       && call.text.includes('群聊结论：任务已完成。')))
+    // The short result is only queued at submit; it becomes `chat_delivered` via the Outbox receipt, never here.
     expect(host.runtime.store.get<RecentTicketSummaryRecord[]>(KV.router.recentTicketSummaries(LOGICAL_GROUP))?.[0])
-      .toMatchObject({ ticketId: ticket.id, deliveryState: 'chat_delivered' })
+      .toMatchObject({ ticketId: ticket.id, deliveryState: 'queued' })
+  })
+})
+
+describe('Outbox durable receipt drives the recent summary (#103)', () => {
+  it('advances only on sent and maps unknown or non-retryable failed receipts without washing failure to success', async () => {
+    const host = await makeHost(); h = host
+    let mode: 'sent' | 'unknown' | 'failed' = 'sent'
+    registerQqKind(host, { text: async () => mode === 'sent'
+      ? { status: 'sent' as const, message_id: 'TXT-1' }
+      : mode === 'unknown'
+        ? { status: 'unknown' as const, reason: 'echo timeout' }
+        : { status: 'failed' as const, provably_not_submitted: true, retryable: false,
+            code: 'HOST_CAPABILITY_REQUIRED', reason: 'host capability required' } })
+    const internals = runtimeInternals(host)
+    const summaryOf = (ticketId: string) => host.runtime.store
+      .get<RecentTicketSummaryRecord[]>(KV.router.recentTicketSummaries(LOGICAL_PRIVATE))
+      ?.find(record => record.ticketId === ticketId)
+    const queuedTicket = (id: string): Ticket => {
+      const { ticket } = seedTicket(host, { id, channel: privateChannel(), report: { summary: `summary ${id}` } })
+      internals.recordRecentTicketSummary(ticket, privateChannel(), 'queued', { summary: `summary ${id}` })
+      return ticket
+    }
+    const sendFor = async (intentId: string, ticket: Ticket, outcome: 'sent' | 'unknown' | 'failed'): Promise<void> => {
+      mode = outcome
+      internals.outbox.send({ id: intentId, channel: privateChannel(), text: '结果正文', kind: 'notice', ticketId: ticket.id,
+        execution: { ticketId: ticket.id, assignmentId: ticket.assignments[0]!.id, ownerEpoch: 1 } })
+      await internals.outbox.sent()
+    }
+
+    const sent = queuedTicket('settle-sent')
+    await sendFor('intent-settle-sent', sent, 'sent')
+    expect(summaryOf(sent.id)?.deliveryState).toBe('chat_delivered')
+
+    const unknown = queuedTicket('settle-unknown')
+    await sendFor('intent-settle-unknown', unknown, 'unknown')
+    expect(summaryOf(unknown.id)?.deliveryState).toBe('delivery_unknown')
+
+    const failed = queuedTicket('settle-failed')
+    await sendFor('intent-settle-failed', failed, 'failed')
+    expect(summaryOf(failed.id)?.deliveryState).toBe('delivery_failed')
+    // A successful text receipt never washes an already-failed summary into success.
+    const locked = queuedTicket('settle-failed-locked')
+    internals.recordRecentTicketSummary(locked, privateChannel(), 'delivery_failed', { summary: 'summary settle-failed-locked' })
+    await sendFor('intent-settle-locked', locked, 'sent')
+    expect(summaryOf(locked.id)?.deliveryState).toBe('delivery_failed')
   })
 })
 
