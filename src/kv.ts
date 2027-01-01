@@ -101,6 +101,71 @@ export interface RecentTicketSummaryRecord {
   summary: string
 }
 
+/** D2 (#102): one received QQ event whose dispatch to a role has not yet completed. */
+export type DispatchIntentState = 'pending' | 'queued' | 'delivered' | 'expired' | 'dead_letter'
+export type DispatchIntentRole = 'brain' | 'dialogue' | 'none'
+/** D2 (#102): the recoverable Dialogue dispatch details once the Router (or a Brain handoff) hands a trigger to Dialogue. */
+export interface DispatchIntentDialogue {
+  readonly logicalSessionId: string
+  readonly clarification: boolean
+  readonly bypass: boolean
+  readonly handoff?: Record<string, unknown>
+}
+/**
+ * D2 (#102): durable dispatch intent written in the receive transaction. It is the crash-window truth for a received
+ * event that has not yet reached its target role; `state` advances pending -> queued -> delivered (or expired/dead_letter).
+ */
+export interface DispatchIntentRecord {
+  readonly schema_version: 1
+  readonly eventKey: string
+  readonly triggerId: string
+  readonly role: DispatchIntentRole
+  readonly action: string
+  readonly reason: string
+  readonly ticketId: string | null
+  readonly needsClarification: boolean
+  readonly logicalSessionId: string | null
+  readonly routeGeneration: number
+  readonly createdAtMs: number
+  state: DispatchIntentState
+  updatedAtMs?: number
+  detail?: string
+  dialogue?: DispatchIntentDialogue
+}
+
+/** D2 (#104): one queue-refused dispatch awaiting bounded exponential backoff. */
+export type QueueRetryKind = 'brain-trigger' | 'brain-callback' | 'dialogue-chat' | 'dialogue-notice'
+export interface QueueRetryRecord {
+  readonly schema_version: 1
+  readonly id: string
+  readonly kind: QueueRetryKind
+  readonly role: 'brain' | 'dialogue'
+  readonly logicalSessionId: string
+  readonly lane?: string
+  readonly payloadId: string
+  readonly payload?: Record<string, unknown>
+  readonly attempts: number
+  readonly maxAttempts: number
+  readonly createdAtMs: number
+  readonly firstFailedAtMs: number
+  readonly nextRetryAtMs: number
+  readonly expiresAtMs?: number
+  readonly lastError?: string
+}
+
+/** D2 (#104): one queue-retry record that exhausted its bounded attempts; retained for an auditable trace. */
+export interface DeadLetterRecord {
+  readonly schema_version: 1
+  readonly id: string
+  readonly kind: QueueRetryKind
+  readonly payloadId: string
+  readonly logicalSessionId?: string
+  readonly attempts: number
+  readonly reason: string
+  readonly payload?: Record<string, unknown>
+  readonly at: string
+}
+
 /** Key of a KV record whose value has type `V`; a plain string represents an untyped key. */
 export type Key<V> = string & { readonly __value?: V }
 /** Family of KV records sharing a prefix: callable to build a key from its name parts, and exposing `prefix` for listing. */
@@ -194,6 +259,12 @@ export const KV = {
     policyFence: family<{ at: string }, [logical: string]>('router-policy-fence:'),
     /** Bounded Dialogue replies awaiting append-only projection into the matching Brain logical session. */
     brainReplies: family<BrainReplyProjectionRow, [logical: string]>('router-brain-replies:'),
+    /** D2 (#102): received-but-not-yet-dispatched intent, written in the channel receive transaction. */
+    dispatchIntent: family<DispatchIntentRecord, [eventKey: string]>('router-dispatch-intent:'),
+    /** D2 (#104): queue-refused dispatches awaiting bounded backoff. */
+    retryQueue: family<QueueRetryRecord, [id: string]>('router-retry-queue:'),
+    /** D2 (#104): exhausted retry records retained as durable dead letters. */
+    deadLetter: family<DeadLetterRecord, [id: string]>('router-dead-letter:'),
     /** Event-level dedupe for one Worker-callback Brain wake (report revision or endedAt). */
     brainWake: family<{ readonly schema_version: 1; readonly at: string; readonly kind: 'report' | 'ended' }, [eventId: string]>('myfish:brain:wake:'),
     /** Event-level dedupe shared by a real progress notice and its fixed fallback. */
