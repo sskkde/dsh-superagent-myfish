@@ -7,6 +7,7 @@ import { join } from 'node:path'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { KV, type PendingTriggerRecord } from '../src/kv.ts'
 import type { ChannelRef, Trigger } from '../src/core/index.ts'
+import { SettingsSchema } from '../src/policy.ts'
 import { RoleQueues } from '../src/router/role-queues.ts'
 import { feishu, startRuntime, type Host } from './fixtures/host.ts'
 
@@ -42,6 +43,15 @@ const roleCore = (input: { role: 'brain' | 'dialogue'; audience: 'group' | 'priv
 const setRoleCore = (current: Host): void => {
   current.runtime.setCoreSource(() => ({ revision: 'stub-core', snapshot: roleCore,
     management: { parse: () => ({ ok: false as const, code: 'NOT_A_COMMAND' }), execute: async () => ({ ok: false as const, code: 'NOT_A_COMMAND' }) } }))
+}
+/**
+ * The QQ Source's own member list, as the channel policy stores it in the same Settings. Without it the Engine's Eval
+ * auto-ignores the unlisted owner's addressed message before the Router can hand it to Brain, so no pending trigger is kept.
+ */
+function allowQqOwner(current: Host): void {
+  const settings = current.runtime.store.settings()
+  current.runtime.store.saveSettings(SettingsSchema.parse({ ...settings,
+    policy: { ...settings.policy, sources: { ...settings.policy.sources, qq: { allowed: [{ id: OWNER, name: 'Owner' }] } } } }))
 }
 
 const until = async (predicate: () => boolean): Promise<void> => {
@@ -432,6 +442,7 @@ describe('#101 Brain callback and user trigger queue isolation', () => {
   it('runs a callback and two queued user triggers exactly once after the callback was enqueued first', async () => {
     host = await startRuntime(undefined, { local: true })
     setRoleCore(host)
+    allowQqOwner(host)
     const seeded = seedRunningTicket(host, 'isolated-callback', { group: true })
     const first = triggerOf('qq-msg-isolated-1', { group: true })
     const second = triggerOf('qq-msg-isolated-2', { group: true })
@@ -473,6 +484,7 @@ describe('#101 Brain callback and user trigger queue isolation', () => {
     host = await startRuntime(undefined, { local: true })
     setRoleCore(host)
     const current = host
+    allowQqOwner(current)
     const seeded = seedRunningTicket(current, 'throwing-callback', { group: true })
     const first = triggerOf('qq-msg-throwing-1', { group: true })
     const second = triggerOf('qq-msg-throwing-2', { group: true })
@@ -491,7 +503,8 @@ describe('#101 Brain callback and user trigger queue isolation', () => {
     sendBrainTrigger(current, first)
     sendBrainTrigger(current, second)
 
-    await until(() => traces(current, 'turn-failure').some(entry => entry.key === `brain:group:${GROUP}`
+    // The serial tail is keyed by role + logical session (`brain:` + `brain:group:<thread>`).
+    await until(() => traces(current, 'turn-failure').some(entry => entry.key === `brain:brain:group:${GROUP}`
       && String(entry.error).includes('injected callback failure')))
     const decision = await brainPromptFor(current, first.id)
     expect(decision.prompt).toContain(second.id)
@@ -506,6 +519,7 @@ describe('#101 Brain callback and user trigger queue isolation', () => {
     host = await startRuntime(undefined, { local: true, keep: true })
     setRoleCore(host)
     const current = host
+    allowQqOwner(current)
     const seeded = seedRunningTicket(current, 'restart-callback', { group: true })
     const first = triggerOf('qq-msg-restart-1', { group: true })
     const second = triggerOf('qq-msg-restart-2', { group: true })
@@ -533,6 +547,7 @@ describe('#101 Brain callback and user trigger queue isolation', () => {
     await current.stop()
     host = await startRuntime(undefined, { directory, keep: true, local: true })
     setRoleCore(host)
+    allowQqOwner(host)
     await until(() => host!.deliveries.mock.calls.some(([call]) => call.sessionId.startsWith('role-')
       && call.text.includes('Only decide listed trigger cards')
       && call.text.includes(first.id) && call.text.includes(second.id)))
