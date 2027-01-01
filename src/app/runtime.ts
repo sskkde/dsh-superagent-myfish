@@ -66,7 +66,9 @@ import { DshExecutor, sourceTrigger, ticketOfSession, triggerMessage, workerSess
 import { ticketCard } from './cards.ts'
 import { MasterAssessor } from './assessment.ts'
 import { adjustBrainDecision, classifyWorkerFailure, environmentReportText, ENVIRONMENT_QUEUE_TEXT, isShortTaskResult, resolveReportDeliveryText, shouldDeliverReportAsText } from './intent.ts'
-import { KV, type BrainReplyProjectionEntry, type BrainReplyProjectionRow, type PendingTriggerRecord, type RecentTicketSummaryRecord, type ToolApprovalRequestRecord } from '../kv.ts'
+import { KV, type BrainReplyProjectionEntry, type BrainReplyProjectionRow, type DeadLetterRecord, type DispatchIntentDialogue,
+    type DispatchIntentRecord, type DispatchIntentState, type PendingTriggerRecord, type QueueRetryKind, type QueueRetryRecord,
+    type Key, type RecentTicketSummaryRecord, type ToolApprovalRequestRecord } from '../kv.ts'
 import {
     advanceOnboarding, advanceToCollectingOnBind, beginOnboarding, buildOnboardingSkippedReply, detectProfileEditIntent, extractProfileFields,
     isOwnerPrivateActor, isSkipReply, isWorkInstruction, postBindOpeningMessage, resolvePendingProfileEdit, resumeOnboarding,
@@ -155,6 +157,12 @@ const ROLE_MAX_ELAPSED_MS = 120_000
 const ROLE_TURN_IDLE_TIMEOUT_MS = 120_000
 const BRAIN_PENDING_MAX_RETRIES = 3
 const BRAIN_RETRY_BASE_MS = 1_000
+/** D2 (#102): ordinary Dialogue chat is only recovered inside this post-receive window; older intents expire. */
+const DIALOGUE_DISPATCH_WINDOW_MS = 5 * 60_000
+/** D2 (#104): bounded exponential backoff for queue-refused dispatches before they become durable dead letters. */
+const QUEUE_RETRY_MAX_ATTEMPTS = 5
+const QUEUE_RETRY_BASE_MS = 1_000
+const QUEUE_RETRY_MAX_DELAY_MS = 30_000
 /** #101 D1: ordinary user trigger decisions and Worker/result callbacks use independent Brain queue lanes. */
 const BRAIN_TRIGGER_LANE = 'trigger'
 const BRAIN_CALLBACK_LANE = 'callback'
@@ -1377,6 +1385,8 @@ export class Runtime extends Service implements SourceHost {
      */
     private readonly queuedBrainTriggers = new Set<string>()
     private readonly pendingRetryTimers = new Map<string, NodeJS.Timeout>()
+    /** D2 (#104): one wake-up timer per durable queue-retry record. */
+    private readonly queueRetryTimers = new Map<string, NodeJS.Timeout>()
     /** Per-agent-session fingerprints for incremental Router context blocks (projects, context, future capability bundles). */
     private readonly injectedRoleContext = new Map<string, Map<string, string>>()
     /** The conversation AdmissionScope each logical role session belongs to, for the per-call guard. */
@@ -3274,6 +3284,9 @@ export class Runtime extends Service implements SourceHost {
         this.reconcileStaleFailedLocalTickets()
         this.executor.resume()
         this.recoverPendingBrain()
+        // D2 (#102/#104): recover dispatched-but-unfinished intents and queue-refused retries before background passes.
+        this.recoverDispatchIntents()
+        this.recoverQueueRetries()
         this.passes.start()
         this.startEnvironmentWatcher()
         this.effects.start()
@@ -5305,11 +5318,6 @@ export class Runtime extends Service implements SourceHost {
         if (channel === undefined || channel.address.kind !== 'private') return
         const logical = `dialogue:private:${channel.thread}`
         const receiptId = key('artifact-deliver', ticket.id, info.manifestId, String(info.manifestRevision))
-        const queued = this.immediateQueues.enqueue('dialogue', logical, { id: receiptId, at: Date.now() })
-        if (!queued.accepted) {
-            this.traceRouter('artifact-deliver-confirmation-queue-refused', { logical, ticketId: ticket.id, code: queued.code ?? 'unknown' })
-            return
-        }
         const safeFilename = sanitizeResultDeliveryText(info.filename, 120, { audience: 'private' })
         const payload = { kind: 'artifact_delivery_confirmation', ticket_id: ticket.id, file: safeFilename }
         const prompt = 'Express this file-delivery confirmation as one short natural sentence in the language of the original message. '
@@ -5320,11 +5328,10 @@ export class Runtime extends Service implements SourceHost {
             trigger: job.trigger, logicalSessionId: logical, scope: job.scope, audience: 'private',
             generation: this.sessionGeneration(logical), prompt, receiptId, kind: 'notice', channel, fallbackText,
         }
-        this.roleScopes.set(logical, job.scope)
-        this.schedule(`dialogue:${logical}`, async () => {
-            const batch = this.immediateQueues.next('dialogue', logical)
-            try { await this.dialogueTurn(dialogueJob) } finally { if (batch !== undefined) this.immediateQueues.complete('dialogue', logical, batch.batchId) }
+        const registered = this.enqueueImmediateDialogueJob(dialogueJob, {
+            kind: 'dialogue-notice', refusedTrace: 'artifact-deliver-confirmation-queue-refused',
         })
+        if (!registered) return
         this.traceRouter('artifact-deliver-confirmation', { logicalSessionId: logical, ticketId: ticket.id })
     }
     /**
@@ -5788,11 +5795,6 @@ export class Runtime extends Service implements SourceHost {
         if (channel === undefined || channel.address.kind !== 'private') return
         const logical = `dialogue:private:${channel.thread}`
         const receiptId = `workspace-trash:${proposal.proposalId}`
-        const queued = this.immediateQueues.enqueue('dialogue', logical, { id: receiptId, at: Date.now() })
-        if (!queued.accepted) {
-            this.traceRouter('workspace-trash-notice-queue-refused', { logical, code: queued.code ?? 'unknown' })
-            return
-        }
         const payload = { title: proposal.title, summary: proposal.summary, expires_at: proposal.expiresAt }
         const prompt = 'Express this workspace deletion proposal as one short natural sentence in the language of the original message. '
             + 'Restate the Chinese title and the most recent progress, say it will be moved to the recoverable recycle bin after confirmation, '
@@ -5803,11 +5805,10 @@ export class Runtime extends Service implements SourceHost {
             trigger: job.trigger, logicalSessionId: logical, scope: job.scope, audience: 'private',
             generation: this.sessionGeneration(logical), prompt, receiptId, kind: 'notice', channel, fallbackText,
         }
-        this.roleScopes.set(logical, job.scope)
-        this.schedule(`dialogue:${logical}`, async () => {
-            const batch = this.immediateQueues.next('dialogue', logical)
-            try { await this.dialogueTurn(dialogueJob) } finally { if (batch !== undefined) this.immediateQueues.complete('dialogue', logical, batch.batchId) }
+        const registered = this.enqueueImmediateDialogueJob(dialogueJob, {
+            kind: 'dialogue-notice', refusedTrace: 'workspace-trash-notice-queue-refused',
         })
+        if (!registered) return
         this.traceRouter('workspace-trash-proposed', { logicalSessionId: job.logicalSessionId, slug: proposal.slug, proposalId: proposal.proposalId })
     }
     /** Minimal local-project facts exposed to the Brain: names only, never an absolute directory. */
@@ -5985,13 +5986,14 @@ export class Runtime extends Service implements SourceHost {
             const approval = trigger.meta?.approval
             if (approval !== null && typeof approval === 'object' && typeof (approval as { id?: unknown }).id === 'string') {
                 this.handleApproval(trigger, approval as { id: string; decision?: unknown })
+                this.updateDispatchIntent(trigger.id, 'delivered')
                 return
             }
             if (decision.action === 'dialogue') this.enqueueDialogue(trigger, decision.needsClarification)
             else if (decision.action === 'brain') {
                 if (this.jevMode() === 'bypass') this.dispatchBrainWithJevBypass(trigger, decision)
                 else this.enqueueBrain(trigger, true)
-            }
+            } else this.updateDispatchIntent(trigger.id, 'delivered')
         } catch (error) {
             // The receive transaction has already committed: a dispatch failure here must stay explainable durably. The
             // channel's transaction catch used to swallow exactly this error after the commit — the R4 real run's invisible
@@ -6382,6 +6384,309 @@ export class Runtime extends Service implements SourceHost {
             }
         }
     }
+    private queueRetryId(kind: QueueRetryKind, payloadId: string): string {
+        return `${kind}:${payloadId}`
+    }
+    /** D2 (#102): advance one durable dispatch intent without ever downgrading a terminal state. */
+    private updateDispatchIntent(triggerId: string, state: DispatchIntentState,
+        patch: { detail?: string; dialogue?: DispatchIntentDialogue; clearDialogue?: boolean } = {}): void {
+        try {
+            const key = KV.router.dispatchIntent(triggerId)
+            const current = this.store.get(key)
+            if (current === undefined) return
+            if (current.state === 'delivered' || current.state === 'expired' || current.state === 'dead_letter') return
+            const next: DispatchIntentRecord = {
+                ...current, state, updatedAtMs: Date.now(),
+                ...(patch.detail === undefined ? {} : { detail: patch.detail }),
+            }
+            if (patch.dialogue !== undefined) next.dialogue = patch.dialogue
+            if (patch.clearDialogue === true) delete next.dialogue
+            this.store.set(key, next)
+        } catch { /* a dispatch-state write failure must never affect routing */ }
+    }
+    /** D2 (#102): a Brain trigger is delivered unless it is still handed off to Dialogue. */
+    private markBrainDispatchDelivered(triggerIds: readonly string[]): void {
+        for (const triggerId of triggerIds) {
+            const intent = this.store.get(KV.router.dispatchIntent(triggerId))
+            if (intent === undefined) continue
+            this.clearQueueRetry('brain-trigger', triggerId)
+            if (intent.dialogue !== undefined) continue
+            this.updateDispatchIntent(triggerId, 'delivered')
+        }
+    }
+    /** D2 (#102): one complete Dialogue chat batch settles every trigger it consumed. */
+    private markDialogueDispatchDelivered(triggerIds: readonly string[]): void {
+        for (const triggerId of triggerIds) {
+            const intent = this.store.get(KV.router.dispatchIntent(triggerId))
+            if (intent === undefined) continue
+            this.clearQueueRetry('dialogue-chat', triggerId)
+            this.updateDispatchIntent(triggerId, 'delivered', { clearDialogue: true })
+        }
+    }
+    /** D2 (#102): a crash after the Outbox receipt exists must not replay an already-answered chat turn. */
+    private dialogueDispatchReachedOutbox(triggerId: string): boolean {
+        const receiptId = `dialogue:${triggerId}`
+        return this.store.receipts.get(receiptId) !== undefined
+            || this.store.receipts.get(dialogueBubbleReceiptId(receiptId, 0)) !== undefined
+    }
+    private clearQueueRetry(kind: QueueRetryKind, payloadId: string): void {
+        const id = this.queueRetryId(kind, payloadId)
+        this.clearQueueRetryTimer(id)
+        if (this.store.get(KV.router.retryQueue(id)) !== undefined) this.store.delete(KV.router.retryQueue(id))
+    }
+    private clearQueueRetryTimer(id: string): void {
+        const timer = this.queueRetryTimers?.get(id)
+        if (timer !== undefined) { clearTimeout(timer); this.queueRetryTimers?.delete(id) }
+    }
+    private scheduleQueueRetry(id: string, retryAtMs: number): void {
+        this.clearQueueRetryTimer(id)
+        const timer = setTimeout(() => {
+            this.queueRetryTimers.delete(id)
+            if (!this.closing()) this.processQueueRetry(id)
+        }, Math.max(0, retryAtMs - Date.now()))
+        timer.unref?.()
+        this.queueRetryTimers?.set(id, timer)
+    }
+    /**
+     * D2 (#104): persist one queue-refused dispatch and schedule bounded exponential backoff. Re-deferring an already
+     * stored record without `retrying` is idempotent (a duplicate event never burns an attempt); a retry attempt that
+     * is refused again increments the attempt and eventually becomes a durable dead letter with a router trace.
+     */
+    private deferQueueRetry(input: {
+        kind: QueueRetryKind
+        role: 'brain' | 'dialogue'
+        logicalSessionId: string
+        lane?: string
+        payloadId: string
+        payload?: Record<string, unknown>
+        maxAttempts?: number
+        createdAtMs?: number
+        expiresAtMs?: number
+        lastError?: string
+    }, retrying: boolean): 'retry' | 'dead_letter' {
+        const id = this.queueRetryId(input.kind, input.payloadId)
+        const now = Date.now()
+        const existing = this.store.get(KV.router.retryQueue(id))
+        const maxAttempts = existing?.maxAttempts ?? input.maxAttempts ?? QUEUE_RETRY_MAX_ATTEMPTS
+        const attempts = existing === undefined ? 1 : retrying ? existing.attempts + 1 : existing.attempts
+        if (attempts > maxAttempts) {
+            const dead: DeadLetterRecord = {
+                schema_version: 1, id, kind: input.kind, payloadId: input.payloadId,
+                logicalSessionId: input.logicalSessionId, attempts, reason: 'QUEUE_RETRY_EXHAUSTED',
+                ...(existing?.payload === undefined && input.payload === undefined ? {} : { payload: existing?.payload ?? input.payload }),
+                at: new Date(now).toISOString(),
+            }
+            this.clearQueueRetryTimer(id)
+            this.store.delete(KV.router.retryQueue(id))
+            this.store.set(KV.router.deadLetter(id), dead)
+            this.traceRouter('queue-dead-letter', {
+                retryId: id, kind: input.kind, payloadId: input.payloadId,
+                logicalSessionId: input.logicalSessionId, attempts, reason: dead.reason,
+            })
+            return 'dead_letter'
+        }
+        const createdAtMs = existing?.createdAtMs ?? input.createdAtMs ?? now
+        const expiresAtMs = existing?.expiresAtMs ?? input.expiresAtMs
+        const delay = Math.min(QUEUE_RETRY_MAX_DELAY_MS, QUEUE_RETRY_BASE_MS * 2 ** Math.max(0, attempts - 1))
+        const nextRetryAtMs = existing !== undefined && !retrying ? existing.nextRetryAtMs : now + delay
+        const record: QueueRetryRecord = {
+            schema_version: 1, id, kind: input.kind, role: input.role, logicalSessionId: input.logicalSessionId,
+            ...((existing?.lane ?? input.lane) === undefined ? {} : { lane: existing?.lane ?? input.lane }),
+            payloadId: input.payloadId,
+            ...(existing?.payload === undefined && input.payload === undefined ? {} : { payload: existing?.payload ?? input.payload }),
+            attempts, maxAttempts, createdAtMs, firstFailedAtMs: existing?.firstFailedAtMs ?? now, nextRetryAtMs,
+            ...(expiresAtMs === undefined ? {} : { expiresAtMs }),
+            ...((existing?.lastError ?? input.lastError) === undefined ? {} : { lastError: existing?.lastError ?? input.lastError }),
+        }
+        this.store.set(KV.router.retryQueue(id), record)
+        this.scheduleQueueRetry(id, nextRetryAtMs)
+        this.traceRouter('queue-retry-scheduled', {
+            retryId: id, kind: input.kind, role: input.role, payloadId: input.payloadId,
+            logicalSessionId: input.logicalSessionId, attempts, maxAttempts, nextRetryAtMs,
+        })
+        return 'retry'
+    }
+    private deadLetterQueueRetry(record: QueueRetryRecord, reason: string): void {
+        this.clearQueueRetryTimer(record.id)
+        this.store.delete(KV.router.retryQueue(record.id))
+        const dead: DeadLetterRecord = {
+            schema_version: 1, id: record.id, kind: record.kind, payloadId: record.payloadId,
+            logicalSessionId: record.logicalSessionId, attempts: record.attempts, reason,
+            ...(record.payload === undefined ? {} : { payload: record.payload }),
+            at: new Date().toISOString(),
+        }
+        this.store.set(KV.router.deadLetter(record.id), dead)
+        this.traceRouter('queue-dead-letter', {
+            retryId: record.id, kind: record.kind, payloadId: record.payloadId,
+            logicalSessionId: record.logicalSessionId, attempts: record.attempts, reason,
+        })
+    }
+    private expireDialogueDispatch(record: QueueRetryRecord): void {
+        this.clearQueueRetry('dialogue-chat', record.payloadId)
+        this.updateDispatchIntent(record.payloadId, 'expired', { detail: 'DIALOGUE_DISPATCH_WINDOW_EXPIRED' })
+        this.traceRouter('dialogue-dispatch-expired', {
+            triggerId: record.payloadId, logicalSessionId: record.logicalSessionId,
+            ageMs: Date.now() - record.createdAtMs, windowMs: DIALOGUE_DISPATCH_WINDOW_MS,
+        })
+    }
+    private processQueueRetry(id: string): void {
+        const record = this.store.get(KV.router.retryQueue(id))
+        if (record === undefined) return
+        if (record.kind === 'dialogue-chat' && record.expiresAtMs !== undefined && Date.now() >= record.expiresAtMs) {
+            this.expireDialogueDispatch(record)
+            return
+        }
+        try {
+            if (record.kind === 'brain-trigger') {
+                if (this.isSettledDecision(record.payloadId)) {
+                    this.clearQueueRetry('brain-trigger', record.payloadId)
+                    this.updateDispatchIntent(record.payloadId, 'delivered')
+                    return
+                }
+                this.enqueuePendingBrain(record.logicalSessionId, record.payloadId)
+                return
+            }
+            if (record.kind === 'brain-callback') {
+                const payload = record.payload ?? {}
+                const callback = payload.callback as unknown as BrainCallback | undefined
+                const originTriggerId = typeof payload.originTriggerId === 'string' ? payload.originTriggerId : ''
+                const origin = originTriggerId === '' ? undefined : this.store.triggers.get(originTriggerId)
+                if (callback === undefined || origin === undefined) {
+                    this.deadLetterQueueRetry(record, 'BRAIN_CALLBACK_PAYLOAD_MISSING')
+                    return
+                }
+                const wake = payload.wake as { key: Key<unknown>; value: unknown } | undefined
+                this.enqueueBrainCallback(callback, origin, {
+                    retryRecordId: record.id,
+                    ...(wake === undefined ? {} : { wake }),
+                    ...(callback.resultDeliveryText === undefined
+                        ? callback.gatedFile === true ? { trace: { gated: true } } : {}
+                        : { trace: { result: true } }),
+                })
+                return
+            }
+            if (record.kind === 'dialogue-chat') {
+                const trigger = this.store.triggers.get(record.payloadId)
+                if (trigger === undefined) {
+                    this.deadLetterQueueRetry(record, 'TRIGGER_MISSING')
+                    this.updateDispatchIntent(record.payloadId, 'dead_letter', { detail: 'DIALOGUE_TRIGGER_MISSING' })
+                    return
+                }
+                const payload = record.payload ?? {}
+                const handoff = payload.handoff as unknown as DialogueHandoff | undefined
+                this.enqueueDialogue(trigger, payload.clarification === true, handoff, payload.bypass === true, record.id)
+                return
+            }
+            if (record.kind === 'dialogue-notice') {
+                const job = (record.payload ?? {}).job as unknown as DialogueJob | undefined
+                if (job === undefined) {
+                    this.deadLetterQueueRetry(record, 'DIALOGUE_NOTICE_PAYLOAD_MISSING')
+                    return
+                }
+                this.enqueueImmediateDialogueJob(job, { kind: 'dialogue-notice', retryRecordId: record.id })
+            }
+        } catch (error) {
+            this.traceRouter('queue-retry-failed', {
+                retryId: record.id, kind: record.kind, payloadId: record.payloadId, error: taskErrorCode(error),
+            })
+            const deferred = this.deferQueueRetry({
+                kind: record.kind, role: record.role, logicalSessionId: record.logicalSessionId,
+                ...(record.lane === undefined ? {} : { lane: record.lane }), payloadId: record.payloadId,
+                ...(record.payload === undefined ? {} : { payload: record.payload }),
+                maxAttempts: record.maxAttempts, createdAtMs: record.createdAtMs,
+                ...(record.expiresAtMs === undefined ? {} : { expiresAtMs: record.expiresAtMs }),
+                lastError: taskErrorCode(error),
+            }, true)
+            if (deferred === 'dead_letter' && record.kind === 'brain-trigger') {
+                this.removePendingTrigger(record.logicalSessionId, record.payloadId)
+                this.updateDispatchIntent(record.payloadId, 'dead_letter', { detail: 'BRAIN_QUEUE_RETRY_EXHAUSTED' })
+            }
+        }
+    }
+    /** D2 (#104): re-arm every durable queue retry at startup (and expire an already-overdue Dialogue chat). */
+    private recoverQueueRetries(): void {
+        for (const key of this.store.keys(KV.router.retryQueue.prefix)) {
+            const id = key.slice(KV.router.retryQueue.prefix.length)
+            if (id === '') continue
+            try {
+                const record = this.store.get(KV.router.retryQueue(id))
+                if (record === undefined) continue
+                if (record.kind === 'dialogue-chat' && record.expiresAtMs !== undefined && Date.now() >= record.expiresAtMs) {
+                    this.expireDialogueDispatch(record)
+                    continue
+                }
+                this.scheduleQueueRetry(id, record.nextRetryAtMs)
+            } catch (error) {
+                this.traceRouter('queue-retry-recovery-failed', { retryId: id, error: taskErrorCode(error) })
+            }
+        }
+    }
+    /** D2 (#102): re-drive received-but-unfinished dispatch intents after a restart without re-ingesting the event. */
+    private recoverDispatchIntents(): void {
+        for (const key of this.store.keys(KV.router.dispatchIntent.prefix)) {
+            try {
+                const intent = this.store.get(KV.router.dispatchIntent(key.slice(KV.router.dispatchIntent.prefix.length)))
+                if (intent === undefined || typeof intent.triggerId !== 'string') continue
+                if (intent.state === 'delivered' || intent.state === 'expired' || intent.state === 'dead_letter') continue
+                const trigger = this.store.triggers.get(intent.triggerId)
+                if (trigger === undefined) {
+                    this.updateDispatchIntent(intent.triggerId, 'dead_letter', { detail: 'DISPATCH_TRIGGER_MISSING' })
+                    this.traceRouter('dispatch-intent-dead-letter', { triggerId: intent.triggerId, reason: 'TRIGGER_MISSING' })
+                    continue
+                }
+                const dialogue = intent.dialogue
+                if (dialogue !== undefined) {
+                    if (this.dialogueDispatchReachedOutbox(intent.triggerId)) {
+                        this.markDialogueDispatchDelivered([intent.triggerId])
+                        continue
+                    }
+                    if (intent.action === 'dialogue' && Date.now() - intent.createdAtMs >= DIALOGUE_DISPATCH_WINDOW_MS) {
+                        this.clearQueueRetry('dialogue-chat', intent.triggerId)
+                        this.updateDispatchIntent(intent.triggerId, 'expired', { detail: 'DIALOGUE_DISPATCH_WINDOW_EXPIRED' })
+                        this.traceRouter('dialogue-dispatch-expired', {
+                            triggerId: intent.triggerId, logicalSessionId: dialogue.logicalSessionId,
+                            ageMs: Date.now() - intent.createdAtMs, windowMs: DIALOGUE_DISPATCH_WINDOW_MS,
+                        })
+                        continue
+                    }
+                    const handoff = dialogue.handoff as unknown as DialogueHandoff | undefined
+                    if (!this.enqueueDialogue(trigger, dialogue.clarification, handoff, dialogue.bypass) && dialogue.bypass) {
+                        this.enqueueBrain(trigger)
+                    }
+                    continue
+                }
+                if (intent.role === 'dialogue') {
+                    if (this.dialogueDispatchReachedOutbox(intent.triggerId)) {
+                        this.markDialogueDispatchDelivered([intent.triggerId])
+                        continue
+                    }
+                    if (Date.now() - intent.createdAtMs >= DIALOGUE_DISPATCH_WINDOW_MS) {
+                        this.clearQueueRetry('dialogue-chat', intent.triggerId)
+                        this.updateDispatchIntent(intent.triggerId, 'expired', { detail: 'DIALOGUE_DISPATCH_WINDOW_EXPIRED' })
+                        this.traceRouter('dialogue-dispatch-expired', {
+                            triggerId: intent.triggerId, logicalSessionId: intent.logicalSessionId,
+                            ageMs: Date.now() - intent.createdAtMs, windowMs: DIALOGUE_DISPATCH_WINDOW_MS,
+                        })
+                        continue
+                    }
+                    this.enqueueDialogue(trigger, intent.needsClarification)
+                    continue
+                }
+                if (intent.role === 'brain') {
+                    if (this.isSettledDecision(intent.triggerId)) {
+                        this.clearQueueRetry('brain-trigger', intent.triggerId)
+                        this.updateDispatchIntent(intent.triggerId, 'delivered')
+                        continue
+                    }
+                    this.enqueueBrain(trigger)
+                    continue
+                }
+                this.updateDispatchIntent(intent.triggerId, 'delivered')
+            } catch (error) {
+                this.traceRouter('dispatch-intent-recovery-failed', { key, error: taskErrorCode(error) })
+            }
+        }
+    }
     /**
      * #78 T03 (D3): before #47 D5, a local delegated Worker that reported `failed` could leave its ticket open forever
      * (`person/failed` waiting state) and occupy later private-conversation routing. In local deployment mode only, end
@@ -6415,7 +6720,7 @@ export class Runtime extends Service implements SourceHost {
         timer.unref?.()
         this.pendingRetryTimers.set(logicalSessionId, timer)
     }
-    private enqueuePendingBrain(logicalSessionId: string): void {
+    private enqueuePendingBrain(logicalSessionId: string, retryingTriggerId?: string): void {
         if (this.closing()) return
         const records = this.pruneSettledPendingTriggers(logicalSessionId)
         const now = Date.now()
@@ -6432,8 +6737,23 @@ export class Runtime extends Service implements SourceHost {
             const queued = this.immediateQueues.enqueue('brain', logicalSessionId, { id: trigger.id, at: Date.parse(record.at) || Date.now() }, BRAIN_TRIGGER_LANE)
             if (!queued.accepted) {
                 this.traceRouter('brain-queue-refused', { logical: logicalSessionId, triggerId: trigger.id, code: queued.code ?? 'unknown' })
+                const deferred = this.deferQueueRetry({
+                    kind: 'brain-trigger', role: 'brain', logicalSessionId, lane: BRAIN_TRIGGER_LANE, payloadId: trigger.id,
+                    payload: { triggerId: trigger.id }, maxAttempts: QUEUE_RETRY_MAX_ATTEMPTS, createdAtMs: Date.now(),
+                }, retryingTriggerId === trigger.id)
+                if (deferred === 'dead_letter') {
+                    // D2 (#104): a permanently refused Brain trigger is removed from the pending ledger so a restart
+                    // cannot revive it; the durable dead letter is the auditable stop.
+                    this.removePendingTrigger(logicalSessionId, trigger.id)
+                    this.updateDispatchIntent(trigger.id, 'dead_letter', { detail: 'BRAIN_QUEUE_RETRY_EXHAUSTED' })
+                    this.traceRouter('brain-queue-dead-letter', { logical: logicalSessionId, triggerId: trigger.id })
+                } else {
+                    this.updateDispatchIntent(trigger.id, 'queued')
+                }
                 continue
             }
+            this.clearQueueRetry('brain-trigger', trigger.id)
+            this.updateDispatchIntent(trigger.id, 'queued')
             this.queuedBrainTriggers.add(trigger.id)
             base ??= this.makeBrainJob(trigger, logicalSessionId)
             this.roleScopes.set(logicalSessionId, base.scope)
@@ -6444,8 +6764,9 @@ export class Runtime extends Service implements SourceHost {
             const batch = this.immediateQueues.next('brain', logicalSessionId, BRAIN_TRIGGER_LANE)
             if (batch === undefined) return
             const job = this.batchBrainJob(base!, batch.items.map(item => item.id))
+            let decided = false
             try {
-                if (job !== undefined) await this.brainTurn(job)
+                if (job !== undefined) { await this.brainTurn(job); decided = true }
             } catch (error) {
                 if (job !== undefined) await this.retryPendingBrainJob(job, error)
                 this.ctx.logger.warn('dsh-superagent: Brain batch failed for %s: %s', logicalSessionId, String(error))
@@ -6455,6 +6776,7 @@ export class Runtime extends Service implements SourceHost {
                 // released for retry; releasing at dequeue let a rescan enqueue the same trigger a second time.
                 for (const item of batch.items) this.queuedBrainTriggers.delete(item.id)
             }
+            if (decided && job !== undefined) this.markBrainDispatchDelivered(job.triggers.map(trigger => trigger.id))
         })
     }
     private async retryPendingBrainJob(job: BrainJob, error: unknown): Promise<void> {
@@ -6524,13 +6846,7 @@ export class Runtime extends Service implements SourceHost {
             prompt: `用一句自然的日常口语（跟对方说同一种语言）把下面这个审批结果告诉对方，就像随口说一声那样。${DIALOGUE_NOTICE_CONSTRAINTS}不要补充编号、结论或额外信息。\n${JSON.stringify(notice)}`,
             fallbackText: fallback, channel
         }
-        this.roleScopes.set(logical, job.scope)
-        const queued = this.immediateQueues.enqueue('dialogue', logical, { id: job.receiptId, at: Date.now() })
-        if (!queued.accepted) return
-        this.schedule(`dialogue:${logical}`, async () => {
-            const batch = this.immediateQueues.next('dialogue', logical)
-            try { await this.dialogueTurn(job) } finally { if (batch !== undefined) this.immediateQueues.complete('dialogue', logical, batch.batchId) }
-        })
+        this.enqueueImmediateDialogueJob(job, { kind: 'dialogue-notice' })
     }
     /** Persist and schedule all currently due undecided triggers for one Brain conversation. */
     private enqueueBrain(trigger: Trigger, freshMessage = false): void {
@@ -6540,6 +6856,9 @@ export class Runtime extends Service implements SourceHost {
         const logical = `brain:${audience}:${channel.thread}`
         if (freshMessage) this.resetExhaustedPendingTriggers(logical)
         this.persistPendingTrigger(logical, trigger)
+        // D2 (#102): the durable pending trigger is the recoverable task registration; a Jev fallback clears any
+        // previous Dialogue handoff marker so the Brain turn owns the final delivery state.
+        this.updateDispatchIntent(trigger.id, 'queued', { clearDialogue: true })
         this.recordRoleHistory(logical, { id: trigger.id, at: trigger.at, kind: 'user', text: trigger.text })
         if (audience === 'private') this.privateThreadOwners.set(channel.thread, trigger.actor.id)
         const scope = this.roleScope(trigger)
@@ -6620,34 +6939,62 @@ export class Runtime extends Service implements SourceHost {
             } else return
             const key = KV.router.brainWake(callback.eventId)
             if (this.store.get(key) !== undefined) return
-            this.store.set(key, { schema_version: 1, at: new Date().toISOString(), kind: event.type === 'ticket.ended' ? 'ended' : 'report' })
-            this.enqueueBrainCallback(callback, origin)
+            // D2 (#104): the dedupe key is written only after the callback is queued (or a durable retry record exists),
+            // so a refused callback can never be hidden by an already-written wake key.
+            this.enqueueBrainCallback(callback, origin, { wake: {
+                key, value: { schema_version: 1, at: new Date().toISOString(), kind: event.type === 'ticket.ended' ? 'ended' : 'report' },
+            } })
         } catch (error) {
             this.traceRouter('brain-wake-failed', { type: event.type, error: String(error) })
         }
     }
-    private enqueueBrainCallback(callback: BrainCallback, origin: Trigger): void {
+    /**
+     * D2 (#104): register one Worker-callback Brain turn on its own lane. A full lane writes a durable retry record
+     * instead of dropping the callback; the optional wake key is only written once that registration succeeds.
+     */
+    private enqueueBrainCallback(callback: BrainCallback, origin: Trigger,
+        options: { wake?: { key: Key<unknown>; value: unknown }; retryRecordId?: string; trace?: Record<string, unknown>; refusedTrace?: string } = {}): boolean {
         const audience: 'group' | 'private' = callback.channel.address.kind === 'private' ? 'private' : 'group'
         const logical = `brain:${audience}:${callback.channel.thread}`
         const queued = this.immediateQueues.enqueue('brain', logical, { id: callback.eventId, at: Date.now() }, BRAIN_CALLBACK_LANE)
         if (!queued.accepted) {
-            this.traceRouter('brain-callback-queue-refused', { logical, eventId: callback.eventId, code: queued.code ?? 'unknown' })
-            return
+            this.traceRouter(options.refusedTrace ?? 'brain-callback-queue-refused', { logical, eventId: callback.eventId, code: queued.code ?? 'unknown' })
+            const deferred = this.deferQueueRetry({
+                kind: 'brain-callback', role: 'brain', logicalSessionId: logical, lane: BRAIN_CALLBACK_LANE,
+                payloadId: callback.eventId,
+                payload: { callback, originTriggerId: origin.id, ...(options.wake === undefined ? {} : { wake: options.wake }) },
+                maxAttempts: QUEUE_RETRY_MAX_ATTEMPTS, createdAtMs: Date.now(),
+            }, options.retryRecordId !== undefined)
+            if (deferred === 'retry') {
+                this.traceRouter('brain-callback-queue-deferred', { logical, eventId: callback.eventId, ticketId: callback.ticketId })
+                if (options.wake !== undefined) this.store.set(options.wake.key, options.wake.value)
+                return true
+            }
+            return false
         }
+        this.clearQueueRetry('brain-callback', callback.eventId)
+        this.startBrainCallbackJob(callback, origin, logical, options.trace ?? {})
+        if (options.wake !== undefined) this.store.set(options.wake.key, options.wake.value)
+        return true
+    }
+    private startBrainCallbackJob(callback: BrainCallback, origin: Trigger, logical: string, trace: Record<string, unknown>): void {
         const job: BrainJob = {
             trigger: origin, triggers: Object.freeze([origin]), scope: this.roleScope({ ...origin, channel: callback.channel }), logicalSessionId: logical,
             decided: false, terminal: false, decisionResults: new Map(), generation: this.sessionGeneration(logical), control: false, callback,
         }
         this.roleScopes.set(logical, job.scope)
-        this.traceRouter('brain-callback-enqueued', { logical, eventId: callback.eventId, ticketId: callback.ticketId })
+        this.traceRouter('brain-callback-enqueued', { logical, eventId: callback.eventId, ticketId: callback.ticketId, ...trace })
         this.schedule(`brain:${logical}`, async () => {
             const batch = this.immediateQueues.next('brain', logical, BRAIN_CALLBACK_LANE)
             try {
                 await this.brainTurn(job)
             } catch (error) {
-                // #47 D6: a callback turn that throws still falls back once to the fixed de-identified notice; a failed
-                // callback gets the failure fallback text.
-                if (job.callback?.consumed !== true) this.enqueueBrainProgressNotice(job, undefined, undefined, true, 'brain-callback-fallback')
+                // #47 D6 / #48 D7: a callback turn that throws still falls back once. A result_delivery callback keeps its
+                // faithful result text; every other callback gets the fixed de-identified fallback notice.
+                if (job.callback?.consumed !== true) {
+                    if (callback.resultDeliveryText !== undefined) this.enqueueResultDeliveryFallback(job, callback, origin)
+                    else this.enqueueBrainProgressNotice(job, undefined, undefined, true, 'brain-callback-fallback')
+                }
                 throw error
             } finally {
                 if (batch !== undefined) this.immediateQueues.complete('brain', logical, batch.batchId, BRAIN_CALLBACK_LANE)
@@ -6722,12 +7069,6 @@ export class Runtime extends Service implements SourceHost {
             const audience: 'group' | 'private' = callback.channel.address.kind === 'private' ? 'private' : 'group'
             const logical = `dialogue:${audience}:${callback.channel.thread}`
             const receiptId = `brain-progress:${callback.eventId}`
-            const queued = this.immediateQueues.enqueue('dialogue', logical, { id: receiptId, at: Date.now() })
-            if (!queued.accepted) {
-                this.traceRouter('brain-progress-queue-refused', { logical, eventId: callback.eventId, code: queued.code ?? 'unknown' })
-                return
-            }
-            this.store.set(key, { schema_version: 1, at: new Date().toISOString(), kind: fallback ? 'fallback' : 'notify', receipt_id: receiptId })
             // #47 D6 / #48 D10: each callback class has its own fixed, de-identified fallback and prompt instruction so a
             // failed task, a refused file delivery and a file-capability-gated long document never use the progress wording.
             const failed = callback.failureCategory !== undefined
@@ -6764,11 +7105,11 @@ export class Runtime extends Service implements SourceHost {
                 generation: this.sessionGeneration(logical), prompt, receiptId, kind: 'notice',
                 channel: callback.channel, fallbackText, captureOriginTicketId: callback.ticketId,
             }
-            this.roleScopes.set(logical, job.scope)
-            this.schedule(`dialogue:${logical}`, async () => {
-                const batch = this.immediateQueues.next('dialogue', logical)
-                try { await this.dialogueTurn(dialogueJob) } finally { if (batch !== undefined) this.immediateQueues.complete('dialogue', logical, batch.batchId) }
+            const registered = this.enqueueImmediateDialogueJob(dialogueJob, {
+                kind: 'dialogue-notice', refusedTrace: 'brain-progress-queue-refused',
             })
+            if (!registered) return
+            this.store.set(key, { schema_version: 1, at: new Date().toISOString(), kind: fallback ? 'fallback' : 'notify', receipt_id: receiptId })
             this.traceRouter(fallback ? (fallbackTrace ?? 'brain-progress-fallback') : failed ? 'brain-failure-notify' : 'brain-progress-notify', {
                 logicalSessionId: job.logicalSessionId, eventId: callback.eventId, receiptId,
             })
@@ -6792,12 +7133,6 @@ export class Runtime extends Service implements SourceHost {
         }
         const audience: 'group' | 'private' = channel.address.kind === 'private' ? 'private' : 'group'
         const logical = `dialogue:${audience}:${channel.thread}`
-        const queued = this.immediateQueues.enqueue('dialogue', logical, { id: receiptId, at: Date.now() })
-        if (!queued.accepted) {
-            this.traceRouter('brain-project-notice-queue-refused', { triggerId: job.trigger.id, code, receiptId, queue: queued.code ?? 'unknown' })
-            return
-        }
-        this.store.set(key, { schema_version: 1, at: new Date().toISOString(), code, receipt_id: receiptId })
         const prompt = '把这条固定的本地项目提示用一句自然的日常口语转述给对方，不要添油加醋。' + DIALOGUE_NOTICE_CONSTRAINTS
             + '不要补充别的事实、结果、数字、路径、命令、用户原话或项目名；说明本地任务没有派发，目前没有可用的本地项目（或者这个项目暂时用不了），'
             + '需要管理员在管理面板里登记或修好“项目名 = 绝对目录”后重试。\n'
@@ -6807,11 +7142,11 @@ export class Runtime extends Service implements SourceHost {
             generation: this.sessionGeneration(logical), prompt, receiptId, kind: 'notice', channel,
             fallbackText: BRAIN_PROJECT_MISSING_FALLBACK,
         }
-        this.roleScopes.set(logical, dialogueJob.scope)
-        this.schedule(`dialogue:${logical}`, async () => {
-            const batch = this.immediateQueues.next('dialogue', logical)
-            try { await this.dialogueTurn(dialogueJob) } finally { if (batch !== undefined) this.immediateQueues.complete('dialogue', logical, batch.batchId) }
+        const registered = this.enqueueImmediateDialogueJob(dialogueJob, {
+            kind: 'dialogue-notice', refusedTrace: 'brain-project-notice-queue-refused',
         })
+        if (!registered) return
+        this.store.set(key, { schema_version: 1, at: new Date().toISOString(), code, receipt_id: receiptId })
         this.traceRouter('brain-project-notice', { triggerId: job.trigger.id, code, receiptId })
     }
     /**
@@ -7034,17 +7369,56 @@ export class Runtime extends Service implements SourceHost {
      * serial tail at `nextReadyAt`. A queue double without a readiness clock (isolated legacy hosts) is treated as
      * immediately ready, keeping the pre-debounce behavior.
      */
-    private enqueueDialogue(trigger: Trigger, clarification: boolean, handoff?: DialogueHandoff, bypass = false): boolean {
+    private enqueueDialogue(trigger: Trigger, clarification: boolean, handoff?: DialogueHandoff, bypass = false, retryRecordId?: string): boolean {
         const channel = trigger.channel
         if (channel === undefined) return false
         const audience: 'group' | 'private' = isPrivateChannel(channel) ? 'private' : 'group'
         const logical = `dialogue:${audience}:${channel.thread}`
+        const existingIntent = this.store.get(KV.router.dispatchIntent(trigger.id))
+        const dialoguePatch: DispatchIntentDialogue = {
+            logicalSessionId: logical, clarification, bypass,
+            ...(handoff === undefined ? {} : { handoff: handoff as unknown as Record<string, unknown> }),
+        }
+        const windowEligible = existingIntent?.action === 'dialogue' || existingIntent?.role === 'dialogue'
+        const createdAtMs = existingIntent?.createdAtMs ?? Date.now()
+        const expiresAtMs = windowEligible ? createdAtMs + DIALOGUE_DISPATCH_WINDOW_MS : undefined
         this.syncDialogueQueueConfig()
         const queued = this.roleQueues.enqueue('dialogue', logical, { id: trigger.id, at: Date.now() })
         if (!queued.accepted) {
             this.traceRouter('dialogue-queue-refused', { logical, triggerId: trigger.id, code: queued.code ?? 'unknown' })
-            this.ctx.logger.warn('dsh-superagent: dialogue queue full for %s', logical); return false
+            // A Jev bypass is only an optimization: a refused bypass falls back to one durable Brain dispatch instead of
+            // keeping a second recoverable Dialogue copy that would answer the same message twice.
+            if (bypass) return false
+            if (expiresAtMs !== undefined && Date.now() >= expiresAtMs) {
+                this.clearQueueRetry('dialogue-chat', trigger.id)
+                this.updateDispatchIntent(trigger.id, 'expired', { detail: 'DIALOGUE_DISPATCH_WINDOW_EXPIRED' })
+                this.traceRouter('dialogue-dispatch-expired', {
+                    triggerId: trigger.id, logical, ageMs: Date.now() - createdAtMs, windowMs: DIALOGUE_DISPATCH_WINDOW_MS,
+                })
+                return false
+            }
+            // D2 (#104): a refused Dialogue chat is durably retained and retried with bounded backoff instead of lost.
+            const deferred = this.deferQueueRetry({
+                kind: 'dialogue-chat', role: 'dialogue', logicalSessionId: logical, payloadId: trigger.id,
+                payload: {
+                    triggerId: trigger.id, clarification,
+                    ...(handoff === undefined ? {} : { handoff: handoff as unknown as Record<string, unknown> }), bypass,
+                },
+                maxAttempts: QUEUE_RETRY_MAX_ATTEMPTS, createdAtMs,
+                ...(expiresAtMs === undefined ? {} : { expiresAtMs }),
+            }, retryRecordId !== undefined)
+            if (deferred === 'retry') {
+                this.updateDispatchIntent(trigger.id, 'queued', { dialogue: dialoguePatch })
+                this.traceRouter('dialogue-queue-deferred', { logical, triggerId: trigger.id })
+                this.ctx.logger.warn('dsh-superagent: dialogue queue full for %s; deferred', logical)
+                return true
+            }
+            this.updateDispatchIntent(trigger.id, 'dead_letter', { detail: 'DIALOGUE_QUEUE_RETRY_EXHAUSTED' })
+            this.traceRouter('dialogue-queue-dead-letter', { logical, triggerId: trigger.id })
+            return false
         }
+        this.clearQueueRetry('dialogue-chat', trigger.id)
+        this.updateDispatchIntent(trigger.id, 'queued', { dialogue: dialoguePatch })
         let outer = this.dialoguePending instanceof Map ? this.dialoguePending : undefined
         if (outer === undefined) { outer = new Map(); this.dialoguePending = outer }
         let pending = outer.get(logical)
@@ -7086,11 +7460,15 @@ export class Runtime extends Service implements SourceHost {
             const legacyJob = this.buildDialogueChatJob(logical, pendingIds)
             if (legacyJob === undefined) return
             await this.runDialogueChatJob(legacyJob)
+            this.markDialogueDispatchDelivered(pendingIds)
             return
         }
         const job = this.buildDialogueChatJob(logical, batch.items.map(item => item.id))
         try {
-            if (job !== undefined) await this.runDialogueChatJob(job)
+            if (job !== undefined) {
+                await this.runDialogueChatJob(job)
+                this.markDialogueDispatchDelivered(batch.items.map(item => item.id))
+            }
         } finally {
             // D6: complete the batch and re-arm the next readiness instant even when this turn throws; otherwise one bad
             // turn would silently strand every message queued behind it.
@@ -7114,6 +7492,39 @@ export class Runtime extends Service implements SourceHost {
         }, Math.max(0, readyAt - Date.now()))
         timer.unref?.()
         this.dialogueDrainTimers.set(logical, timer)
+    }
+    /** D2 (#104): run one queued immediate Dialogue job on its serial tail. */
+    private scheduleImmediateDialogueJob(job: DialogueJob): void {
+        this.roleScopes.set(job.logicalSessionId, job.scope)
+        this.schedule(`dialogue:${job.logicalSessionId}`, async () => {
+            const batch = this.immediateQueues.next('dialogue', job.logicalSessionId)
+            try { await this.dialogueTurn(job) } finally { if (batch !== undefined) this.immediateQueues.complete('dialogue', job.logicalSessionId, batch.batchId) }
+        })
+    }
+    /**
+     * D2 (#104): register one closed-schema Dialogue notice/result job on the immediate lane. A full lane persists the
+     * whole job in the durable retry queue so a result or failure notice is never lost to queue pressure.
+     */
+    private enqueueImmediateDialogueJob(job: DialogueJob,
+        options: { kind?: QueueRetryKind; retryRecordId?: string; refusedTrace?: string } = {}): boolean {
+        const queued = this.immediateQueues.enqueue('dialogue', job.logicalSessionId, { id: job.receiptId, at: Date.now() })
+        if (!queued.accepted) {
+            this.traceRouter(options.refusedTrace ?? 'dialogue-notice-queue-refused', {
+                logical: job.logicalSessionId, receiptId: job.receiptId, code: queued.code ?? 'unknown',
+            })
+            const deferred = this.deferQueueRetry({
+                kind: options.kind ?? 'dialogue-notice', role: 'dialogue', logicalSessionId: job.logicalSessionId,
+                payloadId: job.receiptId, payload: { job }, maxAttempts: QUEUE_RETRY_MAX_ATTEMPTS, createdAtMs: Date.now(),
+            }, options.retryRecordId !== undefined)
+            if (deferred === 'retry') {
+                this.traceRouter('dialogue-notice-queue-deferred', { logical: job.logicalSessionId, receiptId: job.receiptId })
+                return true
+            }
+            return false
+        }
+        this.clearQueueRetry(options.kind ?? 'dialogue-notice', job.receiptId)
+        this.scheduleImmediateDialogueJob(job)
+        return true
     }
     /** Build the turn for one drained batch from the trusted inputs recorded at enqueue time (latest trigger first-class). */
     private buildDialogueChatJob(logical: string, itemIds: readonly string[]): DialogueJob | undefined {
@@ -8258,13 +8669,7 @@ export class Runtime extends Service implements SourceHost {
             receiptId, kind: 'acknowledgement', ticketId: ticket.id, captureOriginTicketId: ticket.id, channel,
             ...(assignment === undefined ? {} : { execution: { ticketId: ticket.id, assignmentId: assignment.id, ownerEpoch: ticket.assignments.length } })
         }
-        this.roleScopes.set(job.logicalSessionId, job.scope)
-        const queued = this.immediateQueues.enqueue('dialogue', job.logicalSessionId, { id: receiptId, at: Date.now() })
-        if (!queued.accepted) return
-        this.schedule(`dialogue:${job.logicalSessionId}`, async () => {
-            const batch = this.immediateQueues.next('dialogue', job.logicalSessionId)
-            try { await this.dialogueTurn(job) } finally { if (batch !== undefined) this.immediateQueues.complete('dialogue', job.logicalSessionId, batch.batchId) }
-        })
+        this.enqueueImmediateDialogueJob(job, { kind: 'dialogue-notice' })
     }
     /**
      * B04: a terminal PR notice is natural expression, so each target is expressed by the Dialogue role from a closed
@@ -8296,13 +8701,7 @@ export class Runtime extends Service implements SourceHost {
                 captureOriginTicketId: ticketId,
                 ...(message.execution === undefined ? {} : { execution: message.execution })
             }
-            this.roleScopes.set(logical, job.scope)
-            const queued = this.immediateQueues.enqueue('dialogue', logical, { id: job.receiptId, at: Date.now() })
-            if (!queued.accepted) return
-            this.schedule(`dialogue:${logical}`, async () => {
-                const batch = this.immediateQueues.next('dialogue', logical)
-                try { await this.dialogueTurn(job) } finally { if (batch !== undefined) this.immediateQueues.complete('dialogue', logical, batch.batchId) }
-            })
+            if (!this.enqueueImmediateDialogueJob(job, { kind: 'dialogue-notice' })) return
         }
     }
 
@@ -8477,12 +8876,20 @@ export class Runtime extends Service implements SourceHost {
         assignment: Ticket['assignments'][number] | undefined, report: NonNullable<Ticket['assignments'][number]['report']>,
         deliveryText: string, forceText = false): void {
         const textIntentId = key('text-delivery', ticket.id, report.at ?? '', String(report.revision ?? ''))
-        this.store.set(`myfish:text-delivery:${ticket.id}`, { intentId: textIntentId, at: report.at ?? new Date().toISOString() })
-        this.traceRouter('task-text-delivery', { ticketId: ticket.id, intentId: textIntentId, chars: deliveryText.length })
         // Brain callbacks exist only in the local deployment backend (see `wakeBrainForEvent`); a repository-backend
         // runtime keeps its historical direct Outbox text send so a short result still reaches the owner.
         const localDeployment = this.configured() && this.setup.deployment.mode === 'local'
-        if (localDeployment) { this.enqueueResultDelivery(ticket, channel, origin, assignment, deliveryText); return }
+        if (localDeployment) {
+            const registered = this.enqueueResultDelivery(ticket, channel, origin, assignment, deliveryText)
+            if (!registered) {
+                // D2 (#104): never write the text-delivery dedupe marker before the callback has a recoverable registration.
+                this.traceRouter('task-text-delivery-deferred', { ticketId: ticket.id, intentId: textIntentId, reason: 'CALLBACK_QUEUE_UNAVAILABLE' })
+                return
+            }
+            this.store.set(`myfish:text-delivery:${ticket.id}`, { intentId: textIntentId, at: report.at ?? new Date().toISOString() })
+            this.traceRouter('task-text-delivery', { ticketId: ticket.id, intentId: textIntentId, chars: deliveryText.length })
+            return
+        }
         const reportArtifacts = report.document?.artifacts ?? []
         if (forceText || shouldDeliverReportAsText({ channelKind: channel.address.kind, reportBody: deliveryText, artifactCount: reportArtifacts.length })) {
             this.outbox.send({
@@ -8490,6 +8897,8 @@ export class Runtime extends Service implements SourceHost {
                 ...(assignment === undefined ? {} : { execution: { ticketId: ticket.id, assignmentId: assignment.id, ownerEpoch: ticket.assignments.length } })
             })
         }
+        this.store.set(`myfish:text-delivery:${ticket.id}`, { intentId: textIntentId, at: report.at ?? new Date().toISOString() })
+        this.traceRouter('task-text-delivery', { ticketId: ticket.id, intentId: textIntentId, chars: deliveryText.length })
     }
     /**
      * A sealed document is published: record the unique artifact intent on the ONE Outbox (idempotent by delivery key) and
@@ -8688,39 +9097,18 @@ export class Runtime extends Service implements SourceHost {
      * or the origin conversation for an ordinary group ticket with no private mapping.
      */
     private enqueueResultDelivery(ticket: Ticket, channel: ChannelRef, origin: Trigger | undefined, assignment: Ticket['assignments'][number] | undefined,
-        text: string): void {
-        if (origin === undefined) return
-        const audience: 'group' | 'private' = channel.address.kind === 'private' ? 'private' : 'group'
-        const logical = `brain:${audience}:${channel.thread}`
+        text: string): boolean {
+        if (origin === undefined) return false
         const eventId = `result:${ticket.id}:${String(assignment?.report?.revision ?? assignment?.report?.at ?? '')}`
         const key = KV.router.brainWake(eventId)
-        if (this.store.get(key) !== undefined) return
+        if (this.store.get(key) !== undefined) return true
         const callback: BrainCallback = {
             eventId, ticketId: ticket.id, ...(assignment === undefined ? {} : { assignmentId: assignment.id }), state: 'result',
             summary: '任务结果已产出，等待交付', channel, resultDeliveryText: text,
         }
-        const queued = this.immediateQueues.enqueue('brain', logical, { id: eventId, at: Date.now() }, BRAIN_CALLBACK_LANE)
-        if (!queued.accepted) {
-            this.traceRouter('result-delivery-queue-refused', { logical, eventId, ticketId: ticket.id, code: queued.code ?? 'unknown' })
-            return
-        }
-        this.store.set(key, { schema_version: 1, at: new Date().toISOString(), kind: 'report' })
-        const job: BrainJob = {
-            trigger: origin, triggers: Object.freeze([origin]), scope: this.roleScope({ ...origin, channel }), logicalSessionId: logical,
-            decided: false, terminal: false, decisionResults: new Map(), generation: this.sessionGeneration(logical), control: false, callback,
-        }
-        this.roleScopes.set(logical, job.scope)
-        this.traceRouter('brain-callback-enqueued', { logical, eventId, ticketId: ticket.id, result: true })
-        this.schedule(`brain:${logical}`, async () => {
-            const batch = this.immediateQueues.next('brain', logical, BRAIN_CALLBACK_LANE)
-            try {
-                await this.brainTurn(job)
-            } catch (error) {
-                if (job.callback?.consumed !== true) this.enqueueResultDeliveryFallback(job, callback, origin)
-                throw error
-            } finally {
-                if (batch !== undefined) this.immediateQueues.complete('brain', logical, batch.batchId, BRAIN_CALLBACK_LANE)
-            }
+        return this.enqueueBrainCallback(callback, origin, {
+            wake: { key, value: { schema_version: 1, at: new Date().toISOString(), kind: 'report' } },
+            trace: { result: true }, refusedTrace: 'result-delivery-queue-refused',
         })
     }
     /** #48 D7: Brain failed before consuming a result_delivery callback — relay the short text directly to Dialogue. */
@@ -8737,12 +9125,6 @@ export class Runtime extends Service implements SourceHost {
             const receiptId = `result-delivery:${callback.eventId}`
             const notifyKey = KV.router.brainNotify(callback.eventId)
             if (this.store.get(notifyKey) !== undefined) return
-            const queued = this.immediateQueues.enqueue('dialogue', logical, { id: receiptId, at: Date.now() })
-            if (!queued.accepted) {
-                this.traceRouter('result-delivery-queue-refused', { logical, eventId: callback.eventId, code: queued.code ?? 'unknown' })
-                return
-            }
-            this.store.set(notifyKey, { schema_version: 1, at: new Date().toISOString(), kind: 'notify', receipt_id: receiptId })
             const safeText = sanitizeResultDeliveryText(text, 1000, { audience })
             const safeTitle = callback.title === undefined ? undefined : sanitizeResultDeliveryText(callback.title, 120, { audience })
             const payload = {
@@ -8766,11 +9148,11 @@ export class Runtime extends Service implements SourceHost {
                 resultDelivery: { ticketId: callback.ticketId, text: safeText, audience,
                     ...(safeTitle === undefined ? {} : { title: safeTitle }) },
             }
-            this.roleScopes.set(logical, job.scope)
-            this.schedule(`dialogue:${logical}`, async () => {
-                const batch = this.immediateQueues.next('dialogue', logical)
-                try { await this.dialogueTurn(dialogueJob) } finally { if (batch !== undefined) this.immediateQueues.complete('dialogue', logical, batch.batchId) }
+            const registered = this.enqueueImmediateDialogueJob(dialogueJob, {
+                kind: 'dialogue-notice', refusedTrace: 'result-delivery-queue-refused',
             })
+            if (!registered) return
+            this.store.set(notifyKey, { schema_version: 1, at: new Date().toISOString(), kind: 'notify', receipt_id: receiptId })
             this.traceRouter(fallback ? 'result-delivery-fallback' : 'result-delivery', { logicalSessionId: job.logicalSessionId, eventId: callback.eventId, receiptId })
         } catch (error) {
             this.traceRouter('result-delivery-failed', { logicalSessionId: job.logicalSessionId, eventId: callback.eventId, error: String(error) })
@@ -8781,7 +9163,6 @@ export class Runtime extends Service implements SourceHost {
         assignment: Ticket['assignments'][number] | undefined, deliveryText: string): boolean {
         if (origin === undefined) return false
         const audience: 'group' | 'private' = channel.address.kind === 'private' ? 'private' : 'group'
-        const logical = `brain:${audience}:${channel.thread}`
         const eventId = `file-gated:${ticket.id}:${String(assignment?.report?.revision ?? assignment?.report?.at ?? '')}`
         const key = KV.router.brainWake(eventId)
         if (this.store.get(key) !== undefined) return true
@@ -8790,27 +9171,12 @@ export class Runtime extends Service implements SourceHost {
             eventId, ticketId: ticket.id, ...(assignment === undefined ? {} : { assignmentId: assignment.id }), state: 'gated',
             summary: summary !== '' ? summary : '完整文档或附件已封存在控制台。', channel, gatedFile: true, title: ticket.title,
         }
-        const queued = this.immediateQueues.enqueue('brain', logical, { id: eventId, at: Date.now() }, BRAIN_CALLBACK_LANE)
-        if (!queued.accepted) return false
-        this.store.set(key, { schema_version: 1, at: new Date().toISOString(), kind: 'report' })
-        this.store.set(`myfish:file-gated:${ticket.id}`, { eventId, at: new Date().toISOString() })
-        const job: BrainJob = {
-            trigger: origin, triggers: Object.freeze([origin]), scope: this.roleScope({ ...origin, channel }), logicalSessionId: logical,
-            decided: false, terminal: false, decisionResults: new Map(), generation: this.sessionGeneration(logical), control: false, callback,
-        }
-        this.roleScopes.set(logical, job.scope)
-        this.traceRouter('brain-callback-enqueued', { logical, eventId, ticketId: ticket.id, gated: true })
-        this.schedule(`brain:${logical}`, async () => {
-            const batch = this.immediateQueues.next('brain', logical, BRAIN_CALLBACK_LANE)
-            try {
-                await this.brainTurn(job)
-            } catch (error) {
-                if (job.callback?.consumed !== true) this.enqueueBrainProgressNotice(job, undefined, undefined, true, 'brain-callback-fallback')
-                throw error
-            } finally {
-                if (batch !== undefined) this.immediateQueues.complete('brain', logical, batch.batchId, BRAIN_CALLBACK_LANE)
-            }
+        const registered = this.enqueueBrainCallback(callback, origin, {
+            wake: { key, value: { schema_version: 1, at: new Date().toISOString(), kind: 'report' } },
+            trace: { gated: true },
         })
+        if (!registered) return false
+        this.store.set(`myfish:file-gated:${ticket.id}`, { eventId, at: new Date().toISOString() })
         return true
     }
     /**
@@ -8831,20 +9197,14 @@ export class Runtime extends Service implements SourceHost {
             if (this.store.receipts.get(receiptId) !== undefined) return
             const notifyKey = `myfish:artifact-failed-notice:${receiptId}`
             if (this.store.get(notifyKey) !== undefined) return
-            const queued = this.immediateQueues.enqueue('dialogue', logical, { id: receiptId, at: Date.now() })
-            if (!queued.accepted) return
-            this.store.set(notifyKey, { schema_version: 1, at: new Date().toISOString(), receipt_id: receiptId })
             const prompt = `${BRAIN_DELIVERY_FAILED_FALLBACK} 请用一条自然的短句把它告诉主人（脱敏原因代码：${reason}）。不要输出原始错误、路径或密钥。`
             const dialogueJob: DialogueJob = {
                 trigger: origin, logicalSessionId: logical, scope: this.roleScope({ ...origin, channel }), audience,
                 generation: this.sessionGeneration(logical), prompt, receiptId, kind: 'notice', channel,
                 fallbackText: BRAIN_DELIVERY_FAILED_FALLBACK, captureOriginTicketId: ticket.id,
             }
-            this.roleScopes.set(logical, dialogueJob.scope)
-            this.schedule(`dialogue:${logical}`, async () => {
-                const batch = this.immediateQueues.next('dialogue', logical)
-                try { await this.dialogueTurn(dialogueJob) } finally { if (batch !== undefined) this.immediateQueues.complete('dialogue', logical, batch.batchId) }
-            })
+            if (!this.enqueueImmediateDialogueJob(dialogueJob, { kind: 'dialogue-notice' })) return
+            this.store.set(notifyKey, { schema_version: 1, at: new Date().toISOString(), receipt_id: receiptId })
             this.traceRouter('artifact-delivery-failed-notice', { ticketId: ticket.id, intentId: info.intentId, reason })
         } catch (error) {
             this.traceRouter('artifact-delivery-failed-notice-error', { intentId: info.intentId, error: String(error) })
@@ -8979,13 +9339,7 @@ export class Runtime extends Service implements SourceHost {
                 return assignment === undefined ? {} : { execution: { ticketId: ticket.id, assignmentId: assignment.id, ownerEpoch: ticket.assignments.length } }
             })())
         }
-        this.roleScopes.set(job.logicalSessionId, job.scope)
-        const queued = this.immediateQueues.enqueue('dialogue', job.logicalSessionId, { id: job.receiptId, at: Date.now() })
-        if (!queued.accepted) return
-        this.schedule(`dialogue:${job.logicalSessionId}`, async () => {
-            const batch = this.immediateQueues.next('dialogue', job.logicalSessionId)
-            try { await this.dialogueTurn(job) } finally { if (batch !== undefined) this.immediateQueues.complete('dialogue', job.logicalSessionId, batch.batchId) }
-        })
+        this.enqueueImmediateDialogueJob(job, { kind: 'dialogue-notice' })
     }
 
     /** Idempotent stop; concurrent or repeated calls share the same shutdown promise. */
@@ -8994,6 +9348,8 @@ export class Runtime extends Service implements SourceHost {
         this.closingFlag = true; this.environmentWatcher?.stop(); const passes = this.passes.stop(); this.stopped.abort()
         for (const timer of this.dialogueDrainTimers.values()) clearTimeout(timer)
         this.dialogueDrainTimers.clear()
+        for (const timer of this.queueRetryTimers.values()) clearTimeout(timer)
+        this.queueRetryTimers.clear()
         this.dialoguePending.clear()
         try {
             this.assessor.stop()
