@@ -110,6 +110,8 @@ export interface DispatchIntentDialogue {
   readonly clarification: boolean
   readonly bypass: boolean
   readonly handoff?: Record<string, unknown>
+  /** D2 (#117): the batch Outbox receipt id that consumed this intent, so every trigger in the batch can settle it. */
+  readonly receiptId?: string
 }
 /**
  * D2 (#102): durable dispatch intent written in the receive transaction. It is the crash-window truth for a received

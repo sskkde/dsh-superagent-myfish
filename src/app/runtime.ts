@@ -6427,9 +6427,14 @@ export class Runtime extends Service implements SourceHost {
     }
     /** D2 (#102): a crash after the Outbox receipt exists must not replay an already-answered chat turn. */
     private dialogueDispatchReachedOutbox(triggerId: string): boolean {
-        const receiptId = `dialogue:${triggerId}`
-        return this.store.receipts.get(receiptId) !== undefined
-            || this.store.receipts.get(dialogueBubbleReceiptId(receiptId, 0)) !== undefined
+        const legacyReceiptId = `dialogue:${triggerId}`
+        const recorded = this.store.get(KV.router.dispatchIntent(triggerId))?.dialogue?.receiptId
+        // D2 (#117): a debounced batch writes its receipt id onto every consumed intent; only fall back to the
+        // per-trigger legacy id when no batch receipt was recorded.
+        const receiptIds = recorded === undefined || recorded === legacyReceiptId
+            ? [legacyReceiptId] : [recorded, legacyReceiptId]
+        return receiptIds.some(receiptId => this.store.receipts.get(receiptId) !== undefined
+            || this.store.receipts.get(dialogueBubbleReceiptId(receiptId, 0)) !== undefined)
     }
     private clearQueueRetry(kind: QueueRetryKind, payloadId: string): void {
         const id = this.queueRetryId(kind, payloadId)
@@ -6489,6 +6494,7 @@ export class Runtime extends Service implements SourceHost {
         }
         const createdAtMs = existing?.createdAtMs ?? input.createdAtMs ?? now
         const expiresAtMs = existing?.expiresAtMs ?? input.expiresAtMs
+            ?? (input.kind === 'dialogue-chat' ? createdAtMs + DIALOGUE_DISPATCH_WINDOW_MS : undefined)
         const delay = Math.min(QUEUE_RETRY_MAX_DELAY_MS, QUEUE_RETRY_BASE_MS * 2 ** Math.max(0, attempts - 1))
         const nextRetryAtMs = existing !== undefined && !retrying ? existing.nextRetryAtMs : now + delay
         const record: QueueRetryRecord = {
@@ -6531,12 +6537,24 @@ export class Runtime extends Service implements SourceHost {
             ageMs: Date.now() - record.createdAtMs, windowMs: DIALOGUE_DISPATCH_WINDOW_MS,
         })
     }
+    /** D2 (#117): every ordinary Dialogue chat (Router chat or Brain→Dialogue handoff) expires five minutes after receipt. */
+    private dialogueChatExpired(record: QueueRetryRecord): boolean {
+        const expiresAtMs = record.expiresAtMs ?? record.createdAtMs + DIALOGUE_DISPATCH_WINDOW_MS
+        return Date.now() >= expiresAtMs
+    }
     private processQueueRetry(id: string): void {
         const record = this.store.get(KV.router.retryQueue(id))
         if (record === undefined) return
-        if (record.kind === 'dialogue-chat' && record.expiresAtMs !== undefined && Date.now() >= record.expiresAtMs) {
-            this.expireDialogueDispatch(record)
-            return
+        if (record.kind === 'dialogue-chat') {
+            if (this.dialogueDispatchReachedOutbox(record.payloadId)) {
+                this.clearQueueRetry('dialogue-chat', record.payloadId)
+                this.markDialogueDispatchDelivered([record.payloadId])
+                return
+            }
+            if (this.dialogueChatExpired(record)) {
+                this.expireDialogueDispatch(record)
+                return
+            }
         }
         try {
             if (record.kind === 'brain-trigger') {
@@ -6613,9 +6631,16 @@ export class Runtime extends Service implements SourceHost {
             try {
                 const record = this.store.get(KV.router.retryQueue(id))
                 if (record === undefined) continue
-                if (record.kind === 'dialogue-chat' && record.expiresAtMs !== undefined && Date.now() >= record.expiresAtMs) {
-                    this.expireDialogueDispatch(record)
-                    continue
+                if (record.kind === 'dialogue-chat') {
+                    if (this.dialogueDispatchReachedOutbox(record.payloadId)) {
+                        this.clearQueueRetry('dialogue-chat', record.payloadId)
+                        this.markDialogueDispatchDelivered([record.payloadId])
+                        continue
+                    }
+                    if (this.dialogueChatExpired(record)) {
+                        this.expireDialogueDispatch(record)
+                        continue
+                    }
                 }
                 this.scheduleQueueRetry(id, record.nextRetryAtMs)
             } catch (error) {
@@ -6642,7 +6667,7 @@ export class Runtime extends Service implements SourceHost {
                         this.markDialogueDispatchDelivered([intent.triggerId])
                         continue
                     }
-                    if (intent.action === 'dialogue' && Date.now() - intent.createdAtMs >= DIALOGUE_DISPATCH_WINDOW_MS) {
+                    if (Date.now() - intent.createdAtMs >= DIALOGUE_DISPATCH_WINDOW_MS) {
                         this.clearQueueRetry('dialogue-chat', intent.triggerId)
                         this.updateDispatchIntent(intent.triggerId, 'expired', { detail: 'DIALOGUE_DISPATCH_WINDOW_EXPIRED' })
                         this.traceRouter('dialogue-dispatch-expired', {
@@ -7382,9 +7407,10 @@ export class Runtime extends Service implements SourceHost {
             logicalSessionId: logical, clarification, bypass,
             ...(handoff === undefined ? {} : { handoff: handoff as unknown as Record<string, unknown> }),
         }
-        const windowEligible = existingIntent?.action === 'dialogue' || existingIntent?.role === 'dialogue'
         const createdAtMs = existingIntent?.createdAtMs ?? Date.now()
-        const expiresAtMs = windowEligible ? createdAtMs + DIALOGUE_DISPATCH_WINDOW_MS : undefined
+        // D2 (#117): ordinary Dialogue chat is always windowed by its receive time, including a Brain→Dialogue handoff
+        // (Jev bypass, Brain ignore/workspace handoff) whose original intent action/role is still `brain`.
+        const expiresAtMs = createdAtMs + DIALOGUE_DISPATCH_WINDOW_MS
         this.syncDialogueQueueConfig()
         const queued = this.roleQueues.enqueue('dialogue', logical, { id: trigger.id, at: Date.now() })
         if (!queued.accepted) {
@@ -7392,7 +7418,7 @@ export class Runtime extends Service implements SourceHost {
             // A Jev bypass is only an optimization: a refused bypass falls back to one durable Brain dispatch instead of
             // keeping a second recoverable Dialogue copy that would answer the same message twice.
             if (bypass) return false
-            if (expiresAtMs !== undefined && Date.now() >= expiresAtMs) {
+            if (Date.now() >= expiresAtMs) {
                 this.clearQueueRetry('dialogue-chat', trigger.id)
                 this.updateDispatchIntent(trigger.id, 'expired', { detail: 'DIALOGUE_DISPATCH_WINDOW_EXPIRED' })
                 this.traceRouter('dialogue-dispatch-expired', {
@@ -7408,7 +7434,7 @@ export class Runtime extends Service implements SourceHost {
                     ...(handoff === undefined ? {} : { handoff: handoff as unknown as Record<string, unknown> }), bypass,
                 },
                 maxAttempts: QUEUE_RETRY_MAX_ATTEMPTS, createdAtMs,
-                ...(expiresAtMs === undefined ? {} : { expiresAtMs }),
+                expiresAtMs,
             }, retryRecordId !== undefined)
             if (deferred === 'retry') {
                 this.updateDispatchIntent(trigger.id, 'queued', { dialogue: dialoguePatch })
@@ -7563,12 +7589,27 @@ export class Runtime extends Service implements SourceHost {
             ...(handoff.workspace === undefined ? {} : { workspace: handoff.workspace }),
         })}`
         const sourceEventId = typeof trigger.meta?.source_event_id === 'string' ? trigger.meta.source_event_id : undefined
+        const receiptId = `dialogue:${inputs[0]!.trigger.id}`
+        this.recordDialogueBatchReceipt(logical, inputs, receiptId)
         return {
             trigger, logicalSessionId: logical, scope: this.roleScope(trigger), audience, generation: this.sessionGeneration(logical),
             prompt: `${instruction}${inputBlock}${handoffBlock}`,
-            receiptId: `dialogue:${inputs[0]!.trigger.id}`, kind: 'reply', captureInbound: inputs.some(input => input.trigger.human),
+            receiptId, kind: 'reply', captureInbound: inputs.some(input => input.trigger.human),
             ...(sourceEventId === undefined ? {} : { sourceEventId }),
             ...(inputs.some(input => input.bypass) ? { bypass: true } : {}),
+        }
+    }
+    /** D2 (#117): persist the batch receipt id on every intent before the Outbox can enqueue the turn. */
+    private recordDialogueBatchReceipt(logical: string, inputs: readonly DialogueQueueInput[], receiptId: string): void {
+        for (const input of inputs) {
+            const triggerId = input.trigger.id
+            const intent = this.store.get(KV.router.dispatchIntent(triggerId))
+            if (intent === undefined) continue
+            const dialogue = intent.dialogue ?? {
+                logicalSessionId: logical, clarification: input.clarification, bypass: input.bypass,
+                ...(input.handoff === undefined ? {} : { handoff: input.handoff as unknown as Record<string, unknown> }),
+            }
+            this.updateDispatchIntent(triggerId, intent.state, { dialogue: { ...dialogue, receiptId } })
         }
     }
     /** One drained chat turn; a Jev bypass that never reached the Outbox falls back to Brain exactly once. */
