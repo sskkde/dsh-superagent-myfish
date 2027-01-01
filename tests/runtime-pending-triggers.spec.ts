@@ -458,8 +458,8 @@ describe('#101 Brain callback and user trigger queue isolation', () => {
     expect(decisionIndex).toBeGreaterThan(callbackIndex)
 
     await decideBatch(host, decision.session, [first.id, second.id])
-    await until(() => pendingRecords(host, `brain:group:${GROUP}`).length === 0)
-    await until(() => queuedBrainTriggers(host).size === 0)
+    await until(() => pendingRecords(host!, `brain:group:${GROUP}`).length === 0)
+    await until(() => queuedBrainTriggers(host!).size === 0)
     // Exactly one callback turn and one batched decision turn carried the two user triggers.
     expect(traces(host, 'brain-callback-enqueued').filter(entry => entry.ticketId === seeded.ticketId)).toHaveLength(1)
     expect(traces(host, 'brain-callback-done').filter(entry => entry.eventId === callback.eventId)).toHaveLength(1)
