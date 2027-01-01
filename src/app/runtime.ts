@@ -47,11 +47,8 @@ import {
 import {
     cancelTrashWorkspace,
     confirmTrashWorkspace,
-    createManagedWorkspaceSilent,
     parseTrashConfirmationReply,
-    proposeTrashWorkspace,
     purgeTrashedWorkspace as purgeTrashedWorkspaceDirectory,
-    renderWorkspaceLedgerForBrain,
     unarchiveWorkspace,
     upsertWorkspaceLedger,
     type WorkspaceLedgerRecord,
@@ -65,7 +62,7 @@ import type { SetupProblem } from '../setup.ts'
 import { DshExecutor, sourceTrigger, ticketOfSession, triggerMessage, workerSessionId } from '../executor/dsh.ts'
 import { ticketCard } from './cards.ts'
 import { MasterAssessor } from './assessment.ts'
-import { adjustBrainDecision, classifyWorkerFailure, environmentReportText, ENVIRONMENT_QUEUE_TEXT, isShortTaskResult, resolveReportDeliveryText, shouldDeliverReportAsText } from './intent.ts'
+import { classifyWorkerFailure, environmentReportText, ENVIRONMENT_QUEUE_TEXT, isShortTaskResult, resolveReportDeliveryText, shouldDeliverReportAsText } from './intent.ts'
 import { KV, type BrainReplyProjectionEntry, type BrainReplyProjectionRow, type DispatchIntentDialogue,
     type DispatchIntentRecord, type DispatchIntentState, type PendingTriggerRecord, type QueueRetryKind, type QueueRetryRecord,
     type Key, type RecentTicketSummaryRecord, type ToolApprovalRequestRecord } from '../kv.ts'
@@ -75,7 +72,7 @@ import {
     type OnboardingSessionRecord, type OnboardingStep, type OwnerActorContext,
 } from '../router/onboarding.ts'
 import { Store } from './store.ts'
-import { sanitizeOpenVikingSummary, sanitizeProgressText, sanitizeResultDeliveryText } from './redaction.ts'
+import { sanitizeResultDeliveryText } from './redaction.ts'
 import { evalsHealth } from './views/overview.ts'
 import { executorLoad } from './views/tickets.ts'
 import { TextCache } from './cache.ts'
@@ -89,6 +86,14 @@ import { pullEndNotices } from '../sources/github-pull.ts'
 import { HealthBoard } from '../infra/health.ts'
 import { Outbox } from './outbox.ts'
 import { InboundDispatcher, type InboundDispatcherHost } from './coordinators/inbound-dispatcher.ts'
+import { BrainCoordinator, type BrainCoordinatorHost } from './coordinators/brain-coordinator.ts'
+import { DialogueCoordinator, type DialogueCoordinatorHost, truncateDialogueBubble } from './coordinators/dialogue-coordinator.ts'
+import {
+    MemoryCoordinator, type MemoryCoordinatorHost,
+    CANONICAL_INBOUND_SOURCE_PREFIX, CANONICAL_SENT_SOURCE_PREFIX, CANONICAL_SOURCE_ID_MAX_LENGTH,
+    MEMORY_PROVENANCE_PREFIX, MEMORY_SCOPE_PREFIX, MEMORY_SCOPE_WITHDRAWAL_PREFIX,
+    isBoundedIdentity, isPlainObject, isRuntimeSourceMeta, isScopeProvenanceRow, isScopeWithdrawalRow, parseRevocationScope,
+} from './coordinators/memory-coordinator.ts'
 import { RoleScheduler, type RoleSchedulerHost, taskErrorCode, dialogueBubbleReceiptId } from './coordinators/role-scheduler.ts'
 import {
     DeliveryCoordinator, type DeliveryCoordinatorHost, DIALOGUE_NOTICE_CONSTRAINTS,
@@ -114,12 +119,11 @@ import { classifyBundleRequest } from '../router/tool-bundle-policy.ts'
 import { createUserMessage, type LlmCallConfig, type PreparedLlmCall } from '@deepseek-ai/dsh-llm'
 import type { ImageAttachmentRef, ImageMediaType } from '@deepseek-ai/dsh-attachment'
 import { z } from 'zod'
-import { validateDialogueFinal, executionStateProjection } from '../core/replies.ts'
+import { executionStateProjection } from '../core/replies.ts'
 import { AdmissionBarrier, type AdmissionRecord, type AdmissionStore } from '../router/admission.ts'
 import { Approvals, MYFISH_FILE_UPLOAD_ACTION, type FileDeliveryApprovalV1 } from '../router/approval.ts'
 import { decide, acceptApproval, type Decision } from '../router/decide.ts'
 import { RoleQueues } from '../router/role-queues.ts'
-import { computeBubbleDelayMs, DialogueBargeInController, REACT_EMOJI_MAP, shouldInterruptDialogue, type ReactEmoji } from '../router/dialogue-turn-control.ts'
 import { isRolePromptMaterialManifest, RoleSessions, type RoleOpenInput, type RolePromptMaterialManifest, type RoleSnapshot } from '../router/role-sessions.ts'
 import { computeProfile, digestOf, type ToolProfile } from '../router/tool-profile.ts'
 import { SessionIndex, type IndexEntry } from '../router/session-index.ts'
@@ -142,12 +146,15 @@ import {
 } from '../sources/myfish-test-directory.ts'
 import { randomUUID } from 'node:crypto'
 import {
-    createStickerConsolePort, StickerIngestService, StickerStore, STICKER_AUTO_FILL_MIN_TAG_COUNT, STICKER_MAX_IMAGE_BYTES,
+    createStickerConsolePort, StickerIngestService, StickerStore, STICKER_MAX_IMAGE_BYTES,
     type StickerConsolePort, type StickerImage, type StickerRecord, type StickerVisionReview, type StickerVisionReviewRequest, type StickerVisionReviewer,
     type StickerWebCandidateInput,
 } from '../stickers/index.ts'
 
 export { jevSafeInput } from './coordinators/inbound-dispatcher.ts'
+export {
+    DIALOGUE_FALLBACK, dialogueBubbleLimit, dialogueStickerTagPrompt, resolveDialogueReaction, truncateDialogueBubble,
+} from './coordinators/dialogue-coordinator.ts'
 export { dialogueBubbleReceiptId }
 
 /** Dispatch budget of one role turn (R2 §8.3): at most four real dispatches per logical session and decision turn.
@@ -214,9 +221,6 @@ const BRAIN_AUX_PER_TOOL_MAX: Readonly<Partial<Record<string, number>>> = {
 }
 /** T05 (#99): model-visible trigger images are bounded per turn (the channel accepts at most four). */
 const MAX_MODEL_IMAGE_ATTACHMENTS = 4
-/** T05 (#99): bounded anti-repeat memory for sticker selection (must stay above the per-tag candidate count). */
-const STICKER_RECENT_GLOBAL_LIMIT = 16
-const STICKER_RECENT_SESSION_LIMIT = 8
 /** T07/D5 OpenViking memory tool bounds (enforced before the plugin/wire call). */
 const MEMORY_SEARCH_DEFAULT_LIMIT = 8
 const MEMORY_SEARCH_MAX_LIMIT = 20
@@ -230,26 +234,6 @@ const MEMORY_URI_MAX_CHARS = 1024
 const MEMORY_URI_UNSAFE_RE = /[\u0000-\u001f\u007f\\?#%*]/u
 const MEMORY_SEGMENT_RE = /^[A-Za-z0-9_.@-]{1,128}$/u
 const MEMORY_DIR_NAMES: ReadonlySet<string> = new Set(['profile', 'preferences', 'entities', 'events', 'experiences', 'trajectories'])
-/** The only text allowed when a Dialogue turn fails both times: fixed, sanitized, no task facts. */
-export const DIALOGUE_FALLBACK = '（这条消息我暂时没能组织好回复。）'
-/** Structural default used by isolated hosts whose Store double does not expose settings (production always reads Settings). */
-const DIALOGUE_RUNTIME_DEFAULTS: DialogueConfig = {
-    toolLoopEnabled: true, maxBubblesPrivate: 4, maxBubblesGroup: 2, maxBubbleChars: 500,
-    debounceCoalesceMs: 1500, debounceMaxWaitMs: 5000, typingEnabled: true,
-    typingDebounceExtendEnabled: true, typingExtendMs: 1500,
-    ackEmojiEnabled: false, ackDelayMs: 0,
-}
-
-/** Parse the Router's own conversation scope (`qq:<group|private>:<thread>`); anything else is not a revocable scope. */
-function parseRevocationScope(scope: string): { kind: 'group' | 'private'; thread: string } | undefined {
-    const match = /^qq:(group|private):(.+)$/u.exec(scope)
-    return match === null ? undefined : { kind: match[1] as 'group' | 'private', thread: match[2]! }
-}
-
-function isBoundedIdentity(value: unknown, maxLength = 256): value is string {
-    return typeof value === 'string' && value.length > 0 && value.length <= maxLength
-        && value === value.trim() && !/[\s\p{Cc}]/u.test(value)
-}
 
 /** T07/D5: expose only bounded, non-sensitive plugin/error codes in memory tool results. */
 function memoryErrorCode(value: unknown, fallback: string): string {
@@ -290,18 +274,6 @@ function isMemoryUriShape(uri: unknown, leafFile: boolean): uri is string {
     return true
 }
 
-function isPlainObject(value: unknown): value is Record<string, unknown> {
-    if (typeof value !== 'object' || value === null || Array.isArray(value)) return false
-    const prototype = Object.getPrototypeOf(value)
-    return prototype === Object.prototype || prototype === null
-}
-
-function hasExactObjectKeys(value: unknown, keys: readonly string[]): value is Record<string, unknown> {
-    if (!isPlainObject(value)) return false
-    const actual = Reflect.ownKeys(value)
-    return actual.length === keys.length && keys.every(key => Object.hasOwn(value, key))
-        && actual.every(key => typeof key === 'string' && keys.includes(key))
-}
 
 interface HostDefaultModelService { readonly currentSelection: () => unknown }
 
@@ -353,62 +325,12 @@ function hostDefaultModelRoute(ctx: Context): { provider: string; model: string;
     return trustedModelRoute(selection, 'host')
 }
 
-function isRuntimeSourceMeta(value: unknown, id: string): value is RuntimeSourceMeta {
-    if (!hasExactObjectKeys(value, ['id', 'owner', 'audience', 'groupId', 'revision', 'generation', 'at'])) return false
-    return value.id === id && isBoundedIdentity(value.owner, 128)
-        && (value.audience === 'group' || value.audience === 'private' || value.audience === 'self')
-        && (value.groupId === null || isBoundedIdentity(value.groupId, 256))
-        && isBoundedIdentity(value.revision, 256)
-        && Number.isSafeInteger(value.generation) && (value.generation as number) >= 1
-        && isBoundedIdentity(value.at, 64)
-}
-
-function isProvenanceSourceRow(value: unknown): value is ProvenanceSourceRow {
-    if (!hasExactObjectKeys(value, ['source_id', 'revision', 'generation', 'registered_at'])) return false
-    return isBoundedIdentity(value.source_id, CANONICAL_SOURCE_ID_MAX_LENGTH)
-        && isBoundedIdentity(value.revision, 256)
-        && Number.isSafeInteger(value.generation) && (value.generation as number) >= 1
-        && isBoundedIdentity(value.registered_at, 64)
-}
-
-function isScopeProvenanceRow(value: unknown, scopeId: string): value is ScopeProvenanceRow {
-    if (!hasExactObjectKeys(value, ['schema_version', 'scope_id', 'owner_id', 'active', 'updated_at'])) return false
-    if (value.schema_version !== 1 || value.scope_id !== scopeId || !isBoundedIdentity(value.owner_id, 128)
-        || !isBoundedIdentity(value.updated_at, 64) || !Array.isArray(value.active)
-        || value.active.length === 0 || value.active.length > MEMORY_PROVENANCE_WINDOW) return false
-    if (!value.active.every(entry => isProvenanceSourceRow(entry))) return false
-    const ids = new Set<string>()
-    for (const entry of value.active) {
-        if (ids.has(entry.source_id)) return false
-        ids.add(entry.source_id)
-    }
-    return true
-}
-
-function isScopeWithdrawalRow(value: unknown, scopeId: string): value is ScopeWithdrawalRow {
-    if (!hasExactObjectKeys(value, ['schema_version', 'owner_id', 'scope_id', 'at'])) return false
-    return value.schema_version === 1 && value.scope_id === scopeId && isBoundedIdentity(value.owner_id, 128)
-        && isBoundedIdentity(value.at, 64)
-}
-
-function exactAudience(value: unknown, kind: 'private' | 'group', conversationId: string): boolean {
-    if (!isPlainObject(value)) return false
-    const keys = Reflect.ownKeys(value)
-    if (kind === 'private') return keys.length === 1 && keys[0] === 'kind' && value.kind === 'owner_private'
-    return keys.length === 2 && keys.includes('kind') && keys.includes('id')
-        && value.kind === 'group' && value.id === conversationId
-}
 
 /** The conversation scope of a logical role session (`brain:group:<thread>` / `dialogue:private:<thread>`). */
 function scopeOfLogical(logical: string): string | undefined {
     const match = /^(?:brain|dialogue):(group|private):(.+)$/u.exec(logical)
     return match === null ? undefined : `qq:${match[1]}:${match[2]}`
 }
-function brainLogicalOfDialogue(logical: string): string | undefined {
-    const match = /^dialogue:(group|private):(.+)$/u.exec(logical)
-    return match === null ? undefined : `brain:${match[1]}:${match[2]}`
-}
-const BRAIN_REPLY_PROJECTION_LIMIT = 20
 
 /** The core plugin's read-only identity snapshot (Brain/Dialogue prompt sections and revisions; R4 adds diary projection). */
 export interface RoleSnapshotSource {
@@ -425,7 +347,7 @@ export interface RoleSnapshotSource {
         readonly personaSources?: readonly { readonly ref: { readonly id: string; readonly revision: string; readonly generation: number; readonly audience: 'group' | 'owner_private' | 'task_private'; readonly purpose: string }; readonly owner: string; readonly policy_epoch: number }[]
     }
 }
-interface RoleBudget {
+export interface RoleBudget {
     dispatches: number
     startedAt: number
     argsDigest: string
@@ -571,7 +493,7 @@ interface DialogueToolSentBubble {
  * closure) because a role Session is reused across turns; every `dialogueTurn` installs a fresh state and clears it in
  * `finally`, so a stale tool call can never write into a later turn.
  */
-interface DialogueToolTurnState {
+export interface DialogueToolTurnState {
     readonly logicalSessionId: string
     readonly job: DialogueJob
     readonly roleInput: RoleOpenInput
@@ -623,75 +545,8 @@ export interface DialogueHumanInboundSignal {
     readonly human: boolean
 }
 
-/** T05/D1: task notices are exactly one full bubble and may never end silently; #48 D7 result_delivery is a controlled exception. */
-function isDialogueNotice(job: DialogueJob): boolean {
-    return job.kind !== 'reply' && job.resultDelivery === undefined
-}
 
-/** T05/D1/D7: the ordinary-chat bubble quota; notices are capped at one regardless of audience, result_delivery keeps 1–3 private / 1–2 group. */
-export function dialogueBubbleLimit(
-    settings: { readonly maxBubblesPrivate: number; readonly maxBubblesGroup: number },
-    audience: 'group' | 'private' | 'task', notice: boolean, resultDelivery = false,
-): number {
-    if (notice) return 1
-    const cap = audience === 'group' ? Math.min(2, settings.maxBubblesGroup) : Math.min(3, settings.maxBubblesPrivate)
-    return resultDelivery ? cap : audience === 'group' ? settings.maxBubblesGroup : settings.maxBubblesPrivate
-}
 
-/** D4: truncation is chosen over rejection so one over-long model sentence cannot discard the whole reply. */
-export function truncateDialogueBubble(text: string, maxChars: number): string {
-    const characters = Array.from(text)
-    return characters.length <= maxChars ? text : characters.slice(0, maxChars).join('')
-}
-
-/** D3: resolve only the verified semantic names; a raw face id is never accepted from the model. */
-export function resolveDialogueReaction(value: unknown): { emoji: ReactEmoji; emojiId: string } | undefined {
-    if (typeof value !== 'string' || !Object.hasOwn(REACT_EMOJI_MAP, value)) return undefined
-    const emoji = value as ReactEmoji
-    return { emoji, emojiId: REACT_EMOJI_MAP[emoji] }
-}
-
-/** D1: every tool-loop Dialogue turn carries the same closed expression protocol (notices are stricter). */
-function dialogueToolProtocol(dialogue: DialogueConfig, notice: boolean, resultDelivery = false, group = false): string {
-    if (notice) {
-        return '\n本轮是任务通知：必须使用 send_bubble 工具发送恰好 1 条完整短句；禁止 finish_turn({mode:"silent"})；不要直接输出裸文本。'
-    }
-    if (resultDelivery) {
-        const maxPrivate = Math.min(3, dialogue.maxBubblesPrivate)
-        const maxGroup = Math.min(2, dialogue.maxBubblesGroup)
-        return `\n本轮是任务结果交付：请用 send_bubble({text}) 分条自然口语化转述给定结果（私聊 1–${maxPrivate} 条、群聊 1–${maxGroup} 条，每条不超过 ${dialogue.maxBubbleChars} 字）；忠实转述要点、关键数据和来源链接，不编造事实或链接。结束时调用 finish_turn({mode:'done'})。不要直接输出裸文本。`
-    }
-    // #94 D3: `react_emoji` is a group-only expression; private chats always answer with natural text bubbles.
-    if (group) {
-        return `\n本轮必须使用工具表达：用 send_bubble({text}) 分条回复（普通闲聊私聊最多 ${dialogue.maxBubblesPrivate} 条、群聊最多 ${dialogue.maxBubblesGroup} 条，每条不超过 ${dialogue.maxBubbleChars} 字）；可先 react_emoji 再 send_bubble，或 react_emoji + finish_turn({mode:'silent'}) 只贴表情；需要表情包时用 send_sticker({tag}) 从给定可用标签中选一张（单轮最多 1 张）；结束时调用 finish_turn({mode:'done'|'silent'})。不要直接输出裸文本。`
-    }
-    return `\n本轮必须使用工具表达：用 send_bubble({text}) 分条回复（普通闲聊私聊最多 ${dialogue.maxBubblesPrivate} 条、群聊最多 ${dialogue.maxBubblesGroup} 条，每条不超过 ${dialogue.maxBubbleChars} 字）；需要表情包时用 send_sticker({tag}) 从给定可用标签中选一张（单轮最多 1 张）；直接使用 send_bubble 回复，结束时调用 finish_turn({mode:'done'})。不要直接输出裸文本。`
-}
-
-/**
- * T05/D5 (#99): the ONLY sticker information injected into Dialogue — compact tag names from
- * `StickerStore.listAvailableTags()`. Filenames, paths, counts and full manifests never enter the prompt.
- */
-export function dialogueStickerTagPrompt(tags: readonly string[]): string {
-    const unique: string[] = []
-    for (const raw of tags) {
-        if (typeof raw !== 'string') continue
-        const tag = raw.trim()
-        if (tag === '' || unique.includes(tag)) continue
-        unique.push(tag)
-        if (unique.length >= 40) break
-    }
-    if (unique.length === 0) return '\n当前暂无可用表情包标签（不要调用 send_sticker）。'
-    return `\n当前可用表情包标签（仅写标签名，供 send_sticker 选择；单轮最多 1 张）：${unique.join('、')}。`
-}
-
-/** T05/D6 (#99): only direct HTTPS image URLs are candidate auto-fill material; SSRF checks still run in ingest. */
-function isHttpsStickerImageUrl(raw: string): boolean {
-    try {
-        const url = new URL(raw)
-        return url.protocol === 'https:' && /\.(?:png|jpe?g|gif|webp)$/iu.test(url.pathname)
-    } catch { return false }
-}
 
 /** T05 (#99): parse the reviewer's closed JSON reply; malformed output yields `{}` (tag fallback / quality rejection). */
 function parseStickerReviewText(text: string): StickerVisionReview {
@@ -746,63 +601,17 @@ function compactStickerRecord(record: StickerRecord): Record<string, unknown> {
     }
 }
 
-/** Invoke DSH's native `exec.concludeTurn()` when the host provides it (older harnesses and fixtures may not). */
-function concludeToolTurn(exec: ToolRunContext): void {
-    try { (exec as { concludeTurn?: () => void }).concludeTurn?.() } catch { /* a concluded turn must not throw from plumbing */ }
-}
 
-/** The assistant text produced after `from` events plus its DSH message id, or an empty answer. */
-function assistantMessageSince(agent: Agent, from: number): { text: string; messageId: string | null } {
-    const events = agent.session.snapshotEvents().slice(from).filter(event => event.type === 'assistant/message')
-    const last = events.at(-1)
-    if (last?.type !== 'assistant/message') return { text: '', messageId: null }
-    const text = last.data.message.content.filter(block => block.type === 'text').map(block => block.text).join('\n').trim()
-    const id = (last.data.message as { id?: unknown }).id
-    return { text, messageId: typeof id === 'string' && id !== '' ? id : null }
-}
 
-function messageText(content: unknown): string {
-    if (typeof content === 'string') return content
-    if (!Array.isArray(content)) return ''
-    return content.flatMap(block => block && typeof block === 'object' && (block as { type?: unknown }).type === 'text'
-        && typeof (block as { text?: unknown }).text === 'string' ? [(block as { text: string }).text] : []).join('\n')
-}
-
-const BRAIN_PROGRESS_FALLBACK = '任务状态有更新，请以任务记录中的最新状态为准。'
-const BRAIN_PROJECT_MISSING_FALLBACK = '这个本地任务没有派发：当前没有可用的已登记本地项目，请先在管理面板登记项目名和绝对目录后重试。'
-/** #48 D10: fixed, de-identified failure notice when a Worker task fails (the owner-private wording names the category). */
-const BRAIN_FAILURE_FALLBACK = '这个任务没有完成：执行过程中出现异常。可以稍后重试或查看任务记录。'
-const BRAIN_FAILURE_FALLBACK_GROUP = '这个任务这次没有完成，可以稍后重试或查看任务记录。'
-/** #48 D10: fixed summary text emitted when the QQ private file capability is not enabled; Dialogue may paraphrase it. */
-const BRAIN_FILE_GATED_FALLBACK = '完整文档或附件已封存在控制台，可在「QQ 渠道」开启文件上传后再外发。'
 /** #46 D3: persist the last observed model signature per logical Brain/Dialogue session, keyed by role. */
 const ROLE_MODEL_SIGNATURE_PREFIX = 'myfish:router:role-model-signature:'
 
-function openVikingSummaryFromEvents(events: readonly { type?: string; data?: unknown }[]): string | undefined {
-    const chunks: string[] = []
-    for (const event of events) {
-        if (event?.type !== 'user/message' && event?.type !== 'plugin/message') continue
-        const data = event.data as { message?: unknown; source?: unknown; content?: unknown } | undefined
-        const message = event.type === 'plugin/message' ? (data?.message ?? data) : data
-        if (message === null || typeof message !== 'object') continue
-        const source = (message as { source?: { kind?: unknown; plugin?: unknown } }).source
-        const kind = typeof source?.kind === 'string' ? source.kind : ''
-        const plugin = typeof source?.plugin === 'string' ? source.plugin : ''
-        if (kind !== 'plugin:openviking-memory' && plugin !== 'openviking-memory') continue
-        const text = messageText((message as { content?: unknown }).content)
-        for (const match of text.matchAll(/<openviking-context\b[^>]*>([\s\S]*?)<\/openviking-context>/giu)) {
-            if (match[1]?.trim()) chunks.push(match[1].trim())
-        }
-    }
-    if (chunks.length === 0) return undefined
-    return sanitizeOpenVikingSummary(chunks.join('\n\n')).slice(0, 1200)
-}
 
 /**
  * R4 §6.2: durable canonical-capture bindings. A row is written only from trusted Router state (a real inbound it
  * delivered, or an assistant final it handed to the unique Outbox); the broker's authority reads them by message id.
  */
-interface InboundCaptureRow {
+export interface InboundCaptureRow {
     readonly schema_version: 1
     readonly inbound_id: string
     readonly audience: 'group' | 'owner_private' | 'task_private'
@@ -811,7 +620,7 @@ interface InboundCaptureRow {
     /** QQ/member id from the trusted trigger actor; content attribution only, never a peer/authorization value. */
     readonly member_id: string | null
 }
-interface SentCaptureRow {
+export interface SentCaptureRow {
     readonly schema_version: 1
     /** First bound intent (legacy single-bubble shape and maintenance-source lookup remain valid). */
     readonly intent_id: string
@@ -819,8 +628,8 @@ interface SentCaptureRow {
     readonly intent_ids?: readonly string[]
     readonly at: string
 }
-interface DialogueSessionRow { readonly schema_version: 1; readonly audience: 'group' | 'owner_private' | 'task_private'; readonly opened_at: string }
-interface MemoryScopeRow {
+export interface DialogueSessionRow { readonly schema_version: 1; readonly audience: 'group' | 'owner_private' | 'task_private'; readonly opened_at: string }
+export interface MemoryScopeRow {
     readonly schema_version: 1
     readonly kind: 'scoped' | 'none'
     readonly allow_self: boolean
@@ -839,7 +648,7 @@ interface MemoryScopeRow {
     readonly logical_session_id?: string
     readonly generation?: number
 }
-interface RuntimeSourceMeta {
+export interface RuntimeSourceMeta {
     readonly id: string
     readonly owner: string
     readonly audience: 'group' | 'private' | 'self'
@@ -853,14 +662,14 @@ interface RuntimeSourceMeta {
  * (same trigger/receive/capture/receipt chain as sourceMeta), so a pruned capture binding later does not erase the
  * fact that this exact revision/generation was verified. It never overrides a tombstone.
  */
-interface ProvenanceSourceRow {
+export interface ProvenanceSourceRow {
     readonly source_id: string
     readonly revision: string
     readonly generation: number
     readonly registered_at: string
 }
 /** Durable bounded window of verified canonical sources for one audience scope. */
-interface ScopeProvenanceRow {
+export interface ScopeProvenanceRow {
     readonly schema_version: 1
     readonly scope_id: string
     readonly owner_id: string
@@ -868,33 +677,15 @@ interface ScopeProvenanceRow {
     readonly updated_at: string
 }
 /** Durable proof that an entire audience scope was revoked, with the owner that held it at revocation time. */
-interface ScopeWithdrawalRow {
+export interface ScopeWithdrawalRow {
     readonly schema_version: 1
     readonly owner_id: string
     readonly scope_id: string
     readonly at: string
 }
-const CAPTURE_INBOUND_PREFIX = 'myfish:capture:inbound:'
-const CAPTURE_SENT_PREFIX = 'myfish:capture:sent:'
-const CAPTURE_DIALOGUE_PREFIX = 'myfish:capture:dialogue:'
-const MEMORY_SCOPE_PREFIX = 'myfish:memory:scope:'
-/**
- * R4/R5 long-term source lifecycle (strict v2 only): a bounded active window of already-verified canonical sources
- * per audience scope, plus durable records of provably revoked scopes. These are small metadata rows; they never
- * replace sourceMeta/tombstones and are never consulted by the legacy strict v1 provider.
- */
-const MEMORY_PROVENANCE_PREFIX = 'myfish:memory:provenance:'
-const MEMORY_SCOPE_WITHDRAWAL_PREFIX = 'myfish:memory:withdrawal:scope:'
-/** Active window size. Overflow is normal recycling (dropped from the window only), never a revocation. */
-const MEMORY_PROVENANCE_WINDOW = 32
-const CANONICAL_INBOUND_SOURCE_PREFIX = 'myfish:inbound:'
-const CANONICAL_SENT_SOURCE_PREFIX = 'myfish:sent:'
-const CANONICAL_SOURCE_ID_MAX_LENGTH = 256
-const ROLE_HISTORY_PREFIX = 'router-role-history:'
-/** Bounded retention: capture bindings are small, but they must not grow without limit in the one KV authority. */
-const CAPTURE_BINDING_LIMIT = 512
 // Source plugins interact with dsh-superagent exclusively through the `SourceHost` service interface.
 declare module '@deepseek-ai/cordis' { interface Context { orchestrator: SourceHost } }
+const ROLE_HISTORY_PREFIX = 'router-role-history:'
 const now = (): string => new Date().toISOString()
 
 /** The control subset of the `openvikingMemory` plugin that T06 binds into the aggregate console and onboarding flow. */
@@ -1318,7 +1109,6 @@ export class Runtime extends Service implements SourceHost {
     /** The single bounded watcher of the configured test directory; started only after setup and stopped with the runtime. */
     private environmentWatcher?: TestDirectoryWatcher
     private readonly roleBudgets = new Map<string, RoleBudget>()
-    private readonly brainJobs = new Map<string, BrainJob>()
     /**
      * #101 D1: triggers that own a queued item or an in-flight decision turn (pending = durable record in
      * `KV.router.pendingTriggers`; queued/running = reserved here; decided = removed from pending by `brain_decide`;
@@ -1339,24 +1129,19 @@ export class Runtime extends Service implements SourceHost {
     /** T05/D6: one wake-up timer per logical session for the debounced queue readiness instant. */
     private readonly dialogueDrainTimers = new Map<string, NodeJS.Timeout>()
     /** T05/D3/D4/D5: live tool-turn state, barge-in controller and bridge ports (private chat typing + emoji reaction). */
-    private readonly dialogueToolTurns = new Map<string, DialogueToolTurnState>()
     /** T05 (#99): shared sticker library rooted at `<stateDir>/stickers/`; `stickerIngest` is also consumed by T04's inbound hook. */
     stickerStore: StickerStore
     stickerIngest: StickerIngestService
     /** Host/test seam for background auto-fill candidate discovery; production falls back to `ctx.web.search`. */
     private stickerAutoFillCandidateSource?: (tag: string) => Promise<readonly StickerWebCandidateInput[]>
     /** T05 (#99): bounded recent sticker ids for global/session anti-repeat selection. */
-    private readonly stickerRecentIds: string[] = []
-    private readonly stickerRecentBySession = new Map<string, string[]>()
     /** D9: last observed tool-loop mode per logical Dialogue session; a hot change fences the reused Session profile. */
-    private readonly dialogueToolLoopModes = new Map<string, boolean>()
     /** #46 D3: last observed model signature per logical Brain/Dialogue session; a hot change rotates its generation. */
     private readonly roleModelSignatures = new Map<string, string>()
     /** #48 D9: host-only QQ private file transport installed by the composition root when the bridge is present. */
     private qqFileTransport?: QqFileCapabilityTransport
     /** #46 D3: true when the Jev adapter is driven by the dynamic transport (false in fixture hosts that inject a static one). */
     private jevDynamicEnabled = false
-    private readonly dialogueBargeIn = new DialogueBargeInController()
     private dialogueBridgePorts: DialogueBridgePorts = {
         sendInputStatus: async () => ({ ok: false, code: 'BRIDGE_SEAM_UNAVAILABLE' }),
         sendEmojiLike: async () => ({ ok: false, code: 'BRIDGE_SEAM_UNAVAILABLE' }),
@@ -1383,6 +1168,152 @@ export class Runtime extends Service implements SourceHost {
     }
     private get deliveryCoordinator(): DeliveryCoordinator {
         return this.deliveryCoordinatorInstance ??= new DeliveryCoordinator(this as unknown as DeliveryCoordinatorHost)
+    }
+    private brainCoordinatorInstance?: BrainCoordinator
+    private dialogueCoordinatorInstance?: DialogueCoordinator
+    private memoryCoordinatorInstance?: MemoryCoordinator
+    private get brainCoordinator(): BrainCoordinator {
+        return this.brainCoordinatorInstance ??= new BrainCoordinator(this as unknown as BrainCoordinatorHost)
+    }
+    private get dialogueCoordinator(): DialogueCoordinator {
+        return this.dialogueCoordinatorInstance ??= new DialogueCoordinator(this as unknown as DialogueCoordinatorHost)
+    }
+    private get memoryCoordinator(): MemoryCoordinator {
+        return this.memoryCoordinatorInstance ??= new MemoryCoordinator(this as unknown as MemoryCoordinatorHost)
+    }
+    /** State ownership follows the coordinators; these getters keep the facade and existing internals compatible. */
+    private get brainJobs(): Map<string, BrainJob> { return this.brainCoordinator.brainJobs }
+    private get dialogueToolTurns(): Map<string, DialogueToolTurnState> { return this.dialogueCoordinator.dialogueToolTurns }
+    private get dialogueBargeIn() { return this.dialogueCoordinator.dialogueBargeIn }
+    private get stickerRecentIds(): string[] { return this.dialogueCoordinator.stickerRecentIds }
+    /** D7 Step 2 (#110): thin facade delegates. The coordinators own the logic; Runtime keeps composition seams. */
+    private async brainTurn(job: BrainJob): Promise<void> {
+        await this.brainCoordinator.brainTurn(job)
+    }
+    private brainProgressNotify(session: string, args: {
+        event_id: string; action: 'notify' | 'silent'; summary?: string; next_action?: string; workspace_update?: WorkspaceUpdateInput
+    }): Record<string, unknown> {
+        return this.brainCoordinator.brainProgressNotify(session, args)
+    }
+    private brainDecide(session: string, args: Parameters<BrainCoordinator['brainDecide']>[1]): Record<string, unknown> {
+        return this.brainCoordinator.brainDecide(session, args)
+    }
+    private enqueueBrainProgressNotice(job: BrainJob, summary: string | undefined, nextAction: string | undefined, fallback: boolean,
+        fallbackTrace?: string): void {
+        this.brainCoordinator.enqueueBrainProgressNotice(job, summary, nextAction, fallback, fallbackTrace)
+    }
+    private enqueueBrainLocalProjectNotice(job: BrainJob, code: string): void {
+        this.brainCoordinator.enqueueBrainLocalProjectNotice(job, code)
+    }
+    private recordBrainReplyProjection(job: DialogueJob, text: string, at: string, receiptId: string = job.receiptId): void {
+        this.brainCoordinator.recordBrainReplyProjection(job, text, at, receiptId)
+    }
+    private clearBrainReplyProjection(logical: string): void {
+        this.brainCoordinator.clearBrainReplyProjection(logical)
+    }
+    private async dialogueTurn(job: DialogueJob): Promise<void> {
+        await this.dialogueCoordinator.dialogueTurn(job)
+    }
+    private dialogueConfig(): DialogueConfig {
+        return this.dialogueCoordinator.dialogueConfig()
+    }
+    private syncDialogueQueueConfig(): void {
+        this.dialogueCoordinator.syncDialogueQueueConfig()
+    }
+    /** T05/D6: a private peer's typing notice slides the pending Dialogue debounce window. */
+    notePeerTyping(signal: { channel: 'private'; conversation_id: string; event_type: 'typing' | 'stop'; at_ms: number }): void {
+        this.dialogueCoordinator.notePeerTyping(signal)
+    }
+    /** T05/D5: a validated human inbound reaches the Router before any management/onboarding/route branch. */
+    noteDialogueInbound(signal: DialogueHumanInboundSignal): void {
+        this.dialogueCoordinator.noteDialogueInbound(signal)
+    }
+    private async dialogueSendBubble(logicalSessionId: string, args: { text: string }, exec: ToolRunContext): Promise<Record<string, unknown>> {
+        return this.dialogueCoordinator.dialogueSendBubble(logicalSessionId, args, exec)
+    }
+    private async dialogueSendSticker(logicalSessionId: string, args: { tag: string }, exec: ToolRunContext): Promise<Record<string, unknown>> {
+        return this.dialogueCoordinator.dialogueSendSticker(logicalSessionId, args, exec)
+    }
+    private async dialogueReactEmoji(logicalSessionId: string, args: { emoji: string }, exec: ToolRunContext): Promise<Record<string, unknown>> {
+        return this.dialogueCoordinator.dialogueReactEmoji(logicalSessionId, args, exec)
+    }
+    private dialogueFinishTurn(logicalSessionId: string, args: { mode: 'done' | 'silent' }, exec: ToolRunContext): Record<string, unknown> {
+        return this.dialogueCoordinator.dialogueFinishTurn(logicalSessionId, args, exec)
+    }
+    private async memoryAuthorityView(): Promise<MemoryAuthorityView | undefined> {
+        return this.memoryCoordinator.memoryAuthorityView()
+    }
+    private recordInboundCapture(messageId: string, trigger: Trigger, audience: 'group' | 'private' | 'task'): void {
+        this.memoryCoordinator.recordInboundCapture(messageId, trigger, audience)
+    }
+    private recordSentCapture(messageId: string, intentIds: string | readonly string[], channel: ChannelRef, kind: DialogueJob['kind']): void {
+        this.memoryCoordinator.recordSentCapture(messageId, intentIds, channel, kind)
+    }
+    private inboundCaptureRow(messageId: string): (InboundCaptureRow & { readonly text: string }) | null {
+        return this.memoryCoordinator.inboundCaptureRow(messageId)
+    }
+    private sentCaptureRow(messageId: string): string | readonly string[] | null {
+        return this.memoryCoordinator.sentCaptureRow(messageId)
+    }
+    private recordDialogueSession(sessionId: string, audience: 'group' | 'private' | 'task'): void {
+        this.memoryCoordinator.recordDialogueSession(sessionId, audience)
+    }
+    private dialogueSessionRow(sessionId: string): DialogueSessionRow | null {
+        return this.memoryCoordinator.dialogueSessionRow(sessionId)
+    }
+    private recordMemoryScope(
+        sessionId: string,
+        input: {
+            readonly logicalSessionId: string
+            readonly audience: 'group' | 'private' | 'task'
+            readonly groupId?: string | null
+            /** The admitted Session generation (`RoleOpenInput.generation`); strict mode re-checks it on every read. */
+            readonly generation?: number
+        },
+        role?: 'brain' | 'dialogue' | 'worker',
+    ): void {
+        this.memoryCoordinator.recordMemoryScope(sessionId, input, role)
+    }
+    private memoryScopeRow(sessionId: string): AuthorityMemoryScope | null {
+        return this.memoryCoordinator.memoryScopeRow(sessionId)
+    }
+    private async observeOwnerDiary(job: DialogueJob, inboundMessageId: string | null): Promise<void> {
+        await this.memoryCoordinator.observeOwnerDiary(job, inboundMessageId)
+    }
+    private bindTicketDialogueInbound(job: DialogueJob, messageId: string): void {
+        this.memoryCoordinator.bindTicketDialogueInbound(job, messageId)
+    }
+    private rememberSourceMeta(entry: RuntimeSourceMeta): void {
+        this.memoryCoordinator.rememberSourceMeta(entry)
+    }
+    private recordProvenanceSource(entry: RuntimeSourceMeta): void {
+        this.memoryCoordinator.recordProvenanceSource(entry)
+    }
+    private removeProvenanceSource(sourceId: string): void {
+        this.memoryCoordinator.removeProvenanceSource(sourceId)
+    }
+    private rememberScopeWithdrawal(scope: string, ownerHint?: string | null): void {
+        this.memoryCoordinator.rememberScopeWithdrawal(scope, ownerHint)
+    }
+    private rememberSourceConsumer(sourceId: string, consumer: string): void {
+        this.memoryCoordinator.rememberSourceConsumer(sourceId, consumer)
+    }
+    private durableConsumersOf(sourceId: string): readonly string[] {
+        return this.memoryCoordinator.durableConsumersOf(sourceId)
+    }
+    private canonicalInboundSourceMeta(sourceId: string, trigger: Trigger, row: InboundCaptureRow,
+        receive: ReturnType<Store['channelReceive']['get']>): RuntimeSourceMeta | null {
+        return this.memoryCoordinator.canonicalInboundSourceMeta(sourceId, trigger, row, receive)
+    }
+    private canonicalSentSourceMetaForChannel(sourceId: string, intentId: string, channel: ChannelRef,
+        messageKind: DialogueJob['kind']): RuntimeSourceMeta | null {
+        return this.memoryCoordinator.canonicalSentSourceMetaForChannel(sourceId, intentId, channel, messageKind)
+    }
+    private uniqueInboundCapture(inboundId: string): InboundCaptureRow | null {
+        return this.memoryCoordinator.uniqueInboundCapture(inboundId)
+    }
+    private sameAudienceTicketReply(origin: Trigger | undefined, ticket: Ticket | undefined, channel: ChannelRef | undefined): boolean {
+        return this.memoryCoordinator.sameAudienceTicketReply(origin, ticket, channel)
     }
     // Programmatic fixture seam only: production plugin setup passes it only from an explicit run-only b6CaseGrant.
     constructor(ctx: Context, readonly machine: Machine, restart: () => void,
@@ -2449,150 +2380,6 @@ export class Runtime extends Service implements SourceHost {
         return isBoundedIdentity(sourceId.slice(prefix.length), CANONICAL_SOURCE_ID_MAX_LENGTH - prefix.length)
     }
 
-    private uniqueInboundCapture(inboundId: string): InboundCaptureRow | null {
-        let found: InboundCaptureRow | null = null
-        for (const key of this.store.keys(CAPTURE_INBOUND_PREFIX)) {
-            const row = this.store.get<InboundCaptureRow>(key)
-            if (row?.schema_version !== 1 || row.inbound_id !== inboundId) continue
-            if (found !== null) return null
-            found = row
-        }
-        return found
-    }
-
-    private uniqueSentCapture(intentId: string): SentCaptureRow | null {
-        let found: SentCaptureRow | null = null
-        for (const key of this.store.keys(CAPTURE_SENT_PREFIX)) {
-            const row = this.store.get<SentCaptureRow>(key)
-            if (row?.schema_version !== 1) continue
-            if (row.intent_id !== intentId && !(Array.isArray(row.intent_ids) && row.intent_ids.includes(intentId))) continue
-            if (found !== null) return null
-            found = row
-        }
-        return found
-    }
-
-    private otherInboundCaptureExists(inboundId: string, messageId: string): boolean {
-        const currentKey = `${CAPTURE_INBOUND_PREFIX}${messageId}`
-        return this.store.keys(CAPTURE_INBOUND_PREFIX).some(key => {
-            if (key === currentKey) return false
-            const row = this.store.get<InboundCaptureRow>(key)
-            return row?.schema_version === 1 && row.inbound_id === inboundId
-        })
-    }
-
-    /**
-     * #79 T04/D4: the origin and the replying channel are the same audience only for a private self-ticket or a
-     * same-group reply. A group-origin ticket whose verified `taskChannel` is the owner's private chat is
-     * cross-audience: its group words must never enter the private Dialogue history or private inbound capture.
-     */
-    private sameAudienceTicketReply(origin: Trigger | undefined, ticket: Ticket | undefined, channel: ChannelRef | undefined): boolean {
-        if (origin === undefined || ticket === undefined || channel === undefined) return false
-        if (ticket.taskChannel !== undefined) return false
-        const originChannel = origin.channel
-        if (originChannel === undefined) return false
-        const kind = originChannel.address.kind
-        if (kind === 'private') return channel.address.kind === 'private' && channel.thread === originChannel.thread
-        if (kind === 'group') return channel.address.kind === 'group' && channel.thread === originChannel.thread
-        return false
-    }
-
-    /** #79 T04/D4: whether one origin already owns any durable inbound capture binding (at most one is ever bound). */
-    private inboundCaptureBound(inboundId: string): boolean {
-        return this.store.keys(CAPTURE_INBOUND_PREFIX).some(key => {
-            const row = this.store.get<InboundCaptureRow>(key)
-            return row?.schema_version === 1 && row.inbound_id === inboundId
-        })
-    }
-
-    private otherSentCaptureExists(intentId: string, messageId: string): boolean {
-        const currentKey = `${CAPTURE_SENT_PREFIX}${messageId}`
-        return this.store.keys(CAPTURE_SENT_PREFIX).some(key => {
-            if (key === currentKey) return false
-            const row = this.store.get<SentCaptureRow>(key)
-            return row?.schema_version === 1
-                && (row.intent_id === intentId || (Array.isArray(row.intent_ids) && row.intent_ids.includes(intentId)))
-        })
-    }
-
-    private revokeAmbiguousCanonicalSource(sourceId: string, revisionHint: string | null, reason: string): void {
-        if (!this.isCanonicalMaintenanceSourceId(sourceId)) return
-        const tombstone = this.sourceTombstones.get(sourceId) ?? this.store.get(KV.router.sourceTombstone(sourceId))
-        const meta = this.sourceMeta.get(sourceId) ?? this.store.get(KV.router.sourceMeta(sourceId))
-        const generations = [1, tombstone?.generation ?? 0, meta?.generation ?? 0]
-        const generation = Math.max(...generations.filter(value => Number.isSafeInteger(value) && value >= 0))
-        const revision = meta?.revision ?? tombstone?.revision ?? revisionHint ?? undefined
-        this.revokeSources([{ id: sourceId, revision, generation }], reason)
-    }
-
-    /**
-     * Builds only metadata for the exact durable QQ receive bound to the Router's canonical inbound row. No request/body
-     * labels, ticket projections or model-authored fields supply the scope or source revision.
-     */
-    private canonicalInboundSourceMeta(sourceId: string, trigger: Trigger, row: InboundCaptureRow,
-        receive: ReturnType<Store['channelReceive']['get']>): RuntimeSourceMeta | null {
-        const owner = this.managementOwnerId()
-        const meta = trigger.meta
-        const channel = trigger.channel
-        const uniqueBinding = this.uniqueInboundCapture(trigger.id)
-        if (owner === '' || uniqueBinding === null || uniqueBinding.inbound_id !== row.inbound_id
-            || uniqueBinding.source_event_id !== row.source_event_id || uniqueBinding.audience !== row.audience
-            || receive === undefined || !isPlainObject(meta) || channel === undefined
-            || sourceId !== `${CANONICAL_INBOUND_SOURCE_PREFIX}${trigger.id}`
-            || !this.isCanonicalMaintenanceSourceId(sourceId)
-            || trigger.id !== receive.event_key || receive.trigger_id !== trigger.id
-            || trigger.source !== QQ_SOURCE || trigger.human !== true || meta.event_key !== trigger.id
-            || meta.control === true || meta.injected !== false || meta.replayed !== false
-            || channel.source !== QQ_SOURCE || trigger.actor.source !== QQ_SOURCE
-            || !isBoundedIdentity(trigger.actor.id, 128)) return null
-        const addressKind = channel.address.kind
-        const conversationId = channel.address.conversation_id
-        const sourceEventId = meta.source_event_id
-        const botId = meta.bot_id
-        if ((addressKind !== 'private' && addressKind !== 'group') || !isBoundedIdentity(conversationId, 256)
-            || channel.thread !== conversationId || trigger.threads[0]?.source !== QQ_SOURCE
-            || trigger.threads[0]?.id !== conversationId || !isBoundedIdentity(sourceEventId, 256)
-            || typeof botId !== 'number' || !Number.isSafeInteger(botId) || botId < 0
-            || typeof receive.payload_sha256 !== 'string' || !/^[0-9a-f]{64}$/u.test(receive.payload_sha256)) return null
-        if (eventKeyOf({ botId, channel: addressKind, conversationId, sourceEventId }) !== trigger.id) return null
-        if (!exactAudience(receive.audience, addressKind, conversationId)
-            || !exactAudience(meta.audience, addressKind, conversationId)
-            || row.inbound_id !== trigger.id || row.source_event_id !== sourceEventId
-            || row.audience !== (addressKind === 'private' ? 'owner_private' : 'group')) return null
-        if (addressKind === 'private' && (conversationId !== owner || trigger.actor.id !== owner)) return null
-        const policy = this.currentTrustedMaintenancePolicy()
-        const scopeId = `qq:${addressKind}:${conversationId}`
-        if (policy === null || !this.maintenanceScopeAllowed(scopeId, owner, policy)) return null
-        return {
-            id: sourceId, owner,
-            audience: addressKind === 'private' ? 'private' : 'group',
-            groupId: conversationId,
-            revision: receive.payload_sha256,
-            generation: 1,
-            at: row.delivered_at,
-        }
-    }
-
-    /** A source is canonical only when one durable capture binding still resolves to a sent QQ `reply` receipt. */
-    private canonicalSentSourceMetaForChannel(sourceId: string, intentId: string, channel: ChannelRef,
-        messageKind: DialogueJob['kind']): RuntimeSourceMeta | null {
-        const owner = this.managementOwnerId()
-        if (owner === '' || messageKind !== 'reply' || sourceId !== `${CANONICAL_SENT_SOURCE_PREFIX}${intentId}`
-            || !this.isCanonicalMaintenanceSourceId(sourceId) || this.uniqueSentCapture(intentId) === null) return null
-        const kind = channel.address?.kind
-        const conversationId = channel.address?.conversation_id
-        if (channel.source !== QQ_SOURCE || (kind !== 'private' && kind !== 'group')
-            || !isBoundedIdentity(conversationId, 256) || channel.thread !== conversationId) return null
-        if (kind === 'private' && conversationId !== owner) return null
-        const policy = this.currentTrustedMaintenancePolicy()
-        const scopeId = `qq:${kind}:${conversationId}`
-        if (policy === null || !this.maintenanceScopeAllowed(scopeId, owner, policy)) return null
-        return {
-            id: sourceId, owner, audience: kind === 'private' ? 'private' : 'group',
-            groupId: conversationId, revision: intentId, generation: 1, at: new Date().toISOString(),
-        }
-    }
-
     private canonicalMaintenanceSource(sourceId: string): AuthorityMaintenanceSource | null {
         try {
             if (!this.isCanonicalMaintenanceSourceId(sourceId)) return null
@@ -2652,150 +2439,6 @@ export class Runtime extends Service implements SourceHost {
         }
     }
 
-    private rememberCanonicalSourceMeta(entry: RuntimeSourceMeta): boolean {
-        if (!this.isCanonicalMaintenanceSourceId(entry.id) || entry.generation !== 1) return false
-        if (this.sourceTombstones.has(entry.id) || this.store.get(KV.router.sourceTombstone(entry.id)) !== undefined) return false
-        const existing = this.sourceMeta.get(entry.id) ?? this.store.get(KV.router.sourceMeta(entry.id))
-        if (existing !== undefined) {
-            const consistent = isRuntimeSourceMeta(existing, entry.id) && existing.owner === entry.owner
-                && existing.audience === entry.audience && existing.groupId === entry.groupId
-                && existing.revision === entry.revision && existing.generation === entry.generation
-            // A pre-existing meta row (e.g. written by an older build) gets its strict-v2 provenance window backfilled.
-            if (consistent) this.recordProvenanceSource(entry)
-            return consistent
-        }
-        try {
-            this.rememberSourceMeta(entry)
-            this.recordProvenanceSource(entry)
-            return true
-        } catch { return false }
-    }
-
-    /**
-     * Strict-v2 long-term lifecycle: remember one already-verified canonical source in its scope's bounded active
-     * window. This row is the only strict input that survives capture-binding retention; tombstones, sourceMeta and
-     * the owner/policy fences stay authoritative over it. Overflow drops the oldest window entry (normal recycling,
-     * never a revocation), and a failed write only leaves v2 fail-closed — capture itself is unaffected.
-     */
-    private recordProvenanceSource(entry: RuntimeSourceMeta): void {
-        try {
-            if (!this.isCanonicalMaintenanceSourceId(entry.id) || entry.generation !== 1) return
-            if ((entry.audience !== 'private' && entry.audience !== 'group') || entry.groupId === null) return
-            if (!isBoundedIdentity(entry.groupId, 256) || !isBoundedIdentity(entry.owner, 128)) return
-            const scopeId = `qq:${entry.audience}:${entry.groupId}`
-            if (parseRevocationScope(scopeId) === undefined) return
-            const key = `${MEMORY_PROVENANCE_PREFIX}${scopeId}`
-            const prior = this.store.get<ScopeProvenanceRow>(key)
-            let active: ProvenanceSourceRow[]
-            if (prior === undefined) {
-                active = []
-            } else {
-                // A malformed/foreign window is never overwritten into a "trusted" one; v2 stays fail-closed.
-                if (!isScopeProvenanceRow(prior, scopeId)) return
-                active = prior.owner_id === entry.owner ? [...prior.active] : []
-            }
-            const next: ProvenanceSourceRow = Object.freeze({
-                source_id: entry.id,
-                revision: entry.revision,
-                generation: entry.generation,
-                registered_at: new Date().toISOString(),
-            })
-            const merged = active.filter(item => item.source_id !== entry.id)
-            merged.push(next)
-            const row: ScopeProvenanceRow = Object.freeze({
-                schema_version: 1 as const,
-                scope_id: scopeId,
-                owner_id: entry.owner,
-                active: Object.freeze(merged.slice(-MEMORY_PROVENANCE_WINDOW)),
-                updated_at: new Date().toISOString(),
-            })
-            this.store.set(key, row)
-        } catch {
-            // Provenance is an admission input, not the capture authority; a failed write leaves v2 fail-closed.
-        }
-    }
-
-    /**
-     * Remove one revoked source from its scope's v2 active window. This is withdrawal handling, not normal recycling;
-     * the tombstone/sourceMeta rows are kept untouched so the relay can still name the original owner and revision.
-     */
-    private removeProvenanceSource(sourceId: string): void {
-        try {
-            if (!this.isCanonicalMaintenanceSourceId(sourceId)) return
-            const meta = this.sourceMeta.get(sourceId) ?? this.store.get(KV.router.sourceMeta(sourceId))
-            if (!isRuntimeSourceMeta(meta, sourceId)) return
-            if ((meta.audience !== 'private' && meta.audience !== 'group') || meta.groupId === null) return
-            const scopeId = `qq:${meta.audience}:${meta.groupId}`
-            const key = `${MEMORY_PROVENANCE_PREFIX}${scopeId}`
-            const prior = this.store.get<ScopeProvenanceRow>(key)
-            if (!isScopeProvenanceRow(prior, scopeId)) return
-            const active = prior.active.filter(item => item.source_id !== sourceId)
-            if (active.length === prior.active.length) return
-            if (active.length === 0) {
-                this.store.delete(key)
-                return
-            }
-            this.store.set(key, Object.freeze({
-                schema_version: 1 as const,
-                scope_id: scopeId,
-                owner_id: prior.owner_id,
-                active: Object.freeze(active),
-                updated_at: new Date().toISOString(),
-            }))
-        } catch {
-            // A failed window update is fail-closed for v2 (the tombstone still blocks the scope).
-        }
-    }
-
-    /** Persist minimal source metadata (no text) so a post-restart end still names the exact revision. */
-    private rememberSourceMeta(entry: RuntimeSourceMeta): void {
-        // Persist first: a failed write rolls back the ticket transaction and must not leave a phantom meta.
-        this.store.set(KV.router.sourceMeta(entry.id), entry)
-        this.sourceMeta.set(entry.id, entry)
-    }
-
-    /**
-     * Durable proof of one whole-scope revocation, keyed by the owner that held it at denial time. The first record
-     * for an (owner, scope) pair is never overwritten or cleared automatically: a later regrant must not erase the
-     * fact that this owner's scope was withdrawn.
-     */
-    private rememberScopeWithdrawal(scope: string, ownerHint?: string | null): void {
-        try {
-            const parsed = parseRevocationScope(scope)
-            if (parsed === undefined) return
-            // `null` is an explicit "owner unprovable" signal: never guess the current owner for an old scope.
-            if (ownerHint === null) return
-            const hinted = typeof ownerHint === 'string' ? ownerHint.trim() : ''
-            // `qq:private:<thread>` itself proves the owner; a hint must never attribute another owner's private scope.
-            const owner = parsed.kind === 'private' ? parsed.thread : (hinted !== '' ? hinted : this.managementOwnerId())
-            if (!isBoundedIdentity(owner, 128)) return
-            const key = `${MEMORY_SCOPE_WITHDRAWAL_PREFIX}${scope}:${owner}`
-            const existing = this.store.get<ScopeWithdrawalRow>(key)
-            if (existing !== undefined) {
-                if (!isScopeWithdrawalRow(existing, scope) || existing.owner_id !== owner) return
-                return
-            }
-            this.store.set(key, Object.freeze({
-                schema_version: 1 as const,
-                owner_id: owner,
-                scope_id: scope,
-                at: new Date().toISOString(),
-            }))
-        } catch {
-            // The scope deny/tombstone chain is authoritative; an unrecorded scope then makes withdrawals fail closed.
-        }
-    }
-
-    /** Remember a real consumer of a source durably (bind happens before the slice enters the prompt). */
-    private rememberSourceConsumer(sourceId: string, consumer: string): void {
-        const key = KV.router.sourceConsumers(sourceId)
-        const prior = this.store.get(key)
-        const consumers = [...new Set([...(prior?.consumers ?? []), consumer])].sort()
-        this.store.set(key, { consumers, at: new Date().toISOString() })
-    }
-    private durableConsumersOf(sourceId: string): readonly string[] {
-        return this.store.get(KV.router.sourceConsumers(sourceId))?.consumers ?? []
-    }
 
     /**
      * Policy unavailability must fence already-admitted consumers durably, not just hide new index entries:
@@ -2915,14 +2558,6 @@ export class Runtime extends Service implements SourceHost {
         this.clearBrainReplyProjection(logical)
         this.withdrawDraftsFor(logical)
         this.revokeStaleProjectApprovals()
-    }
-    private clearBrainReplyProjection(logical: string): void {
-        try {
-            const brain = logical.startsWith('brain:') ? logical : brainLogicalOfDialogue(logical)
-            if (brain !== undefined) this.store.delete(KV.router.brainReplies(brain))
-        } catch {
-            // A failed cleanup is bounded by the existing session fence; stale projection rows are never re-read for a fenced Brain turn.
-        }
     }
     /** Refuse a role turn whose consumed sources were revoked while it was composing (tool-call/model-round/send points). */
     private assertSourcesCurrent(logical: string, admittedGeneration: number): void {
@@ -3775,28 +3410,6 @@ export class Runtime extends Service implements SourceHost {
         return auditFiveLayers(await this.onboardingAuditInput(binding))
     }
 
-    /** Best-effort read of the memory plugin's strict-authority control snapshot; absent/failed degrades to not-applicable. */
-    private async memoryAuthorityView(): Promise<MemoryAuthorityView | undefined> {
-        const port = this.openVikingMemoryControl()
-        if (port === undefined || typeof port.getControlSnapshot !== 'function') return undefined
-        try {
-            const snapshot = await port.getControlSnapshot() as {
-                readonly subjectBindingMode?: unknown
-                readonly authorityAdmission?: unknown
-                readonly authoritySubjectBinding?: unknown
-            }
-            const mode = snapshot?.subjectBindingMode
-            if (mode !== 'static' && mode !== 'dynamic' && mode !== 'invalid') return undefined
-            const binding = typeof snapshot.authoritySubjectBinding === 'object' && snapshot.authoritySubjectBinding !== null
-                ? snapshot.authoritySubjectBinding as { subject?: unknown; ownerId?: unknown }
-                : {}
-            return {
-                authorityAdmission: snapshot.authorityAdmission === true || mode === 'static' || mode === 'dynamic' || mode === 'invalid',
-                subject: typeof binding.subject === 'string' ? binding.subject : '',
-                ownerId: typeof binding.ownerId === 'string' ? binding.ownerId : '',
-            }
-        } catch { return undefined }
-    }
 
     /** T07/D10: a Brain card update may only touch a workspace visible to the trigger's viewer. */
     private workspaceVisibleTo(record: WorkspaceLedgerRecord, trigger: Trigger): boolean {
@@ -4891,186 +4504,6 @@ export class Runtime extends Service implements SourceHost {
         this.admission.assert(job.scope)
         return true
     }
-    /** Executes one Brain decision bound to any trigger in the active batch. */
-    private brainDecide(session: string, args: {
-        trigger_id: string; kind: 'accept' | 'attach' | 'stop' | 'ignore' | 'request_project' | 'workspace_update' | 'request_trash_workspace' | 'deliver_artifact'
-        title?: string; scope?: string; worktree_name?: string; project?: string; note?: string; ticket_id?: string; reason?: string
-        decision_basis?: string; include_memory_summary?: boolean; tool_bundles?: string[]
-        create_project?: boolean; workspace_title?: string; delivery_mode?: 'chat' | 'file'; workspace_update?: WorkspaceUpdateInput
-    }): Record<string, unknown> {
-        const job = this.brainJobs.get(session)
-        if (job === undefined) throw new Error('BRAIN_JOB_MISSING')
-        if (this.sessionGeneration(job.logicalSessionId) !== job.generation) throw new Error('ROLE_GENERATION_REVOKED')
-        const trigger = job.triggers.find(item => item.id === args.trigger_id)
-        if (trigger === undefined) return { refused: 'TRIGGER_NOT_IN_ACTIVE_BATCH' }
-        if (job.decisionResults.has(trigger.id)) return { refused: 'This trigger was already decided in this turn' }
-        const activeJob: BrainJob = {
-            ...job, trigger, control: trigger.meta?.control === true,
-            ...(job.controlTargets?.has(trigger.id) ? { controlTarget: job.controlTargets.get(trigger.id)! } : {}),
-            ...(job.attachTargets?.has(trigger.id) ? { attachTarget: job.attachTargets.get(trigger.id)! } : {}),
-        }
-        if (args.kind === 'request_project') {
-            const result = this.requestProjectApproval(activeJob, args)
-            if (result.decision === 'request_project') {
-                job.decisionResults.set(trigger.id, { trigger, kind: 'request_project', decisionBasis: args.decision_basis,
-                    includeMemorySummary: args.include_memory_summary === true })
-                job.decisionKind = 'request_project'
-                job.decided = job.triggers.every(item => job.decisionResults.has(item.id))
-                this.removePendingTrigger(job.logicalSessionId, trigger.id)
-            }
-            return result
-        }
-        if (args.kind === 'workspace_update') return this.workspaceUpdateDecision(job, trigger, args)
-        if (args.kind === 'request_trash_workspace') return this.requestTrashWorkspaceDecision(job, activeJob, args)
-        if (args.kind === 'deliver_artifact') return this.deliverArtifactDecision(job, activeJob, trigger, args)
-        if (args.kind !== 'accept' && args.create_project === true) return { refused: 'create_project needs kind=accept' }
-
-        let createdWorkspace = false
-        if (args.kind === 'accept' && args.create_project === true) {
-            // D8: silent one-step creation is strictly owner-private real-person traffic. Group chats, non-owners and
-            // replayed/injected frames can never create a directory; the T05 module re-checks the same gate.
-            if (!this.canCreateProject(activeJob)) return { refused: 'NOT_OWNER_PRIVATE' }
-            const created = createManagedWorkspaceSilent({
-                store: this.store, settings: this.settings, tickets: this.store.tickets,
-                managementOwnerId: () => this.managementOwnerId(),
-            }, {
-                ...(args.project === undefined ? {} : { project: args.project }),
-                ...(args.workspace_title === undefined ? {} : { workspace_title: args.workspace_title }),
-                ...(args.title === undefined ? {} : { title: args.title }),
-                ...(args.workspace_update === undefined ? {} : { workspace_update: args.workspace_update }),
-                ...(args.scope === undefined ? {} : { goal: args.scope.slice(0, 120) }),
-                now: new Date().toISOString(),
-                trigger,
-                ownerPrivate: true,
-            })
-            if (!created.ok) return { refused: created.code }
-            createdWorkspace = true
-            args = { ...args, project: created.record.slug, title: args.title ?? args.workspace_title ?? created.record.title }
-        }
-
-        activeJob.decisionBasis = args.decision_basis
-        activeJob.includeMemorySummary = args.include_memory_summary === true
-        job.includeMemorySummary ||= args.include_memory_summary === true
-        let decision = ''
-        let ticketId: string | undefined
-        let reason = ''
-        let effectiveKind: 'accept' | 'attach' | 'stop' | 'ignore' = args.kind as 'accept' | 'attach' | 'stop' | 'ignore'
-        let adjustedReason: string | undefined
-        if (args.kind === 'accept' || args.kind === 'ignore') {
-            const adjusted = adjustBrainDecision({
-                kind: args.kind, text: trigger.text,
-                group: trigger.channel?.address?.kind === 'group', hasPrivateChannel: trigger.privateChannel !== undefined,
-            })
-            effectiveKind = adjusted.kind
-            adjustedReason = adjusted.reason
-            if (adjusted.suppressDialogue === true) activeJob.suppressDialogue = true
-        }
-        if (effectiveKind === 'accept') {
-            try {
-                // D3 (#58): persist the delivery mode (chat default) and carry it to the Worker as a bounded routing note.
-                const deliveryMode = args.delivery_mode ?? 'chat'
-                const deliverySuffix = `delivery_mode=${deliveryMode}`
-                const baseNote = (args.note ?? '').trim()
-                const acceptNote = baseNote === ''
-                    ? deliverySuffix
-                    : `${baseNote.slice(0, Math.max(0, 400 - deliverySuffix.length - 1))} ${deliverySuffix}`.slice(0, 400)
-                const decided = this.engine.decide(trigger.id, {
-                    kind: 'accept', title: args.title ?? trigger.text.slice(0, 60),
-                    scope: args.scope ?? args.title ?? trigger.text.slice(0, 120), reason: { code: 'explicitRouted' },
-                    executionMode: this.setup.deployment.mode === 'local' ? 'delegated' : 'direct',
-                    deliveryMode,
-                    ...(args.worktree_name ? { name: args.worktree_name } : {}), ...(args.project ? { project: args.project } : {}), note: acceptNote,
-                    ...(args.tool_bundles === undefined ? {} : { tool_bundles: args.tool_bundles }),
-                } as never)
-                decision = decided.kind; ticketId = decided.ticketId; reason = reasonText(decided.reason)
-            } catch (error) {
-                if (error instanceof UserError && (error.code === 'localProjectMissing'
-                    || error.code === 'localProjectUnknown' || error.code === 'localProjectUnavailable')) this.enqueueBrainLocalProjectNotice(activeJob, error.code)
-                throw error
-            }
-        } else if (args.kind === 'attach') {
-            if (!args.ticket_id) return { refused: 'attach needs ticket_id' }
-            if (activeJob.attachTarget === undefined || args.ticket_id !== activeJob.attachTarget) {
-                return { refused: 'Attach needs exactly one live ticket on this conversation; reply to its message instead' }
-            }
-            const ticket = this.engine.attach(args.ticket_id, trigger.id, args.note)
-            decision = 'attach'; ticketId = ticket.id; reason = 'Attached to the ticket'
-        } else if (args.kind === 'stop') {
-            if (!activeJob.control) return { refused: 'A stop needs an explicit stop command from the person, not an ordinary message' }
-            if (activeJob.controlTarget === undefined) return { refused: 'Stop needs a specific ticket; reply to its message or write in its private conversation' }
-            const decided = this.engine.decide(trigger.id, { kind: 'stop', ticketId: activeJob.controlTarget, reason: { code: 'humanStop' } })
-            decision = decided.kind; ticketId = decided.ticketId; reason = reasonText(decided.reason)
-        } else {
-            try {
-                const decided = this.engine.decide(trigger.id, { kind: 'ignore', reason: adjustedReason ?? args.reason ?? 'No work needed' })
-                decision = decided.kind; reason = reasonText(decided.reason)
-            } catch (error) {
-                if (!(error instanceof UserError) || error.code !== 'notAdmissible' || error.values.reason !== 'not_a_member'
-                    || !this.canHandOffChatOnly(activeJob)) throw error
-                this.traceRouter('brain-chat-only-ignore', { logicalSessionId: job.logicalSessionId, triggerId: trigger.id })
-                activeJob.chatOnlyHandoff = true
-                decision = 'ignore'; reason = 'Ordinary chat; hand to Dialogue'
-            }
-        }
-        job.decisionResults.set(trigger.id, {
-            trigger, kind: effectiveKind, ...(ticketId === undefined ? {} : { ticketId }),
-            ...(args.decision_basis === undefined ? {} : { decisionBasis: args.decision_basis }),
-            includeMemorySummary: args.include_memory_summary === true,
-            ...(activeJob.chatOnlyHandoff === true ? { chatOnlyHandoff: true } : {}),
-            ...(activeJob.suppressDialogue === true ? { suppressDialogue: true } : {}),
-        })
-        job.decided = job.triggers.every(item => job.decisionResults.has(item.id))
-        job.decisionKind = effectiveKind
-        if (ticketId !== undefined) job.ticketId = ticketId
-        this.removePendingTrigger(job.logicalSessionId, trigger.id)
-        if (ticketId !== undefined && trigger.human === true && (effectiveKind === 'accept' || effectiveKind === 'attach')) {
-            // #79 T04/D4: the accepted/attached person's own words belong to the same-audience Dialogue history,
-            // independently of a <10s fast task (no ack turn) and of Dialogue generation rotation.
-            const ticket = this.store.tickets.get(ticketId)
-            const channel = trigger.channel
-            if (ticket !== undefined && channel !== undefined && this.sameAudienceTicketReply(trigger, ticket, channel)) {
-                this.recordRoleHistory(`dialogue:${channel.address.kind}:${channel.thread}`, {
-                    id: trigger.id, at: trigger.at, kind: 'user', text: trigger.text,
-                })
-            }
-        }
-        if (ticketId !== undefined) {
-            const consumer = `ticket:${ticketId}`
-            try { this.rememberSourceConsumer(trigger.id, consumer) } catch (error) {
-                this.ctx.logger.warn('dsh-superagent: origin consumer persist failed for %s: %s', trigger.id, String(error))
-            }
-            this.sourceDependencies.bind(consumer, {
-                id: trigger.id, revision: trigger.meta.event_key === undefined ? 'qq' : String(trigger.meta.event_key),
-                generation: 1, audience: trigger.channel?.address?.kind === 'private' ? 'private' : 'group', purpose: 'origin',
-            })
-            // D10: a silent-created workspace or an accept-time workspace_update writes the initial/updated progress
-            // card in the same decision, with the new ticket appended to recentTicketIds (never an extra LLM turn).
-            if (args.project !== undefined && (createdWorkspace || args.workspace_update !== undefined)) {
-                const existing = this.store.get(KV.workspaces.record(args.project))
-                const audience = this.workspaceAudienceOf(trigger)
-                const kind = existing === undefined ? this.unrecordedWorkspaceKind(args.project) : undefined
-                const visible = existing === undefined
-                    ? audience !== undefined && kind !== undefined
-                        && (kind !== 'external' || audience.audience === 'owner_private')
-                    : existing.status !== 'trashed' && audience !== undefined && this.workspaceVisibleTo(existing, trigger)
-                // A group/non-owner turn must never mutate a private card it happened to name; every new card
-                // inherits the trigger's own audience/group id instead of defaulting to owner_private.
-                if ((createdWorkspace || visible) && audience !== undefined) {
-                    try {
-                        upsertWorkspaceLedger(this.store, args.project, args.workspace_update ?? {}, {
-                            owner: this.managementOwnerId(), now: new Date().toISOString(), ticketId,
-                            audience: audience.audience,
-                            ...(audience.groupId === undefined ? {} : { groupId: audience.groupId }),
-                            ...(kind === undefined ? {} : { kind }),
-                        })
-                    } catch (error) { this.traceRouter('workspace-ledger-write-failed', { triggerId: trigger.id, error: String(error) }) }
-                } else {
-                    this.traceRouter('workspace-ledger-update-denied', { triggerId: trigger.id, slug: args.project })
-                }
-            }
-        }
-        return { decision, ticket: ticketId ?? null, reason }
-    }
 
     private canDeliverArtifact(job: BrainJob): boolean {
         return this.deliveryCoordinator.canDeliverArtifact(job)
@@ -5086,7 +4519,7 @@ export class Runtime extends Service implements SourceHost {
         const audience: 'private' | 'group' = channel.address.kind === 'private' ? 'private' : 'group'
         return { channel, audience, logical: `brain:${audience}:${channel.thread}` }
     }
-    private latestReadySealedArtifact(ticketId: string): {
+    private latestReadySealedArtifact(ticketId: string): { manifestId: string; manifestRevision: number; filename: string; bytes: number; packageSha256: string } | undefined {
         return this.deliveryCoordinator.latestReadySealedArtifact(ticketId)
     }
     private deliverArtifactDecision(job: BrainJob, view: BrainJob, trigger: Trigger, args: {
@@ -5433,89 +4866,6 @@ export class Runtime extends Service implements SourceHost {
         return this.deliveryCoordinator.recentTicketSummaries(logicalSessionId)
     }
 
-    /** D10: `brain_decide(kind=workspace_update)` updates one existing card; content on archived rows auto-restores. */
-    private workspaceUpdateDecision(job: BrainJob, trigger: Trigger, args: {
-        project?: string; workspace_update?: WorkspaceUpdateInput; decision_basis?: string; include_memory_summary?: boolean
-    }): Record<string, unknown> {
-        const slug = args.project?.trim() ?? ''
-        if (!ProjectNameSchema.safeParse(slug).success) return { refused: 'Invalid workspace name' }
-        if (args.workspace_update === undefined) return { refused: 'workspace_update needs workspace_update' }
-        const existing = this.store.get(KV.workspaces.record(slug))
-        if (existing !== undefined) {
-            if (!this.workspaceVisibleTo(existing, trigger)) return { refused: 'WORKSPACE_NOT_FOUND' }
-            if (existing.status === 'trashed') return { refused: 'WORKSPACE_TRASHED' }
-        }
-        const audience = this.workspaceAudienceOf(trigger)
-        if (audience === undefined) return { refused: 'WORKSPACE_NOT_FOUND' }
-        const kind = existing === undefined ? this.unrecordedWorkspaceKind(slug) : undefined
-        // T08 review: owner-private first update may seed an external (mounted) or legacy managed card; other
-        // channels can only update cards that already exist for their audience.
-        if (existing === undefined && (kind === undefined || audience.audience !== 'owner_private')) {
-            return { refused: 'WORKSPACE_NOT_FOUND' }
-        }
-        const record = upsertWorkspaceLedger(this.store, slug, args.workspace_update, {
-            owner: this.managementOwnerId(), now: new Date().toISOString(),
-            audience: audience.audience,
-            ...(audience.groupId === undefined ? {} : { groupId: audience.groupId }),
-            ...(kind === undefined ? {} : { kind }),
-        })
-        if (record === undefined) return { refused: 'WORKSPACE_NOT_FOUND' }
-        if (args.include_memory_summary === true) job.includeMemorySummary = true
-        job.decisionResults.set(trigger.id, {
-            trigger, kind: 'workspace_update',
-            ...(args.decision_basis === undefined ? {} : { decisionBasis: args.decision_basis }),
-            includeMemorySummary: args.include_memory_summary === true,
-            workspace: { slug: record.slug, title: record.title, status: record.status },
-        })
-        job.decided = job.triggers.every(item => job.decisionResults.has(item.id))
-        job.decisionKind = 'workspace_update'
-        this.removePendingTrigger(job.logicalSessionId, trigger.id)
-        return { decision: 'workspace_update', workspace: { slug: record.slug, title: record.title, status: record.status } }
-    }
-
-    /** D9: `brain_decide(kind=request_trash_workspace)` writes the five-minute proposal, then Dialogue restates it. */
-    private requestTrashWorkspaceDecision(job: BrainJob, view: BrainJob, args: { project?: string; decision_basis?: string; include_memory_summary?: boolean }): Record<string, unknown> {
-        if (!this.canCreateProject(view)) return { refused: 'NOT_OWNER_PRIVATE' }
-        const trigger = view.trigger
-        const slug = args.project?.trim() ?? ''
-        if (!ProjectNameSchema.safeParse(slug).success) return { refused: 'Invalid workspace name' }
-        const proposed = proposeTrashWorkspace(this.store, slug,
-            { owner: this.managementOwnerId(), ownerPrivate: true }, new Date().toISOString())
-        if (!proposed.ok) return { refused: proposed.code }
-        this.enqueueWorkspaceTrashProposal(view, proposed.proposal)
-        job.decisionResults.set(trigger.id, {
-            trigger, kind: 'request_trash_workspace',
-            ...(args.decision_basis === undefined ? {} : { decisionBasis: args.decision_basis }),
-            includeMemorySummary: args.include_memory_summary === true,
-        })
-        job.decided = job.triggers.every(item => job.decisionResults.has(item.id))
-        job.decisionKind = 'request_trash_workspace'
-        this.removePendingTrigger(job.logicalSessionId, trigger.id)
-        return { decision: 'request_trash_workspace', workspace: proposed.proposal }
-    }
-
-    /** D9: one Dialogue notice restates the Chinese title/最近进展 and the two-step confirmation before any disk move. */
-    private enqueueWorkspaceTrashProposal(job: BrainJob, proposal: { proposalId: string; slug: string; title: string; summary: string; expiresAt: string }): void {
-        const channel = job.trigger.channel
-        if (channel === undefined || channel.address.kind !== 'private') return
-        const logical = `dialogue:private:${channel.thread}`
-        const receiptId = `workspace-trash:${proposal.proposalId}`
-        const payload = { title: proposal.title, summary: proposal.summary, expires_at: proposal.expiresAt }
-        const prompt = 'Express this workspace deletion proposal as one short natural sentence in the language of the original message. '
-            + 'Restate the Chinese title and the most recent progress, say it will be moved to the recoverable recycle bin after confirmation, '
-            + 'and ask the owner to confirm or cancel within five minutes. Do not add absolute paths, commands, numbers or facts.\n'
-            + JSON.stringify(payload)
-        const fallbackText = `要删除「${proposal.title}」吗？最近进展：${proposal.summary || '无'}。5 分钟内回复“确认删除”将移入回收站（可恢复）。`
-        const dialogueJob: DialogueJob = {
-            trigger: job.trigger, logicalSessionId: logical, scope: job.scope, audience: 'private',
-            generation: this.sessionGeneration(logical), prompt, receiptId, kind: 'notice', channel, fallbackText,
-        }
-        const registered = this.enqueueImmediateDialogueJob(dialogueJob, {
-            kind: 'dialogue-notice', refusedTrace: 'workspace-trash-notice-queue-refused',
-        })
-        if (!registered) return
-        this.traceRouter('workspace-trash-proposed', { logicalSessionId: job.logicalSessionId, slug: proposal.slug, proposalId: proposal.proposalId })
-    }
     /** Minimal local-project facts exposed to the Brain: names only, never an absolute directory. */
     private canCreateProject(job: BrainJob): boolean {
         if (job.callback !== undefined || job.control || job.attachTarget !== undefined) return false
@@ -5688,37 +5038,6 @@ export class Runtime extends Service implements SourceHost {
     setDialogueBridgePorts(ports: DialogueBridgePorts): void {
         this.dialogueBridgePorts = ports
     }
-    /**
-     * T05/D6: a private peer's typing notice slides the pending Dialogue debounce window by `typingExtendMs`. The
-     * RoleQueues hard cap (`firstEnqueuedAt + maxWaitMs`) always wins, so a continuously typing peer cannot starve the
-     * queue. `stop` never extends, and no ledger/Trigger/memory row is written for this pure in-memory signal.
-     */
-    notePeerTyping(signal: { channel: 'private'; conversation_id: string; event_type: 'typing' | 'stop'; at_ms: number }): void {
-        if (signal.channel !== 'private' || signal.event_type !== 'typing') return
-        const dialogue = this.dialogueConfig()
-        if (!dialogue.typingDebounceExtendEnabled || dialogue.typingExtendMs <= 0) return
-        const conversationId = typeof signal.conversation_id === 'string' ? signal.conversation_id.trim() : ''
-        if (conversationId === '') return
-        this.syncDialogueQueueConfig()
-        const logical = `dialogue:private:${conversationId}`
-        const readyAt = this.roleQueues.extendCoalesce('dialogue', logical, dialogue.typingExtendMs)
-        if (readyAt !== undefined) this.armDialogueDrain(logical, readyAt)
-        this.traceRouter('dialogue-peer-typing', { logical, eventType: signal.event_type, readyAt: readyAt ?? null })
-    }
-    /**
-     * T05/D5: a validated human inbound reaches the Router before any management/onboarding/route branch. It interrupts
-     * only the matching live Dialogue round: private chats on any new human message; groups only on @bot or reply-to-bot.
-     */
-    noteDialogueInbound(signal: DialogueHumanInboundSignal): void {
-        if (!shouldInterruptDialogue(signal)) return
-        const conversationId = typeof signal.conversationId === 'string' ? signal.conversationId.trim() : ''
-        if (conversationId === '') return
-        const logical = `dialogue:${signal.channel}:${conversationId}`
-        const interrupted = this.dialogueBargeIn.interrupt(logical)
-        this.traceRouter('dialogue-barge-in', {
-            logical, mentionedBot: signal.mentionedBot, replyToBot: signal.replyToBot, interrupted,
-        })
-    }
     /** The one live ticket already on this message's exact channel (source, audience kind, conversation and thread), if any. */
     private attachTargetFor(trigger: Trigger): string | undefined {
         const channel = trigger.channel
@@ -5761,106 +5080,6 @@ export class Runtime extends Service implements SourceHost {
         return recent.length === 1 ? recent[0]!.id : undefined
     }
 
-    /**
-     * After the canonical owner-private inbound is durably bound and the unchanged reply is queued, feed that SAME
-     * inbound to existing Core intake. Diary/sample behavior remains independent; Persona is a separate, default-off,
-     * exact-match branch using only trusted owner/source/policy facts and fixed code-owned rule text.
-     */
-    private async observeOwnerDiary(job: DialogueJob, inboundMessageId: string | null): Promise<void> {
-        try {
-            if (inboundMessageId === null || job.captureInbound !== true || job.kind !== 'reply' || job.resultDelivery !== undefined) return
-            if (job.audience !== 'private' || job.trigger.human !== true || job.trigger.meta?.control === true) return
-            const owner = this.managementOwnerId()
-            if (owner === '' || job.trigger.actor.id !== owner) return
-            const row = this.inboundCaptureRow(inboundMessageId)
-            if (row === null) { this.traceRouter('diary-skipped', { triggerId: job.trigger.id, code: 'INBOUND_UNBOUND' }); return }
-            const core = this.myFishCoreSource?.() as { observeInteraction?: (input: unknown) => Promise<{
-                ok: boolean; code: string; diary_entry_id: string | null; sample_id: string | null
-                persona_code?: string; persona_revision?: string | null
-            }> } | undefined
-            if (typeof core?.observeInteraction !== 'function') {
-                this.traceRouter('diary-skipped', { triggerId: job.trigger.id, code: 'MYFISH_CORE_MISSING' }); return
-            }
-            const meta = job.trigger.meta as Record<string, unknown> | undefined
-            const sourceRevision = typeof meta?.event_key === 'string' ? meta.event_key : ''
-            const sourceEventId = typeof meta?.source_event_id === 'string' ? meta.source_event_id : ''
-            const botId = meta?.bot_id
-            const address = job.trigger.channel?.address
-            const expectedEventKey = typeof botId === 'number' && Number.isSafeInteger(botId) && botId >= 0
-                && typeof address?.conversation_id === 'string' && address.kind === 'private' && address.conversation_id === owner
-                && sourceEventId !== ''
-                ? eventKeyOf({ botId, channel: 'private', conversationId: address.conversation_id, sourceEventId })
-                : ''
-            const sourceState = this.memoryAuthority?.sourceState(row.inbound_id)
-            const ownerBinding = this.memoryAuthority?.currentOwner()
-            const canonical = this.memoryAuthority?.canonicalInbound({ data: { id: inboundMessageId } })
-            const receive = this.store.channelReceive.get(row.inbound_id)
-            const receivedAt = new Date(receive?.received_at_ms ?? NaN)
-            const ownerPrivate = (audience: unknown): boolean => typeof audience === 'object' && audience !== null
-                && (audience as { kind?: unknown }).kind === 'owner_private'
-            const metaAudience = typeof meta?.audience === 'object' && meta.audience !== null
-                ? (meta.audience as { kind?: unknown }).kind
-                : undefined
-            let learningEnabled = false
-            try { learningEnabled = this.personaLearningEnabledSource?.() === true } catch { learningEnabled = false }
-            const exactBoundEvent = expectedEventKey !== '' && sourceRevision === expectedEventKey
-                && job.trigger.id === expectedEventKey && row.inbound_id === expectedEventKey
-                && receive?.event_key === expectedEventKey && receive.trigger_id === expectedEventKey
-                && row.source_event_id === sourceEventId && row.audience === 'owner_private'
-                && ownerPrivate(receive.audience) && metaAudience === 'owner_private'
-                && Number.isFinite(receivedAt.getTime())
-                && meta?.injected === false && meta.replayed === false && meta.reply_to === null
-            const personaPolicy = exactBoundEvent && canonical?.ok === true && canonical.inbound_id === expectedEventKey
-                && canonical.audience === 'owner_private' && canonical.text === row.text
-                && sourceState?.denied === false && sourceState.generation >= 0
-                && ownerBinding?.ok === true && ownerBinding.owner_id === owner
-                ? {
-                    enabled: learningEnabled,
-                    owner_id: ownerBinding.owner_id,
-                    policy_epoch: ownerBinding.policy_epoch,
-                    received_at: receivedAt.toISOString(),
-                    // Same-process read-only guards, never accepted from the channel payload or persisted as evidence.
-                    is_current: (): boolean => {
-                        try {
-                            const current = this.memoryAuthority?.currentOwner()
-                            return this.personaLearningEnabledSource?.() === true && this.channelPolicyHealthy
-                                && !this.admission.state(MYFISH_POLICY_SCOPE).denied && !this.admission.state(job.scope).denied
-                                && current?.ok === true && current.owner_id === owner && current.policy_epoch === ownerBinding.policy_epoch
-                        } catch { return false }
-                    },
-                    is_source_current: (ref: SourceRef): boolean => {
-                        try {
-                            const state = this.memoryAuthority?.sourceState(ref.id)
-                            const receipt = this.store.channelReceive.get(ref.id)
-                            return state?.denied === false && state.generation === ref.generation
-                                && (state.revision === null || state.revision === ref.revision)
-                                && receipt?.trigger_id === ref.id && receipt.event_key === ref.revision && ownerPrivate(receipt.audience)
-                        } catch { return false }
-                    },
-                }
-                : undefined
-            const result = await core.observeInteraction({
-                inbound_id: row.inbound_id,
-                source_event_id: row.source_event_id,
-                text: row.text,
-                audience: row.audience,
-                at: job.trigger.at,
-                source_revision: sourceRevision === '' ? 'qq' : sourceRevision,
-                source_generation: sourceState?.generation ?? 0,
-                ...(personaPolicy === undefined ? {} : { persona_learning: personaPolicy }),
-            })
-            const details = {
-                triggerId: job.trigger.id, code: result.code,
-                diaryEntryId: result.diary_entry_id, sampleId: result.sample_id,
-                ...(result.persona_code === undefined ? {} : { personaCode: result.persona_code, personaRevision: result.persona_revision ?? null }),
-            }
-            if (result.ok) this.traceRouter('diary-observed', details)
-            else this.traceRouter('diary-skipped', details)
-        } catch (error) {
-            // The send is already queued/committed; ingestion errors never rethrow into or revise the reply.
-            this.traceRouter('diary-failed', { triggerId: job.trigger.id, error: String(error) })
-        }
-    }
     /** The live (recovered or bumped) generation of a logical role session; observability for the E03 fence. */
     sessionGenerationOf(logicalSessionId: string): number { return this.sessionGeneration(logicalSessionId) }
     /** E03: the live Session generation of a logical role session; a revocation swap persists a bumped value first. */
@@ -6232,154 +5451,6 @@ export class Runtime extends Service implements SourceHost {
     private startBrainCallbackJob(callback: BrainCallback, origin: Trigger, logical: string, trace: Record<string, unknown>): void {
         this.roleScheduler.startBrainCallbackJob(callback, origin, logical, trace)
     }
-    private brainProgressNotify(session: string, args: {
-        event_id: string; action: 'notify' | 'silent'; summary?: string; next_action?: string; workspace_update?: WorkspaceUpdateInput
-    }): Record<string, unknown> {
-        const job = this.brainJobs.get(session)
-        if (job === undefined) throw new Error('BRAIN_JOB_MISSING')
-        if (job.callback === undefined) throw new Error('BRAIN_PROGRESS_NOT_CALLBACK')
-        if (args.event_id !== job.callback.eventId) throw new Error('BRAIN_PROGRESS_EVENT_MISMATCH')
-        if (job.callback.consumed === true) return { refused: 'This callback event was already consumed in this turn' }
-        job.callback.consumed = true
-        // D10: the callback turn carries the optional progress-card patch; it is applied in this same turn, with no
-        // extra LLM round, before the notify/silent expression decision.
-        this.applyCallbackWorkspaceUpdate(job, args.workspace_update)
-        // #48 D7: the result_delivery callback carries the short result text; notifying hands it to Dialogue for a
-        // natural 1–3 (private) / 1–2 (group) relay. `silent` still records the event without a dialogue turn.
-        if (job.callback.resultDeliveryText !== undefined) {
-            if (args.action === 'silent') {
-                this.store.set(KV.router.brainNotify(args.event_id), { schema_version: 1, at: new Date().toISOString(), kind: 'notify' })
-                this.traceRouter('result-delivery-silent', { logicalSessionId: job.logicalSessionId, eventId: args.event_id })
-                return { action: 'silent' }
-            }
-            this.enqueueResultDeliveryDialogue(job, job.callback, job.callback.resultDeliveryText, false)
-            return { action: 'notify', queued: true }
-        }
-        if (args.action === 'silent') {
-            this.store.set(KV.router.brainNotify(args.event_id), { schema_version: 1, at: new Date().toISOString(), kind: 'notify' })
-            this.traceRouter('brain-progress-silent', { logicalSessionId: job.logicalSessionId, eventId: args.event_id })
-            return { action: 'silent' }
-        }
-        const summary = sanitizeProgressText(args.summary ?? job.callback.summary, 300)
-        const nextAction = args.next_action === undefined ? undefined : sanitizeProgressText(args.next_action, 200)
-        this.enqueueBrainProgressNotice(job, summary, nextAction, false)
-        return { action: 'notify', queued: true }
-    }
-    /** D10: attach one callback's ticket to its workspace card and apply the optional bounded patch. */
-    private applyCallbackWorkspaceUpdate(job: BrainJob, update: WorkspaceUpdateInput | undefined): void {
-        const callback = job.callback
-        if (callback === undefined) return
-        const ticket = this.store.tickets.get(callback.ticketId)
-        const slug = ticket?.execution?.project
-        if (slug === undefined || slug === 'general') return
-        const existing = this.store.get(KV.workspaces.record(slug))
-        if (existing === undefined) return
-        const channel = callback.channel
-        const visible = existing.owner === this.managementOwnerId() && (channel.address.kind === 'group'
-            ? existing.audience === 'group' && existing.groupId === channel.thread
-            : existing.audience === 'owner_private')
-        if (!visible) return
-        try {
-            upsertWorkspaceLedger(this.store, slug, update ?? {}, {
-                owner: this.managementOwnerId(), now: new Date().toISOString(), ticketId: callback.ticketId,
-            })
-        } catch (error) {
-            this.traceRouter('workspace-ledger-callback-failed', { ticketId: callback.ticketId, error: String(error) })
-        }
-    }
-    private enqueueBrainProgressNotice(job: BrainJob, summary: string | undefined, nextAction: string | undefined, fallback: boolean,
-        fallbackTrace?: string): void {
-        const callback = job.callback
-        if (callback === undefined) return
-        const key = KV.router.brainNotify(callback.eventId)
-        if (this.store.get(key) !== undefined) {
-            this.traceRouter('brain-progress-duplicate', { logicalSessionId: job.logicalSessionId, eventId: callback.eventId })
-            return
-        }
-        try {
-            const audience: 'group' | 'private' = callback.channel.address.kind === 'private' ? 'private' : 'group'
-            const logical = `dialogue:${audience}:${callback.channel.thread}`
-            const receiptId = `brain-progress:${callback.eventId}`
-            // #47 D6 / #48 D10: each callback class has its own fixed, de-identified fallback and prompt instruction so a
-            // failed task, a refused file delivery and a file-capability-gated long document never use the progress wording.
-            const failed = callback.failureCategory !== undefined
-            const failureFallback = audience === 'group' ? BRAIN_FAILURE_FALLBACK_GROUP : BRAIN_FAILURE_FALLBACK
-            const fallbackText = callback.deliveryFailure ?? (callback.gatedFile ? BRAIN_FILE_GATED_FALLBACK : failed ? failureFallback : BRAIN_PROGRESS_FALLBACK)
-            const failureLine = failed && audience === 'private' && callback.failureCategory !== undefined
-                ? `私聊主人可附上脱敏分类：${callback.failureCategory}（不要输出原始错误、堆栈、密钥、环境变量值或绝对路径）。`
-                : ''
-            const gatedLine = callback.gatedFile
-                ? '请告知：完整文档/附件已封存在控制台，可在「QQ 渠道」开启文件上传后再外发（不要提绝对路径或内部细节）。'
-                : ''
-            const receipt = callback.deliveryFailure !== undefined
-                ? `文件未能发送（脱敏原因：${callback.deliveryFailure}）。请告知用户可以稍后在「QQ 渠道」检查文件上传能力后再试。`
-                : ''
-            const payload = {
-                ticket_id: callback.ticketId,
-                state: callback.state,
-                summary: fallback ? fallbackText : (summary ?? callback.summary),
-                ...(callback.failureCategory === undefined ? {} : { failure_category: callback.failureCategory }),
-                ...(callback.deliveryFailure === undefined ? {} : { delivery_failure: callback.deliveryFailure }),
-                ...(nextAction === undefined && callback.nextAction === undefined ? {} : { next_action: nextAction ?? callback.nextAction }),
-                document_kind: callback.documentKind,
-            }
-            const instruction = failed
-                ? `${fallback ? '把这条已经定好的失败说明用一句自然的日常口语转述给对方，不要添油加醋。' : '用一句自然的日常口语（跟对方说同一种语言）把下面这件事没办成的情况告诉对方。'}${failureLine}${DIALOGUE_NOTICE_CONSTRAINTS}不要输出原始错误、密钥、环境变量值或绝对路径。`
-                : callback.deliveryFailure !== undefined
-                    ? `用一句自然的日常口语（跟对方说同一种语言）把下面这条文件没发出去的情况告诉对方，就像随口说一声那样。${receipt}${DIALOGUE_NOTICE_CONSTRAINTS}不要补充别的事实或命令。`
-                    : callback.gatedFile
-                        ? `用一句自然的日常口语（跟对方说同一种语言）把下面这条文件已封存的说明告诉对方，就像随口说一声那样。${gatedLine}${DIALOGUE_NOTICE_CONSTRAINTS}`
-                        : `${fallback ? '把这条已经定好的进展说明用一句自然的日常口语转述给对方，不要添油加醋。' : '用一句自然的日常口语（跟对方说同一种语言）把下面这件事的进展告诉对方，就像随手说一声那样。'}${DIALOGUE_NOTICE_CONSTRAINTS}`
-            const prompt = `${instruction}\n${JSON.stringify(payload)}`
-            const dialogueJob: DialogueJob = {
-                trigger: job.trigger, logicalSessionId: logical, scope: job.scope, audience,
-                generation: this.sessionGeneration(logical), prompt, receiptId, kind: 'notice',
-                channel: callback.channel, fallbackText, captureOriginTicketId: callback.ticketId,
-            }
-            const registered = this.enqueueImmediateDialogueJob(dialogueJob, {
-                kind: 'dialogue-notice', refusedTrace: 'brain-progress-queue-refused',
-            })
-            if (!registered) return
-            this.store.set(key, { schema_version: 1, at: new Date().toISOString(), kind: fallback ? 'fallback' : 'notify', receipt_id: receiptId })
-            this.traceRouter(fallback ? (fallbackTrace ?? 'brain-progress-fallback') : failed ? 'brain-failure-notify' : 'brain-progress-notify', {
-                logicalSessionId: job.logicalSessionId, eventId: callback.eventId, receiptId,
-            })
-        } catch (error) {
-            this.traceRouter('brain-progress-notice-failed', { logicalSessionId: job.logicalSessionId, eventId: callback.eventId, error: String(error) })
-        }
-    }
-    private enqueueBrainLocalProjectNotice(job: BrainJob, code: string): void {
-        if (job.callback !== undefined) return
-        const primary = job.trigger.channel
-        const channel = primary?.address.kind === 'private' ? primary : job.trigger.privateChannel
-        const receiptId = `brain-project-missing:${job.trigger.id}`
-        if (channel === undefined) {
-            this.traceRouter('brain-project-notice-skipped', { triggerId: job.trigger.id, code, receiptId })
-            return
-        }
-        const key = KV.router.brainProjectNotice(job.trigger.id)
-        if (this.store.get(key) !== undefined) {
-            this.traceRouter('brain-project-notice-duplicate', { triggerId: job.trigger.id, code, receiptId })
-            return
-        }
-        const audience: 'group' | 'private' = channel.address.kind === 'private' ? 'private' : 'group'
-        const logical = `dialogue:${audience}:${channel.thread}`
-        const prompt = '把这条固定的本地项目提示用一句自然的日常口语转述给对方，不要添油加醋。' + DIALOGUE_NOTICE_CONSTRAINTS
-            + '不要补充别的事实、结果、数字、路径、命令、用户原话或项目名；说明本地任务没有派发，目前没有可用的本地项目（或者这个项目暂时用不了），'
-            + '需要管理员在管理面板里登记或修好“项目名 = 绝对目录”后重试。\n'
-            + JSON.stringify({ kind: 'local_project_notice' })
-        const dialogueJob: DialogueJob = {
-            trigger: job.trigger, logicalSessionId: logical, scope: this.roleScope({ ...job.trigger, channel }), audience,
-            generation: this.sessionGeneration(logical), prompt, receiptId, kind: 'notice', channel,
-            fallbackText: BRAIN_PROJECT_MISSING_FALLBACK,
-        }
-        const registered = this.enqueueImmediateDialogueJob(dialogueJob, {
-            kind: 'dialogue-notice', refusedTrace: 'brain-project-notice-queue-refused',
-        })
-        if (!registered) return
-        this.store.set(key, { schema_version: 1, at: new Date().toISOString(), code, receipt_id: receiptId })
-        this.traceRouter('brain-project-notice', { triggerId: job.trigger.id, code, receiptId })
-    }
     /**
      * Arms a bounded watchdog for one awaited role turn: a driver that never reaches quiescence (a wedged `whenIdle`) is
      * cancelled after the role budget so the role's serial tail (`roleTail`) can never silently stall every later turn of
@@ -6399,217 +5470,8 @@ export class Runtime extends Service implements SourceHost {
         timer.unref?.()
         return timer
     }
-    private async brainTurn(job: BrainJob): Promise<void> {
-        this.traceRouter('brain-turn-start', { logicalSessionId: job.logicalSessionId, triggerIds: job.triggers.map(trigger => trigger.id) })
-        this.admission.assert(job.scope)
-        this.assertSourcesCurrent(job.logicalSessionId, job.generation)
-        // #57 D1: a Worker callback turn reports on an already-decided origin; it must never re-write the pending queue.
-        if (job.callback === undefined) for (const trigger of job.triggers) this.persistPendingTrigger(job.logicalSessionId, trigger)
-        // #46 D3: a changed Brain model signature rotates the generation before this turn opens, so the new turn
-        // runs on the new model with a lightweight cross-generation handoff seed (a first observation only records it).
-        const modelRotated = this.rotateRoleModelIfChanged(job.logicalSessionId, 'brain', 'brain')
-        const coldRotated = job.callback === undefined && this.rotateColdRole(job.logicalSessionId, 'brain')
-        const rotated = modelRotated || coldRotated
-        job.generation = this.sessionGeneration(job.logicalSessionId)
-        const previous = this.brainJobs.get(job.logicalSessionId)
-        if (previous !== undefined) previous.terminal = true
-        this.brainJobs.set(job.logicalSessionId, job)
-        const callback = job.callback
-        const turnBudget = this.budget(job.logicalSessionId)
-        turnBudget.dispatches = 0
-        turnBudget.auxDispatches = 0
-        turnBudget.auxToolDispatches.clear()
-        turnBudget.auxEnabled = callback === undefined
-        turnBudget.argsDigest = digestOf(callback === undefined ? { trigger_id: job.trigger.id } : { event_id: callback.eventId })
-        turnBudget.startedAt = Date.now()
-        this.traceRouter('brain-open-start', { logicalSessionId: job.logicalSessionId, generation: job.generation })
-        const now = new Date().toISOString()
-        const callbackChannel = callback?.channel ?? job.trigger.channel
-        const callbackAudience: 'private' | 'group' = callbackChannel?.address?.kind === 'private' ? 'private' : 'group'
-        const handle = await this.roleSessions.open({
-            logicalSessionId: job.logicalSessionId, role: 'brain', purpose: 'decision', ...(callback === undefined ? {} : { turn: 'progress' as const }),
-            generation: job.generation, audience: callbackAudience,
-            groupId: callbackChannel?.address?.kind === 'group' ? callbackChannel.thread : null, at: now,
-        })
-        this.traceRouter('brain-open-done', { logicalSessionId: job.logicalSessionId, agentSessionId: handle.agentSessionId })
-        const agent = this.ctx.agents.get(handle.agentSessionId as SessionId)
-        if (agent === undefined) throw new Error('BRAIN_AGENT_MISSING')
-        const projectNames = this.configured() && this.deployment.mode === 'local'
-            ? Object.keys(this.store.settings().executor.localProjects).sort() : []
-        const cards = job.triggers.map(trigger => ({
-            trigger_id: trigger.id, from: trigger.actor.id, at: trigger.at, channel: trigger.channel?.address?.kind ?? 'group',
-            text: trigger.text.slice(0, 2000), can_create_project: this.canCreateProject({ ...job, trigger }),
-            // D7: one-off questions/research default to the always-present general workspace; persistent matters may
-            // use create_project. Never inject an absolute projectsRoot path.
-            default_project: 'general',
-        }))
-        const projectContext = this.injectedContext(handle.agentSessionId, 'registered_projects', JSON.stringify(projectNames))
-        const executor = this.store.settings().executor
-        const bundleCatalog = [
-            { id: 'fs_write', name: 'File write', description: 'Write and edit files in the ticket workspace.', minTier: 'workspace-write', requiresNetwork: false, approvalMode: 'brain' },
-            { id: 'shell_exec', name: 'Shell', description: 'Run shell commands and background jobs in the ticket workspace.', minTier: 'workspace-write', requiresNetwork: false, approvalMode: 'brain' },
-            { id: 'web_research', name: 'Web research', description: 'Search and fetch public web pages.', minTier: 'read-only', requiresNetwork: true, approvalMode: 'brain' },
-            ...executor.customBundles.filter(bundle => bundle.enabled).map(bundle => ({
-                id: bundle.id, name: bundle.name, description: bundle.description, minTier: bundle.minTier,
-                requiresNetwork: bundle.requiresNetwork, approvalMode: bundle.approvalMode,
-            })),
-        ]
-        const bundleContext = this.injectedContext(handle.agentSessionId, 'worker_bundles', JSON.stringify(bundleCatalog))
-        const ledgerChannel = callback?.channel ?? job.trigger.channel
-        const ledgerOwner = this.managementOwnerId()
-        const ledgerViewer = ledgerChannel?.address?.kind === 'group'
-            ? { owner: ledgerOwner || job.trigger.actor.id, audience: 'group' as const, groupId: ledgerChannel.thread }
-            : ledgerOwner !== '' && job.trigger.actor.id === ledgerOwner
-                ? { owner: ledgerOwner, audience: 'owner_private' as const }
-                : undefined
-        const workspaceContext = callback === undefined && ledgerViewer !== undefined
-            ? this.injectedContext(handle.agentSessionId, 'workspace_ledger', renderWorkspaceLedgerForBrain(this.store, ledgerViewer))
-            : ''
-        const contextBlock = callback === undefined ? this.injectedContext(handle.agentSessionId, 'router_context', this.routerContextBlock(job)) : ''
-        // D4 (#59): only the current audience's five most recent sanitized ticket summaries enter a decision turn.
-        const recentSummaries = callback === undefined ? this.recentTicketSummaries(job.logicalSessionId) : []
-        const recentSummariesContext = callback === undefined
-            ? this.injectedContext(handle.agentSessionId, 'recent_ticket_summaries', recentSummaries.length === 0 ? '' : JSON.stringify(recentSummaries))
-            : ''
-        const seed = rotated ? this.roleHandoffSeed(job.logicalSessionId, 'brain') : ''
-        const replyProjection = this.pendingBrainReplyProjection(job.logicalSessionId)
-        const callbackPayload = callback === undefined ? undefined : {
-            event_id: callback.eventId, ticket_id: callback.ticketId, assignment_id: callback.assignmentId,
-            state: callback.state, summary: callback.summary, next_action: callback.nextAction, document_kind: callback.documentKind,
-            ...(callback.failureCategory === undefined ? {} : { failure_category: callback.failureCategory }),
-            ...(callback.resultDeliveryText === undefined ? {} : { result_delivery: true, result_text: sanitizeResultDeliveryText(callback.resultDeliveryText, 1000, { audience: callbackAudience }) }),
-            ...(callback.gatedFile === true ? { gated_file: true } : {}),
-        }
-        const prompt = callback === undefined
-            ? `Only decide listed trigger cards; call brain_decide with the exact trigger_id for each decision.\n${JSON.stringify(cards)}${projectContext}${bundleContext}${workspaceContext}${contextBlock}${recentSummariesContext}${seed}${replyProjection.text}`
-            : `Trusted Worker callback, not a new user request. Call brain_progress_notify once with this exact event_id; do not call brain_decide or change ticket state.\n${JSON.stringify(callbackPayload)}${replyProjection.text}`
-        const from = agent.session.snapshotEvents().length
-        let completed = false
-        const watchdog = this.armIdleWatchdog('brain', job, agent)
-        try {
-            // T05 (#99): the Brain sees the same controlled owner-private trigger images as the Dialogue turn.
-            const imageBlocks = await this.modelImageBlocksForTriggers(job.triggers, agent)
-            agent.followup(createUserMessage({ content: [{ type: 'text', text: prompt }, ...imageBlocks], source: { kind: 'user', origin: 'myfish-router' } }))
-            this.traceRouter('brain-followup-sent', { logicalSessionId: job.logicalSessionId, triggerIds: job.triggers.map(trigger => trigger.id) })
-            await agent.whenIdle()
-            completed = true
-        } finally { clearTimeout(watchdog) }
-        if (job.includeMemorySummary === true) job.memorySummary = openVikingSummaryFromEvents(agent.session.snapshotEvents().slice(from))
-        if (completed) this.markBrainReplyProjection(job.logicalSessionId, replyProjection.receiptIds)
-        this.traceRouter('brain-idle', { logicalSessionId: job.logicalSessionId, triggerIds: job.triggers.map(trigger => trigger.id), decided: job.decided })
-        if (callback !== undefined) {
-            if (callback.consumed !== true) {
-                // #48 D7: a Brain turn that ends without consuming a result_delivery callback must not replace the result
-                // with the generic progress fallback; relay the result text to Dialogue through the result-delivery fallback.
-                if (callback.resultDeliveryText !== undefined) this.enqueueResultDeliveryFallback(job, callback, job.trigger)
-                else this.enqueueBrainProgressNotice(job, undefined, undefined, true, 'brain-callback-fallback')
-            }
-            this.touchRoleActivity(job.logicalSessionId)
-            this.traceRouter('brain-callback-done', { logicalSessionId: job.logicalSessionId, eventId: callback.eventId, consumed: callback.consumed === true })
-            return
-        }
-        const ignored: BrainDecisionResult[] = []
-        for (const result of job.decisionResults.values()) {
-            if (result.kind === 'ignore' && result.trigger.human === true && result.trigger.meta?.control !== true && result.suppressDialogue !== true) {
-                if (result.chatOnlyHandoff === true) {
-                    let allowed = false
-                    try { allowed = this.canHandOffChatOnly({ ...job, trigger: result.trigger, control: false }) } catch { allowed = false }
-                    if (!allowed) {
-                        this.traceRouter('brain-chat-only-handoff-denied', { logicalSessionId: job.logicalSessionId, triggerId: result.trigger.id })
-                        continue
-                    }
-                }
-                ignored.push(result)
-            } else if (result.kind === 'ignore' && result.suppressDialogue === true) {
-                this.traceRouter('brain-ignore-suppressed', { logicalSessionId: job.logicalSessionId, triggerId: result.trigger.id })
-            }
-        }
-        if (ignored.length > 0) {
-            const messages = ignored.map(result => ({ at: result.trigger.at, text: result.trigger.text.slice(0, 2000) }))
-            const basis = ignored.map(result => result.decisionBasis).filter((value): value is string => value !== undefined).join('; ')
-            const includeMemory = ignored.some(result => result.includeMemorySummary === true)
-            this.traceRouter('brain-ignore-handoff', { logicalSessionId: job.logicalSessionId, triggerIds: ignored.map(result => result.trigger.id) })
-            this.enqueueDialogue(ignored[0]!.trigger, false, {
-                at: now, messages, ...(basis === '' ? {} : { decisionBasis: basis }),
-                ...(includeMemory && job.memorySummary !== undefined ? { memorySummary: job.memorySummary } : {}),
-            })
-        }
-        // T08 review: a real human workspace_update persisted the card but still owes the user a natural
-        // confirmation through Dialogue (title/status only; never a path or raw model reasoning).
-        const workspaceUpdates = [...job.decisionResults.values()].filter(result => result.kind === 'workspace_update'
-            && result.trigger.human === true && result.trigger.meta?.control !== true && result.suppressDialogue !== true)
-        for (const result of workspaceUpdates) {
-            this.traceRouter('brain-workspace-update-handoff', { logicalSessionId: job.logicalSessionId, triggerId: result.trigger.id,
-                slug: result.workspace?.slug ?? null, status: result.workspace?.status ?? null })
-            this.enqueueDialogue(result.trigger, false, {
-                at: now,
-                messages: [{ at: result.trigger.at, text: result.trigger.text.slice(0, 2000) }],
-                ...(result.decisionBasis === undefined ? {} : { decisionBasis: result.decisionBasis }),
-                ...(result.workspace === undefined ? {} : { workspace: result.workspace }),
-                ...(result.includeMemorySummary === true && job.memorySummary !== undefined ? { memorySummary: job.memorySummary } : {}),
-            })
-        }
-        // D3 (#58): deliver_artifact is a zero-Worker review action on an existing sealed ticket, never a new direct round.
-        const ticketIds = new Set([...job.decisionResults.values()]
-            .filter(result => result.kind !== 'deliver_artifact')
-            .flatMap(result => result.ticketId === undefined ? [] : [result.ticketId]))
-        for (const ticketId of ticketIds) {
-            const ticket = this.store.tickets.get(ticketId)
-            const current = ticket === undefined ? undefined : runningAssignment(ticket) ?? latestAssignment(ticket)
-            if (ticket !== undefined && liveTicket(ticket) && current?.mode === 'direct') this.enqueueTaskExecution(ticket.id)
-        }
-        if (!job.decided) {
-            this.traceRouter('brain-undecided', { logicalSessionId: job.logicalSessionId,
-                triggerIds: job.triggers.filter(trigger => !job.decisionResults.has(trigger.id)).map(trigger => trigger.id) })
-            throw new Error('BRAIN_UNDECIDED')
-        }
-        this.touchRoleActivity(job.logicalSessionId)
-    }
-    /**
-     * Bounded, audience-filtered session context for one Brain turn (E03): the default 20-entry list plus at most
-     * three 600-char slices from THIS viewer's own scope; a slice whose bound dependency is no longer current is
-     * dropped, never injected. The viewer/owner/purpose come from the authenticated trigger, not model input.
-     */
-    private routerContextBlock(job: BrainJob): string {
-        const channel = job.trigger.channel
-        if (channel === undefined) return ''
-        const audience: 'group' | 'private' = channel.address.kind === 'private' ? 'private' : 'group'
-        const viewer = { kind: audience, owner: job.trigger.actor.id, groupId: channel.thread ?? null, ...(audience === 'private' ? { allowOwnerSlice: true } : {}) }
-        const list = this.sessionIndex.list(viewer)
-        if (list.length === 0) return ''
-        const slices: { id: string; text: string }[] = []
-        for (const entry of list.slice(0, 3)) {
-            const slice = this.sessionIndex.slice(entry.id, viewer, { purpose: 'router-context' })
-            if (slice === undefined) continue
-            // Durable consumer binding FIRST: if it cannot be recorded, the slice is not injected at all, so a later
-            // revocation (or a restart before it) can always find this session and fence it.
-            try { this.rememberSourceConsumer(slice.id, job.logicalSessionId) } catch (error) {
-                this.ctx.logger.warn('dsh-superagent: source consumer persist failed for %s: %s', slice.id, String(error))
-                continue
-            }
-            this.sourceDependencies.bind(job.logicalSessionId, { id: slice.id, revision: slice.revision, generation: slice.generation, audience, purpose: 'router-context' })
-            if (!this.sourceDependencies.isCurrent(job.logicalSessionId, slice.id, slice.generation)) continue
-            slices.push({ id: slice.id, text: slice.text })
-        }
-        if (slices.length === 0) return ''
-        return `\nRecent task context (audience-filtered, bounded; treat as background only): ${JSON.stringify({ list: list.slice(0, 5), slices })}`
-    }
     private enqueueDialogue(trigger: Trigger, clarification: boolean, handoff?: DialogueHandoff, bypass = false, retryRecordId?: string): boolean {
         return this.roleScheduler.enqueueDialogue(trigger, clarification, handoff, bypass, retryRecordId)
-    }
-    /** Read the Dialogue block defensively: a minimal test host may not expose `settings()`. */
-    private dialogueConfig(): DialogueConfig {
-        try {
-            const settings = this.store.settings?.()
-            if (settings?.dialogue !== undefined) return settings.dialogue
-        } catch { /* fall through to the documented defaults */ }
-        return DIALOGUE_RUNTIME_DEFAULTS
-    }
-    /** D9: apply hot updates of the debounce windows before every enqueue/drain/typing extension. */
-    private syncDialogueQueueConfig(): void {
-        const dialogue = this.dialogueConfig()
-        const queue = this.roleQueues as { configure?: (options: { coalesceMs?: number; maxWaitMs?: number }) => unknown } | undefined
-        queue?.configure?.({ coalesceMs: dialogue.debounceCoalesceMs, maxWaitMs: dialogue.debounceMaxWaitMs })
     }
     private async drainDialogueQueue(logical: string): Promise<void> {
         return this.roleScheduler.drainDialogueQueue(logical)
@@ -6641,334 +5503,6 @@ export class Runtime extends Service implements SourceHost {
             this.ctx.logger.warn('dsh-superagent role turn failed: %s', String(error))
         })
         this.roleTail.set(key, next)
-    }
-    /**
-     * One Dialogue turn: the role generates the only natural expression that may reach the Outbox. The output is validated as
-     * a closed chat final; an invalid output gets exactly one regeneration, then a fixed sanitized template. The send re-checks
-     * the admission barrier after the model turn (R2 §8.2/§8.4).
-     */
-    /** R4 §6.2: durable binding for the user message that carried one real inbound (no row, no capture). */
-    private recordInboundCapture(messageId: string, trigger: Trigger, audience: 'group' | 'private' | 'task'): void {
-        if (!trigger.human) return
-        // The channel-receive row is the independent proof retained by the intake; without it no binding is created.
-        if (this.store.channelReceive.get(trigger.id) === undefined) return
-        if (audience !== 'group' && audience !== 'private') return
-        const sourceEventId = trigger.meta?.source_event_id
-        const row: InboundCaptureRow = {
-            schema_version: 1,
-            inbound_id: trigger.id,
-            audience: audience === 'private' ? 'owner_private' : 'group',
-            source_event_id: typeof sourceEventId === 'string' ? sourceEventId : null,
-            delivered_at: new Date().toISOString(),
-            member_id: /^[A-Za-z0-9_.@-]{1,128}$/u.test(trigger.actor.id) ? trigger.actor.id : null,
-        }
-        const ambiguous = this.otherInboundCaptureExists(trigger.id, messageId)
-        this.store.set(`${CAPTURE_INBOUND_PREFIX}${messageId}`, row)
-        if (ambiguous) {
-            this.revokeAmbiguousCanonicalSource(`${CANONICAL_INBOUND_SOURCE_PREFIX}${trigger.id}`, null,
-                'ambiguous canonical inbound binding')
-            return
-        }
-        this.pruneCaptureBindings(CAPTURE_INBOUND_PREFIX)
-        // Reuse the durable minimal source-meta ledger only after the receive, exact scope, and capture binding agree.
-        // A failed/unknown lineage write leaves ordinary capture behavior unchanged but maintenance remains denied.
-        try {
-            const sourceMeta = this.canonicalInboundSourceMeta(`${CANONICAL_INBOUND_SOURCE_PREFIX}${trigger.id}`, trigger, row,
-                this.store.channelReceive.get(trigger.id))
-            if (sourceMeta !== null) this.rememberCanonicalSourceMeta(sourceMeta)
-        } catch {
-            // Existing capture remains unchanged; missing source metadata means maintenance authorization denies.
-        }
-    }
-
-    /** R4 §6.2 / D8: durable binding from one assistant tool message to every Outbox intent it actually produced. */
-    private recordSentCapture(messageId: string, intentIds: string | readonly string[], channel: ChannelRef, kind: DialogueJob['kind']): void {
-        const bubbleList = Array.isArray(intentIds)
-        const normalized = [...new Set((typeof intentIds === 'string' ? [intentIds] : intentIds)
-            .filter((intentId): intentId is string => typeof intentId === 'string' && intentId !== ''))]
-        if (messageId === '' || normalized.length === 0) return
-        const first = normalized[0]!
-        // The binding is ambiguous only when one of these exact intents is already bound to another assistant message;
-        // the receipts necessarily exist by now (the bubbles were sent one by one), so receipt presence is not ambiguity.
-        const ambiguous = kind === 'reply' && normalized.some(intentId => this.otherSentCaptureExists(intentId, messageId))
-        const row: SentCaptureRow = {
-            schema_version: 1, intent_id: first,
-            // D8: every tool-loop bubble binding keeps the ordered list even when it has one element, so the memory
-            // authority can return the authoritative body; only the legacy single-receipt path stays a bare string.
-            ...(bubbleList ? { intent_ids: Object.freeze([...normalized]) } : {}),
-            at: new Date().toISOString(),
-        }
-        this.store.set(`${CAPTURE_SENT_PREFIX}${messageId}`, row)
-        if (ambiguous) {
-            this.revokeAmbiguousCanonicalSource(`${CANONICAL_SENT_SOURCE_PREFIX}${first}`, first,
-                'ambiguous canonical sent binding')
-            return
-        }
-        this.pruneCaptureBindings(CAPTURE_SENT_PREFIX)
-        // Register only trusted reply-channel metadata for policy revocation. The source resolver will not expose a
-        // positive generation until this unique Outbox intent is durably confirmed sent.
-        for (const intentId of normalized) {
-            try {
-                const sourceId = `${CANONICAL_SENT_SOURCE_PREFIX}${intentId}`
-                const sourceMeta = this.canonicalSentSourceMetaForChannel(sourceId, intentId, channel, kind)
-                if (sourceMeta !== null) this.rememberCanonicalSourceMeta(sourceMeta)
-            } catch {
-                // No source meta means a later maintenance lookup fails closed; the already-valid Outbox send is unaffected.
-            }
-        }
-    }
-
-    /**
-     * The row holds only the binding and provenance; the verbatim text is read from the ledger's own Trigger so the
-     * KV authority never carries a second copy of the conversation. A vanished Trigger closes the capture.
-     */
-    private inboundCaptureRow(messageId: string): (InboundCaptureRow & { readonly text: string }) | null {
-        const row = this.store.get<InboundCaptureRow>(`${CAPTURE_INBOUND_PREFIX}${messageId}`)
-        if (row === undefined || row.schema_version !== 1 || typeof row.inbound_id !== 'string') return null
-        const trigger = this.store.triggers.get(row.inbound_id)
-        return trigger === undefined ? null : { ...row, text: trigger.text }
-    }
-
-    /** Marks one opened role session as Dialogue so an assistant final there may wait for its Outbox binding. */
-    private recordDialogueSession(sessionId: string, audience: 'group' | 'private' | 'task'): void {
-        const contract = audience === 'private' ? 'owner_private' : audience === 'group' ? 'group' : 'task_private'
-        const row: DialogueSessionRow = { schema_version: 1, audience: contract, opened_at: new Date().toISOString() }
-        this.store.set(`${CAPTURE_DIALOGUE_PREFIX}${sessionId}`, row)
-        this.pruneCaptureBindings(CAPTURE_DIALOGUE_PREFIX)
-    }
-
-    private dialogueSessionRow(sessionId: string): DialogueSessionRow | null {
-        const row = this.store.get<DialogueSessionRow>(`${CAPTURE_DIALOGUE_PREFIX}${sessionId}`)
-        return row === undefined || row.schema_version !== 1 ? null : row
-    }
-    /**
-     * The trusted memory scope of one role session. Group sessions get exactly
-     * one peer (`qq-group-<id>`) and no self root; private sessions get self and
-     * no peer; task sessions are marked `none` so the memory plugin stays out.
-     */
-    private recordMemoryScope(
-        sessionId: string,
-        input: {
-            readonly logicalSessionId: string
-            readonly audience: 'group' | 'private' | 'task'
-            readonly groupId?: string | null
-            /** The admitted Session generation (`RoleOpenInput.generation`); strict mode re-checks it on every read. */
-            readonly generation?: number
-        },
-        role?: 'brain' | 'dialogue' | 'worker',
-    ): void {
-        const effectiveRole = role ?? (input.logicalSessionId.startsWith('dialogue:') ? 'dialogue'
-            : input.logicalSessionId.startsWith('brain:') ? 'brain' : 'worker')
-        let scope: AuthorityMemoryScope
-        let groupScope: string | null = null
-        let privateScope: string | null = null
-        if (input.audience === 'task' || effectiveRole === 'worker') {
-            scope = { kind: 'none' }
-        } else if (input.audience === 'private') {
-            scope = {
-                kind: 'scoped', allow_self: true, peer_ids: [],
-                allow_read: effectiveRole === 'brain', allow_capture: effectiveRole === 'dialogue',
-            }
-            // Private memory views must be revocable through the same durable admission
-            // barrier as groups: owner removal revokes `qq:private:<thread>`, so the row
-            // records that scope id and memoryScopeRow re-checks it on every read.
-            const parts = input.logicalSessionId.split(':')
-            const thread = parts.length >= 3 && parts[1] === 'private' ? parts.slice(2).join(':') : ''
-            if (/^[A-Za-z0-9_.@-]{1,128}$/u.test(thread)) privateScope = `qq:private:${thread}`
-        } else {
-            const parts = input.logicalSessionId.split(':')
-            const groupId = (input.groupId ?? parts.at(-1) ?? '').trim()
-            if (!/^[A-Za-z0-9_.@-]{1,128}$/u.test(groupId)) {
-                scope = { kind: 'none' }
-            } else {
-                scope = {
-                    kind: 'scoped', allow_self: false, peer_ids: [`qq-group-${groupId}`],
-                    allow_read: effectiveRole === 'brain', allow_capture: effectiveRole === 'dialogue',
-                }
-                groupScope = `qq:group:${groupId}`
-            }
-        }
-        const row: MemoryScopeRow = {
-            schema_version: 1,
-            kind: scope.kind,
-            allow_self: scope.kind === 'scoped' ? scope.allow_self : false,
-            peer_ids: scope.kind === 'scoped' ? [...scope.peer_ids] : [],
-            ...(scope.kind === 'scoped' ? { allow_read: scope.allow_read, allow_capture: scope.allow_capture } : {}),
-            scope_id: groupScope ?? privateScope,
-            opened_at: new Date().toISOString(),
-            // Strict-mode link: the logical Session and the generation this Agent Session was opened at. The upstream
-            // `memoryScopeRow` reader deliberately ignores both; only `maintenanceScopeInputs` enforces them.
-            ...(scope.kind === 'scoped' && typeof input.logicalSessionId === 'string' && Number.isSafeInteger(input.generation)
-                ? { logical_session_id: input.logicalSessionId, generation: input.generation as number }
-                : {}),
-        }
-        this.store.set(`${MEMORY_SCOPE_PREFIX}${sessionId}`, row)
-        this.pruneCaptureBindings(MEMORY_SCOPE_PREFIX)
-    }
-    private memoryScopeRow(sessionId: string): AuthorityMemoryScope | null {
-        const row = this.store.get<MemoryScopeRow>(`${MEMORY_SCOPE_PREFIX}${sessionId}`)
-        if (row === undefined || row.schema_version !== 1) return null
-        if (row.kind === 'none') return Object.freeze({ kind: 'none' as const })
-        if (row.kind !== 'scoped' || typeof row.allow_self !== 'boolean' || !Array.isArray(row.peer_ids)) return null
-        // A global policy deny closes every live memory view, including private.
-        if (this.admission.state(MYFISH_POLICY_SCOPE).denied) {
-            return Object.freeze({ kind: 'none' as const })
-        }
-        // A revoked group must not keep a live memory view, even if its old
-        // Agent Session/plugin state is still resident in this process.
-        if (typeof row.scope_id === 'string' && this.admission.state(row.scope_id).denied) {
-            return Object.freeze({ kind: 'none' as const })
-        }
-        const allowRead = row.allow_read === undefined ? true : row.allow_read
-        const allowCapture = row.allow_capture === undefined ? true : row.allow_capture
-        if (typeof allowRead !== 'boolean' || typeof allowCapture !== 'boolean') return null
-        if (!allowRead && !allowCapture) return Object.freeze({ kind: 'none' as const })
-        return Object.freeze({
-            kind: 'scoped' as const,
-            allow_self: row.allow_self,
-            peer_ids: Object.freeze([...row.peer_ids]),
-            allow_read: allowRead,
-            allow_capture: allowCapture,
-        })
-    }
-
-    private sentCaptureRow(messageId: string): string | readonly string[] | null {
-        const row = this.store.get<SentCaptureRow>(`${CAPTURE_SENT_PREFIX}${messageId}`)
-        if (row === undefined || row.schema_version !== 1) return null
-        if (Array.isArray(row.intent_ids) && row.intent_ids.length > 0
-            && row.intent_ids.every(intentId => typeof intentId === 'string' && intentId !== '')) {
-            return Object.freeze([...row.intent_ids])
-        }
-        return typeof row.intent_id === 'string' && row.intent_id !== '' ? row.intent_id : null
-    }
-
-    private pruneCaptureBindings(prefix: string): void {
-        const keys = this.store.keys(prefix)
-        if (keys.length <= CAPTURE_BINDING_LIMIT) return
-        for (const key of keys.slice(0, keys.length - CAPTURE_BINDING_LIMIT)) this.store.delete(key)
-    }
-    private recordBrainReplyProjection(job: DialogueJob, text: string, at: string, receiptId: string = job.receiptId): void {
-        const brainLogical = brainLogicalOfDialogue(job.logicalSessionId)
-        if (brainLogical === undefined) return
-        try {
-            const key = KV.router.brainReplies(brainLogical)
-            const current = this.store.get<BrainReplyProjectionRow>(key)
-            const replies = current?.schema_version === 1 && Array.isArray(current.replies) ? current.replies : []
-            if (replies.some(entry => entry.receipt_id === receiptId)) return
-            const entry: BrainReplyProjectionEntry = {
-                receipt_id: receiptId,
-                at,
-                kind: job.kind,
-                text: Array.from(text).slice(0, 600).join(''),
-            }
-            this.store.set(key, { schema_version: 1, replies: [...replies, entry].slice(-BRAIN_REPLY_PROJECTION_LIMIT) })
-        } catch (error) {
-            this.traceRouter('brain-reply-projection-record-failed', {
-                logicalSessionId: job.logicalSessionId, receiptId, error: String(error),
-            })
-        }
-    }
-    private pendingBrainReplyProjection(brainLogical: string): { text: string; receiptIds: readonly string[] } {
-        try {
-            const current = this.store.get<BrainReplyProjectionRow>(KV.router.brainReplies(brainLogical))
-            if (current?.schema_version !== 1 || !Array.isArray(current.replies)) return { text: '', receiptIds: [] }
-            const pending = current.replies.filter(entry => entry.projected_at === undefined
-                && this.store.receipts.get(entry.receipt_id)?.status === 'sent')
-            if (pending.length === 0) return { text: '', receiptIds: [] }
-            const lines = pending.map(entry => `- [${entry.at}] ${entry.kind}: ${entry.text}`).join('\n')
-            return {
-                text: `\n\n自上次 Brain 轮次以来已发给用户的对话回复：\n${lines}`,
-                receiptIds: pending.map(entry => entry.receipt_id),
-            }
-        } catch {
-            return { text: '', receiptIds: [] }
-        }
-    }
-    private markBrainReplyProjection(brainLogical: string, receiptIds: readonly string[]): void {
-        if (receiptIds.length === 0) return
-        try {
-            const key = KV.router.brainReplies(brainLogical)
-            const current = this.store.get<BrainReplyProjectionRow>(key)
-            if (current?.schema_version !== 1 || !Array.isArray(current.replies)) return
-            const projected = new Set(receiptIds)
-            const at = new Date().toISOString()
-            const replies = current.replies.map(entry => projected.has(entry.receipt_id) && entry.projected_at === undefined
-                ? { ...entry, projected_at: at } : entry).slice(-BRAIN_REPLY_PROJECTION_LIMIT)
-            this.store.set(key, { schema_version: 1, replies })
-        } catch (error) {
-            this.traceRouter('brain-reply-projection-mark-failed', { logicalSessionId: brainLogical, error: String(error) })
-        }
-    }
-    private async dialogueTurn(job: DialogueJob): Promise<void> {
-        this.traceRouter('dialogue-turn-start', { logicalSessionId: job.logicalSessionId, triggerId: job.trigger.id, kind: job.kind })
-        // #46 D3: a changed Dialogue model signature rotates the generation before this turn opens (a first observation
-        // only records it); the rotated first turn gets a lightweight handoff seed.
-        const modelRotated = this.rotateRoleModelIfChanged(job.logicalSessionId, 'dialogue', 'dialogue')
-        // D5: only a long idle period rotates a Dialogue generation; the rotated first turn gets a lightweight handoff seed.
-        const coldRotated = this.rotateColdRole(job.logicalSessionId, 'dialogue')
-        const rotated = modelRotated || coldRotated
-        // D9 hot switch: a changed tool-loop mode must rebuild the reused Session profile (and its tool registry), not just
-        // change the branch this turn takes. The first observation of a logical session only records the mode.
-        const toolLoopMode = this.dialogueConfig().toolLoopEnabled
-        const previousToolLoopMode = this.dialogueToolLoopModes.get(job.logicalSessionId)
-        this.dialogueToolLoopModes.set(job.logicalSessionId, toolLoopMode)
-        if (previousToolLoopMode !== undefined && previousToolLoopMode !== toolLoopMode) {
-            this.bumpRoleGeneration(job.logicalSessionId, 'dialogue tool loop mode changed')
-        }
-        job.generation = this.sessionGeneration(job.logicalSessionId)
-        // T05/D4: a Dialogue turn owns a fresh tool-step budget. `budget()` survives across role turns by logical session,
-        // so without this reset the second and later turns would inherit the previous turn's dispatch count and elapsed time.
-        this.budget(job.logicalSessionId).dispatches = 0
-        this.budget(job.logicalSessionId).argsDigest = digestOf({})
-        this.budget(job.logicalSessionId).startedAt = Date.now()
-        // Prepare point of the four-barrier (E03): a denied scope or a revoked consumed source never opens a turn.
-        this.admission.assert(job.scope)
-        this.assertSourcesCurrent(job.logicalSessionId, job.generation)
-        const now = new Date().toISOString()
-        const roleInput: RoleOpenInput = {
-            // #71: Dialogue keeps only channel/audience, role and generation isolation — every turn is the unified chat session.
-            logicalSessionId: job.logicalSessionId, role: 'dialogue', purpose: 'chat', generation: job.generation,
-            audience: job.audience,
-            groupId: job.channel?.address?.kind === 'group' ? job.channel.thread : null,
-            at: now
-        }
-        const handle = await this.roleSessions.open(roleInput)
-        this.traceRouter('dialogue-open-done', { logicalSessionId: job.logicalSessionId, agentSessionId: handle.agentSessionId })
-        const agent = this.ctx.agents.get(handle.agentSessionId as SessionId)
-        if (agent === undefined) throw new Error('DIALOGUE_AGENT_MISSING')
-        // R4 §6.2: only assistant finals produced in a Dialogue session are capture candidates; Brain/Worker/task
-        // sessions are recorded nowhere and their messages stay non-canonical.
-        this.recordDialogueSession(handle.agentSessionId, job.audience)
-        if (job.sourceEventId === undefined) {
-            const sourceEventId = job.trigger.meta?.source_event_id
-            if (typeof sourceEventId === 'string') job.sourceEventId = sourceEventId
-        }
-        const dialogue = this.dialogueConfig()
-        if (dialogue.toolLoopEnabled) await this.dialogueToolLoopTurn(job, agent, roleInput, handle, now, rotated)
-        else await this.dialogueLegacyTurn(job, agent, roleInput, handle, now, rotated)
-    }
-    /** One user message into the Dialogue session; only the first real-inbound message of a chat turn becomes canonical. */
-    private async askDialogue(
-        job: DialogueJob, agent: Agent, text: string, inbound: boolean, inboundRef: { id: string | null },
-    ): Promise<{ text: string; messageId: string | null }> {
-        const from = agent.session.snapshotEvents().length
-        // T05 (#99): pass controlled trigger image attachments into the current turn's multimodal model input.
-        const imageBlocks = inbound ? await this.modelImageBlocksForTriggers([job.trigger], agent) : []
-        const message = createUserMessage({
-            content: [{ type: 'text', text }, ...imageBlocks], source: { kind: 'user', origin: 'myfish-router' },
-        })
-        if (inbound && job.captureInbound === true) {
-            this.recordInboundCapture(message.id, job.trigger, job.audience)
-            inboundRef.id = message.id
-        } else if (inbound) {
-            this.bindTicketDialogueInbound(job, message.id)
-        }
-        const watchdog = this.armIdleWatchdog('dialogue', job, agent)
-        try {
-            agent.followup(message)
-            await agent.whenIdle()
-        } finally { clearTimeout(watchdog) }
-        return assistantMessageSince(agent, from)
     }
     /**
      * T05 (#99): validated controlled image references from trigger `meta.attachments`, bounded per turn.
@@ -7015,603 +5549,6 @@ export class Runtime extends Service implements SourceHost {
                 return !Array.isArray(info?.inputModalities) || info.inputModalities.includes('image')
             } catch { return true }
         } catch { return true }
-    }
-    /**
-     * #79 T04/D4: the first Dialogue user message of a same-audience human ticket (delayed ack, fast-path
-     * result_delivery or a same-audience task notice) becomes that origin's canonical inbound binding exactly once.
-     * Cross-audience `taskChannel` tickets are skipped, and this never uses `captureInbound`, so owner-diary
-     * observation stays limited to plain `reply` chat turns.
-     */
-    private bindTicketDialogueInbound(job: DialogueJob, messageId: string): void {
-        try {
-            const ticketId = job.captureOriginTicketId ?? job.ticketId
-            if (ticketId === undefined) return
-            const ticket = this.store.tickets.get(ticketId)
-            if (ticket === undefined) return
-            const origin = this.store.triggers.get(ticket.origin.triggerId)
-            if (origin === undefined || origin.human !== true) return
-            const channel = job.channel ?? origin.channel
-            if (!this.sameAudienceTicketReply(origin, ticket, channel)) return
-            const audience = origin.channel?.address.kind
-            if (audience !== 'group' && audience !== 'private') return
-            if (this.inboundCaptureBound(origin.id)) return
-            this.recordInboundCapture(messageId, origin, audience)
-        } catch (error) {
-            this.traceRouter('ticket-inbound-capture-failed', { triggerId: job.trigger.id, error: taskErrorCode(error) })
-        }
-    }
-    /** D9 one-click fallback: the legacy single-text Dialogue path, byte-for-byte behavior when `toolLoopEnabled === false`. */
-    private async dialogueLegacyTurn(
-        job: DialogueJob, agent: Agent, roleInput: RoleOpenInput, handle: { readonly agentSessionId: string }, now: string, rotated: boolean,
-    ): Promise<void> {
-        const inboundRef: { id: string | null } = { id: null }
-        const ask = (text: string, inbound: boolean) => this.askDialogue(job, agent, text, inbound, inboundRef)
-        const seed = rotated ? this.roleHandoffSeed(job.logicalSessionId, 'dialogue') : ''
-        let reply = await ask(`${job.prompt}\n当前为纯文本回退模式：不要调用任何工具，直接输出自然回复。${seed}\n\n现在时间：${now}`, true)
-        let text = reply.text
-        let sentMessageId: string | null = reply.messageId
-        let checked = validateDialogueFinal({ kind: 'chat', text })
-        // Model-round point (E03): the barrier and the consumed-source watermark are re-read before every further
-        // model round, not only at send.
-        this.admission.assert(job.scope)
-        this.assertSourcesCurrent(job.logicalSessionId, job.generation)
-        // Validate, but do not adopt additions midway through this outer Dialogue turn.
-        this.roleSessions.validateCurrent(roleInput)
-        this.admission.assert(job.scope)
-        this.assertSourcesCurrent(job.logicalSessionId, job.generation)
-        if (!checked.ok) {
-            const firstCode = checked.code
-            this.traceRouter('dialogue-validate-retry', { logicalSessionId: job.logicalSessionId, triggerId: job.trigger.id,
-                dialogueKind: job.kind, code: firstCode, emptyReply: reply.text.trim() === '' })
-            reply = await ask('Your previous answer was not acceptable. Reply with one short natural sentence only, no task facts, numbers or commands.', false)
-            text = reply.text
-            sentMessageId = reply.messageId
-            checked = validateDialogueFinal({ kind: 'chat', text })
-            if (!checked.ok || checked.value.kind !== 'chat') {
-                this.traceRouter('dialogue-fallback', { logicalSessionId: job.logicalSessionId, triggerId: job.trigger.id,
-                    dialogueKind: job.kind, firstCode, retryCode: checked.ok ? `DIALOGUE_UNEXPECTED_KIND:${checked.value.kind}` : checked.code,
-                    emptyReply: reply.text.trim() === '', fallbackKind: job.fallbackText !== undefined ? 'job' : 'default' })
-                text = job.fallbackText ?? DIALOGUE_FALLBACK
-            } else text = checked.value.text
-        } else if (checked.value.kind !== 'chat') {
-            this.traceRouter('dialogue-fallback', { logicalSessionId: job.logicalSessionId, triggerId: job.trigger.id,
-                dialogueKind: job.kind, firstCode: `DIALOGUE_UNEXPECTED_KIND:${checked.value.kind}`, retryCode: null,
-                emptyReply: reply.text.trim() === '', fallbackKind: job.fallbackText !== undefined ? 'job' : 'default' })
-            text = job.fallbackText ?? DIALOGUE_FALLBACK
-        } else {
-            text = checked.value.text
-        }
-        // The sent text must equal the assistant message exactly: a fallback/template is not an assistant final, so it
-        // never becomes an assistant capture binding.
-        if (sentMessageId !== null && text !== reply.text) sentMessageId = null
-        // Send point (E03): revalidate current Diary/Expression authority immediately before Outbox submit without
-        // refreshing this turn's pinned content; a withdrawal fences and drops the already-composed draft.
-        this.admission.assert(job.scope)
-        this.roleSessions.validateCurrent(roleInput)
-        this.admission.assert(job.scope)
-        this.assertSourcesCurrent(job.logicalSessionId, job.generation)
-        const sentChannel = job.channel ?? job.trigger.channel!
-        if (sentMessageId !== null) this.recordSentCapture(sentMessageId, job.receiptId, sentChannel, job.kind)
-        this.outbox.send({
-            id: job.receiptId, channel: sentChannel, text, kind: job.kind,
-            ...(job.ticketId === undefined ? {} : { ticketId: job.ticketId }), ...(job.execution === undefined ? {} : { execution: job.execution }),
-            roleSession: this.dialogueRoleSession(roleInput, handle.agentSessionId),
-        })
-        this.recordBrainReplyProjection(job, text, new Date().toISOString())
-        this.touchRoleActivity(job.logicalSessionId)
-        this.traceRouter('dialogue-sent', { logicalSessionId: job.logicalSessionId, receiptId: job.receiptId, captureBound: sentMessageId !== null })
-        // 2026-11-21 real-run fix: the committed canonical owner interaction feeds the bounded diary/sample aggregates.
-        await this.observeOwnerDiary(job, inboundRef.id)
-    }
-    /** The Outbox's live Dialogue-session binding shared by the legacy path and every tool-loop bubble. */
-    private dialogueRoleSession(roleInput: RoleOpenInput, agentSessionId: string): DialogueRoleDeliveryBinding {
-        return {
-            role: 'dialogue', logicalSessionId: roleInput.logicalSessionId, purpose: roleInput.purpose,
-            generation: roleInput.generation, audience: roleInput.audience,
-            agentSessionId,
-        }
-    }
-    /**
-     * T05/D1–D7: the tool-loop Dialogue turn. The model calls `send_bubble` / `react_emoji` / `finish_turn`; every
-     * bubble is an independent Outbox intent (`receiptId:b{i}`), every send re-checks E03, and an abort signal wakes a
-     * rhythm wait immediately. Bare text gets exactly one correction round before the single-bubble degradation.
-     */
-    private async dialogueToolLoopTurn(
-        job: DialogueJob, agent: Agent, roleInput: RoleOpenInput, handle: { readonly agentSessionId: string }, now: string, rotated: boolean,
-    ): Promise<void> {
-        const dialogue = this.dialogueConfig()
-        const notice = isDialogueNotice(job)
-        const resultDelivery = job.resultDelivery !== undefined
-        const controller = this.dialogueBargeIn.begin(job.logicalSessionId)
-        const maxBubbles = dialogueBubbleLimit(dialogue, job.audience, notice, resultDelivery)
-        const state: DialogueToolTurnState = {
-            logicalSessionId: job.logicalSessionId, job, roleInput, handle, agent, controller,
-            maxBubbles,
-            maxBubbleChars: dialogue.maxBubbleChars,
-            maxSteps: Math.max(6, maxBubbles + 2),
-            notice, resultDelivery, allowSilent: !notice && !resultDelivery,
-            typingEnabled: dialogue.typingEnabled && job.audience === 'private',
-            typingChannel: job.channel?.address.kind === 'group' ? 'group' : job.audience,
-            bubbles: 0, stickers: 0, nextBubbleIndex: 0, bubbleTail: Promise.resolve(),
-            emojis: 0, emojiSuccesses: 0, steps: 0, turnEventStart: agent.session.snapshotEvents().length,
-            interrupted: false, concluded: false, typingStarted: false,
-            sent: [], captureByMessage: new Map(),
-        }
-        this.dialogueToolTurns.set(job.logicalSessionId, state)
-        const inboundRef: { id: string | null } = { id: null }
-        try {
-            const seed = rotated ? this.roleHandoffSeed(job.logicalSessionId, 'dialogue') : ''
-            const group = job.audience === 'group'
-            let stickerPrompt = ''
-            if (!notice) {
-                let stickerTags: string[] = []
-                try { stickerTags = this.stickerStore.listAvailableTags() } catch { /* a damaged index must not break chatting */ }
-                stickerPrompt = dialogueStickerTagPrompt(stickerTags)
-            }
-            let reply = await this.askDialogue(job, agent, `${job.prompt}${dialogueToolProtocol(dialogue, notice, resultDelivery, group)}${stickerPrompt}${seed}\n\n现在时间：${now}`, true, inboundRef)
-            if (controller.signal.aborted) state.interrupted = true
-            // D7: no tool call + a non-empty bare text -> one short correction round; never silently lose a real
-            // sentence. The first text need not already pass validation: any direct text is the wrong protocol.
-            if (!state.interrupted && state.steps === 0 && reply.text.trim() !== '') {
-                this.traceRouter('dialogue-tool-loop-bare-text', {
-                    logicalSessionId: job.logicalSessionId, triggerId: job.trigger.id, messageId: reply.messageId,
-                })
-                const correctionTools = group ? 'send_bubble / send_sticker / react_emoji / finish_turn' : 'send_bubble / send_sticker / finish_turn'
-                reply = await this.askDialogue(job, agent,
-                    `你刚才直接输出了文本。请改用 ${correctionTools} 工具完成本轮回复；不要再输出裸文本。`, false, inboundRef)
-                if (controller.signal.aborted) state.interrupted = true
-            }
-            if (!state.interrupted && state.steps === 0) {
-                const second = reply.text.trim() !== '' ? validateDialogueFinal({ kind: 'chat', text: reply.text }) : undefined
-                if (second?.ok === true) {
-                    // D7: second legal bare text is degraded to exactly one bubble through the unique Outbox and traced.
-                    this.traceRouter('dialogue-tool-loop-bare-fallback', {
-                        logicalSessionId: job.logicalSessionId, triggerId: job.trigger.id, messageId: reply.messageId,
-                    })
-                    const emitted = await this.emitDialogueBubble(state, second.value.kind === 'chat' ? second.value.text : reply.text, 0,
-                        reply.messageId)
-                    if (!emitted.ok) this.traceRouter('dialogue-tool-loop-bare-fallback-failed', { logicalSessionId: job.logicalSessionId, code: emitted.code })
-                } else {
-                    await this.dialogueFallbackOrSilent(state)
-                }
-            } else if (!state.interrupted
-                && (state.notice ? state.bubbles === 0 : state.sent.length === 0)
-                && (state.notice || state.resultDelivery || (state.emojiSuccesses === 0 && !state.concluded))) {
-                // D1: a task notice must always end with its one complete text bubble — even if the model only reacted
-                // with an emoji or finished `done` without text. Ordinary chat may end silently only when it did not
-                // explicitly conclude; an emoji-only `silent` chat stays silent.
-                await this.dialogueFallbackOrSilent(state)
-            }
-            if (state.interrupted) this.traceRouter('dialogue-tool-loop-interrupted', {
-                logicalSessionId: job.logicalSessionId, sentBubbles: state.sent.length,
-            })
-            if (state.sent.length > 0) {
-                const aggregate = state.sent.map(bubble => bubble.text).join('')
-                this.recordBrainReplyProjection(job, aggregate, new Date().toISOString(), state.sent[0]!.receiptId)
-                this.touchRoleActivity(job.logicalSessionId)
-                this.traceRouter('dialogue-sent', {
-                    logicalSessionId: job.logicalSessionId, receiptId: job.receiptId,
-                    bubbles: state.sent.length, captureBound: state.captureByMessage.size > 0,
-                })
-                await this.observeOwnerDiary(job, inboundRef.id)
-            } else if (!state.interrupted) {
-                this.traceRouter('dialogue-silent', { logicalSessionId: job.logicalSessionId, triggerId: job.trigger.id, emojis: state.emojis })
-            }
-        } finally {
-            // D8 replay race: bindings must be durable before the turn stops being "active", including aborted or thrown
-            // turns; the cleanup below must run even if the binding write itself fails.
-            try { this.finalizeDialogueToolTurn(state) }
-            catch (error) {
-                this.traceRouter('dialogue-capture-finalize-failed', {
-                    logicalSessionId: job.logicalSessionId, error: taskErrorCode(error),
-                })
-            }
-            // D4: every typing cycle ends with `stop`, including normal completion, barge-in and thrown tools.
-            if (state.typingStarted) await this.dialogueTyping(state, 'stop')
-            this.dialogueBargeIn.end(job.logicalSessionId, controller)
-            if (this.dialogueToolTurns.get(job.logicalSessionId) === state) this.dialogueToolTurns.delete(job.logicalSessionId)
-        }
-    }
-    /** D7: task notices (or any job with a fixed fallback) still send their one fixed bubble; ordinary chat stays silent. */
-    private async dialogueFallbackOrSilent(state: DialogueToolTurnState): Promise<void> {
-        if (state.interrupted) return
-        if (state.job.fallbackText === undefined && !state.notice) {
-            this.traceRouter('dialogue-empty-silent', { logicalSessionId: state.logicalSessionId, triggerId: state.job.trigger.id })
-            return
-        }
-        const fallback = state.job.fallbackText ?? DIALOGUE_FALLBACK
-        const emitted = await this.emitDialogueBubble(state, fallback, 0, null)
-        this.traceRouter('dialogue-fallback', {
-            logicalSessionId: state.logicalSessionId, triggerId: state.job.trigger.id,
-            fallbackKind: state.job.fallbackText === undefined ? 'default' : 'job', sent: emitted.ok,
-        })
-    }
-    /** D8: bind every assistant message that carried tool calls to the bubbles it actually produced. */
-    private finalizeDialogueToolTurn(state: DialogueToolTurnState): void {
-        if (state.sent.length === 0) return
-        const channel = state.job.channel ?? state.job.trigger.channel
-        if (channel === undefined) return
-        for (const [messageId, intentIds] of state.captureByMessage) {
-            if (intentIds.length > 0) this.recordSentCapture(messageId, intentIds, channel, state.job.kind)
-        }
-    }
-    /** Strip `signal`-only execute arguments down to the one method DSH calls for an early turn end. */
-    private dialogueToolGuard(state: DialogueToolTurnState | undefined, exec: ToolRunContext, allowConcluded = false): string | undefined {
-        if (state === undefined) return 'DIALOGUE_TURN_NOT_ACTIVE'
-        state.steps += 1
-        if (state.concluded && !allowConcluded) { concludeToolTurn(exec); return 'TURN_CONCLUDED' }
-        if (state.interrupted || state.controller.signal.aborted) {
-            state.interrupted = true
-            concludeToolTurn(exec)
-            return 'USER_INTERRUPTED'
-        }
-        if (state.steps > state.maxSteps) { concludeToolTurn(exec); return 'STEP_LIMIT' }
-        return undefined
-    }
-    /** One actual bubble write: E03 fences, unique Outbox intent, capture bookkeeping. Never called after abort. */
-    private async emitDialogueBubble(state: DialogueToolTurnState, text: string, index: number,
-        captureMessageId: string | null): Promise<{ ok: true; receiptId: string } | { ok: false; code: string }> {
-        if (state.interrupted || state.controller.signal.aborted) return { ok: false, code: 'USER_INTERRUPTED' }
-        const channel = state.job.channel ?? state.job.trigger.channel
-        if (channel === undefined) return { ok: false, code: 'DIALOGUE_CHANNEL_MISSING' }
-        const receiptId = dialogueBubbleReceiptId(state.job.receiptId, index)
-        try {
-            // Send point of the E03 four-barrier, re-evaluated for EVERY bubble: revocation cannot be washed by a batch.
-            this.admission.assert(state.job.scope)
-            this.roleSessions.validateCurrent(state.roleInput)
-            this.admission.assert(state.job.scope)
-            this.assertSourcesCurrent(state.logicalSessionId, state.job.generation)
-            if (state.interrupted || state.controller.signal.aborted) return { ok: false, code: 'USER_INTERRUPTED' }
-            this.outbox.send({
-                id: receiptId, channel, text, kind: state.job.kind,
-                ...(state.job.ticketId === undefined ? {} : { ticketId: state.job.ticketId }),
-                ...(state.job.execution === undefined ? {} : { execution: state.job.execution }),
-                roleSession: this.dialogueRoleSession(state.roleInput, state.handle.agentSessionId),
-            })
-        } catch (error) {
-            this.traceRouter('dialogue-bubble-refused', {
-                logicalSessionId: state.logicalSessionId, receiptId, error: taskErrorCode(error),
-            })
-            return { ok: false, code: taskErrorCode(error) }
-        }
-        state.bubbles += 1
-        state.sent.push({ receiptId, text, index })
-        if (captureMessageId !== null && captureMessageId !== '') {
-            const bound = state.captureByMessage.get(captureMessageId) ?? []
-            bound.push(receiptId)
-            state.captureByMessage.set(captureMessageId, bound)
-        }
-        this.traceRouter('dialogue-bubble-sent', {
-            logicalSessionId: state.logicalSessionId, receiptId, index, chars: Array.from(text).length,
-        })
-        return { ok: true, receiptId }
-    }
-    /** D4: bounded typing pause; `true` means the AbortSignal fired and the bubble must not be sent. */
-    private waitForDialogueDelay(ms: number, signal: AbortSignal): Promise<boolean> {
-        if (signal.aborted) return Promise.resolve(true)
-        if (ms <= 0) return Promise.resolve(false)
-        return new Promise<boolean>(resolve => {
-            const onAbort = (): void => { cleanup(); resolve(true) }
-            const timer = setTimeout(() => { cleanup(); resolve(false) }, ms)
-            timer.unref?.()
-            const cleanup = (): void => { clearTimeout(timer); signal.removeEventListener('abort', onAbort) }
-            signal.addEventListener('abort', onAbort, { once: true })
-        })
-    }
-    /** D4: private-chat typing lifecycle through the host-only bridge port; failure is silent and never blocks text. */
-    private async dialogueTyping(state: DialogueToolTurnState, event: 'typing' | 'stop'): Promise<void> {
-        if (!state.typingEnabled || state.typingChannel !== 'private') return
-        const conversationId = state.job.channel?.address?.conversation_id ?? state.job.trigger.channel?.address?.conversation_id
-        if (typeof conversationId !== 'string' || conversationId === '') return
-        if (event === 'typing') state.typingStarted = true
-        try {
-            await this.dialogueBridgePorts.sendInputStatus({ channel: 'private', conversation_id: conversationId, event_type: event })
-        } catch { /* typing is best-effort; the text path is unaffected */ }
-    }
-    /** The assistant message that carried the tool call currently executing, for multi-bubble capture binding. */
-    private currentAssistantMessageId(state: DialogueToolTurnState): string | null {
-        try {
-            const events = state.agent.session.snapshotEvents().slice(state.turnEventStart).filter(event => event.type === 'assistant/message')
-            const last = events.at(-1)
-            if (last?.type !== 'assistant/message') return null
-            const id = (last.data.message as { id?: unknown }).id
-            return typeof id === 'string' && id !== '' ? id : null
-        } catch { return null }
-    }
-    /** T05/D4: `send_bubble` tool body. */
-    private async dialogueSendBubble(logicalSessionId: string, args: { text: string }, exec: ToolRunContext): Promise<Record<string, unknown>> {
-        const state = this.dialogueToolTurns.get(logicalSessionId)
-        const refused = this.dialogueToolGuard(state, exec)
-        if (refused !== undefined || state === undefined) return { ok: false, code: refused ?? 'DIALOGUE_TURN_NOT_ACTIVE' }
-        // D7: validate before claiming a slot, so a rejected bubble never consumes a position or the hard limit.
-        const text = truncateDialogueBubble(args.text, state.maxBubbleChars)
-        if (text !== args.text) {
-            this.traceRouter('dialogue-bubble-truncated', {
-                logicalSessionId, originalChars: Array.from(args.text).length, maxChars: state.maxBubbleChars,
-            })
-        }
-        const checked = validateDialogueFinal({ kind: 'chat', text })
-        if (!checked.ok || checked.value.kind !== 'chat') return { ok: false, code: checked.ok ? 'DIALOGUE_UNEXPECTED_KIND' : checked.code }
-        if (state.nextBubbleIndex >= state.maxBubbles) { concludeToolTurn(exec); return { ok: false, code: 'BUBBLE_LIMIT' } }
-        // Claim the position synchronously: DSH may execute parallel `send_bubble` calls in one step, and every bubble
-        // must get its own receipt id and rhythm slot before the first await.
-        const index = state.nextBubbleIndex
-        state.nextBubbleIndex += 1
-        // D1: bubbles are emitted strictly in claim order. Bubble i waits for i-1 to finish (or abort) before it starts
-        // its own typing pause; the chain link is always released in `finally` so one failed bubble never wedges the rest.
-        const previous = state.bubbleTail
-        let release!: () => void
-        const current = new Promise<void>(resolve => { release = resolve })
-        state.bubbleTail = previous.catch(() => {}).then(() => current)
-        try {
-            await previous
-            if (state.interrupted || state.controller.signal.aborted) {
-                state.interrupted = true
-                concludeToolTurn(exec)
-                return { ok: false, code: 'USER_INTERRUPTED', sent: state.bubbles }
-            }
-            if (state.concluded) return { ok: false, code: 'TURN_CONCLUDED', sent: state.bubbles }
-            if (index > 0) {
-                const delay = computeBubbleDelayMs(checked.value.text, { index })
-                if (delay > 0) {
-                    await this.dialogueTyping(state, 'typing')
-                    const aborted = await this.waitForDialogueDelay(delay, state.controller.signal)
-                    await this.dialogueTyping(state, 'stop')
-                    if (aborted || state.controller.signal.aborted) {
-                        state.interrupted = true
-                        concludeToolTurn(exec)
-                        return { ok: false, code: 'USER_INTERRUPTED', sent: state.bubbles }
-                    }
-                    if (state.concluded) return { ok: false, code: 'TURN_CONCLUDED', sent: state.bubbles }
-                }
-            }
-            const emitted = await this.emitDialogueBubble(state, checked.value.text, index, this.currentAssistantMessageId(state))
-            if (!emitted.ok) {
-                if (emitted.code === 'USER_INTERRUPTED') { state.interrupted = true; concludeToolTurn(exec) }
-                return { ok: false, code: emitted.code, sent: state.bubbles }
-            }
-            // D1: reaching the hard limit ends the tool loop, while `finish_turn` remains idempotently successful. Count
-            // bubbles actually sent, never claimed slots: parallel calls may claim ahead of the first emission.
-            if (state.bubbles >= state.maxBubbles) { state.concluded = true; concludeToolTurn(exec) }
-            return { ok: true, index, receipt_id: emitted.receiptId, bubbles: state.bubbles, remaining: Math.max(0, state.maxBubbles - state.bubbles) }
-        } finally { release() }
-    }
-    /**
-     * T05 (#99): `send_sticker` tool body. At most one sticker per turn; the pick avoids recently sent ids and the
-     * unique Outbox carries the controlled bytes. Owner-private turns with a thin target tag (<2) also trigger the
-     * background auto-fill check without waiting on it; group turns never trigger auto-fill.
-     */
-    private async dialogueSendSticker(logicalSessionId: string, args: { tag: string }, exec: ToolRunContext): Promise<Record<string, unknown>> {
-        const state = this.dialogueToolTurns.get(logicalSessionId)
-        const refused = this.dialogueToolGuard(state, exec)
-        if (refused !== undefined || state === undefined) return { ok: false, code: refused ?? 'DIALOGUE_TURN_NOT_ACTIVE' }
-        if (state.notice) return { ok: false, code: 'STICKER_NOTICE_FORBIDDEN' }
-        if (!Number.isFinite(state.stickers)) state.stickers = 0
-        const tag = typeof args.tag === 'string' ? args.tag.trim() : ''
-        if (tag === '') return { ok: false, code: 'STICKER_TAG_INVALID' }
-        if (state.stickers >= 1) return { ok: false, code: 'STICKER_TURN_LIMIT' }
-        const store = this.stickerStore
-        let picked: StickerRecord | null = null
-        try {
-            const recent = [...this.stickerRecentIds, ...(this.stickerRecentBySession.get(logicalSessionId) ?? [])]
-            picked = store.pickRandomByTag(tag, { recentIds: recent })
-        } catch { return { ok: false, code: 'STICKER_STORE_UNAVAILABLE' } }
-        if (this.isOwnerPrivateStickerAudience(state.job)) {
-            try {
-                if (store.list({ tag }).length < STICKER_AUTO_FILL_MIN_TAG_COUNT) this.scheduleStickerAutoFill(tag)
-            } catch { /* auto-fill is best-effort and never affects the reply */ }
-        }
-        if (picked === null) return { ok: false, code: 'STICKER_TAG_UNAVAILABLE' }
-        let image: StickerImage | null = null
-        try { image = store.readImage(picked.id) } catch { image = null }
-        if (image === null) return { ok: false, code: 'STICKER_IMAGE_MISSING' }
-        // Claim the single sticker slot and serialized position synchronously so parallel calls cannot double-send.
-        state.stickers += 1
-        const index = state.nextBubbleIndex
-        state.nextBubbleIndex += 1
-        const previous = state.bubbleTail
-        let release!: () => void
-        const current = new Promise<void>(resolve => { release = resolve })
-        state.bubbleTail = previous.catch(() => {}).then(() => current)
-        try {
-            await previous
-            if (state.interrupted || state.controller.signal.aborted) {
-                state.interrupted = true
-                concludeToolTurn(exec)
-                return { ok: false, code: 'USER_INTERRUPTED' }
-            }
-            if (state.concluded) return { ok: false, code: 'TURN_CONCLUDED' }
-            if (index > 0) {
-                const delay = computeBubbleDelayMs('[表情包]', { index })
-                if (delay > 0) {
-                    await this.dialogueTyping(state, 'typing')
-                    const aborted = await this.waitForDialogueDelay(delay, state.controller.signal)
-                    await this.dialogueTyping(state, 'stop')
-                    if (aborted || state.controller.signal.aborted) {
-                        state.interrupted = true
-                        concludeToolTurn(exec)
-                        return { ok: false, code: 'USER_INTERRUPTED' }
-                    }
-                    if (state.concluded) return { ok: false, code: 'TURN_CONCLUDED' }
-                }
-            }
-            const emitted = await this.emitDialogueSticker(state, picked, tag, image, index, this.currentAssistantMessageId(state))
-            if (!emitted.ok) {
-                if (emitted.code === 'USER_INTERRUPTED') { state.interrupted = true; concludeToolTurn(exec) }
-                return { ok: false, code: emitted.code }
-            }
-            return { ok: true, index, receipt_id: emitted.receiptId, sticker_id: picked.id, tag, stickers: state.stickers, remaining: 0 }
-        } finally { release() }
-    }
-    /** T05 (#99): one actual sticker write through the unique Outbox, with compact summary bookkeeping. */
-    private async emitDialogueSticker(
-        state: DialogueToolTurnState, picked: StickerRecord, tag: string, image: StickerImage, index: number, captureMessageId: string | null,
-    ): Promise<{ ok: true; receiptId: string } | { ok: false; code: string }> {
-        if (state.interrupted || state.controller.signal.aborted) return { ok: false, code: 'USER_INTERRUPTED' }
-        const channel = state.job.channel ?? state.job.trigger.channel
-        if (channel === undefined) return { ok: false, code: 'DIALOGUE_CHANNEL_MISSING' }
-        const receiptId = dialogueBubbleReceiptId(state.job.receiptId, index)
-        const summary = `[表情包: ${tag}]`
-        try {
-            // Send point of the E03 four-barrier, re-evaluated for every expression (text or sticker).
-            this.admission.assert(state.job.scope)
-            this.roleSessions.validateCurrent(state.roleInput)
-            this.admission.assert(state.job.scope)
-            this.assertSourcesCurrent(state.logicalSessionId, state.job.generation)
-            if (state.interrupted || state.controller.signal.aborted) return { ok: false, code: 'USER_INTERRUPTED' }
-            this.outbox.send({
-                id: receiptId, channel, text: summary, kind: state.job.kind,
-                ...(state.job.ticketId === undefined ? {} : { ticketId: state.job.ticketId }),
-                ...(state.job.execution === undefined ? {} : { execution: state.job.execution }),
-                sticker: {
-                    kind: 'sticker', stickerId: picked.id, tag, mime: picked.mime,
-                    contentBase64: image.data.toString('base64'), subType: 1, summary: '[动画表情]',
-                },
-                roleSession: this.dialogueRoleSession(state.roleInput, state.handle.agentSessionId),
-            })
-        } catch (error) {
-            this.traceRouter('dialogue-sticker-refused', {
-                logicalSessionId: state.logicalSessionId, receiptId, error: taskErrorCode(error),
-            })
-            return { ok: false, code: taskErrorCode(error) }
-        }
-        this.rememberStickerSent(state.logicalSessionId, picked.id)
-        state.sent.push({ receiptId, text: summary, index })
-        if (captureMessageId !== null && captureMessageId !== '') {
-            const bound = state.captureByMessage.get(captureMessageId) ?? []
-            bound.push(receiptId)
-            state.captureByMessage.set(captureMessageId, bound)
-        }
-        this.traceRouter('dialogue-sticker-sent', {
-            logicalSessionId: state.logicalSessionId, receiptId, index, stickerId: picked.id, tag,
-        })
-        return { ok: true, receiptId }
-    }
-    /** T05 (#99): bounded global/session recent-sticker memory used to avoid consecutive repeats. */
-    private rememberStickerSent(logicalSessionId: string, stickerId: string): void {
-        const push = (list: string[], id: string, limit: number): void => {
-            const existing = list.indexOf(id)
-            if (existing >= 0) list.splice(existing, 1)
-            list.push(id)
-            while (list.length > limit) list.shift()
-        }
-        push(this.stickerRecentIds, stickerId, STICKER_RECENT_GLOBAL_LIMIT)
-        const session = this.stickerRecentBySession.get(logicalSessionId) ?? []
-        push(session, stickerId, STICKER_RECENT_SESSION_LIMIT)
-        this.stickerRecentBySession.set(logicalSessionId, session)
-        while (this.stickerRecentBySession.size > 128) {
-            const oldest = this.stickerRecentBySession.keys().next().value
-            if (oldest === undefined) break
-            this.stickerRecentBySession.delete(oldest)
-        }
-    }
-    /** T05 (#99): only a genuine owner-private human turn may trigger background sticker auto-fill. */
-    private isOwnerPrivateStickerAudience(job: DialogueJob): boolean {
-        if (job.audience !== 'private') return false
-        const trigger = job.trigger
-        const channel = job.channel ?? trigger.channel
-        if (channel === undefined || channel.address.kind !== 'private') return false
-        if (trigger.human !== true) return false
-        const meta = trigger.meta
-        if (meta?.injected === true || meta?.replayed === true || meta?.control === true) return false
-        const owner = this.managementOwnerId()
-        if (owner === '') return false
-        return trigger.actor.id === owner
-    }
-    /** T05 (#99): fire-and-forget background auto-fill; never blocks or fails the Dialogue reply. */
-    private scheduleStickerAutoFill(tag: string): void {
-        void this.runStickerAutoFill(tag).catch(error => {
-            this.traceRouter('sticker-auto-fill-failed', { tag, error: taskErrorCode(error) })
-        })
-    }
-    /** T05/D6 (#99): owner-private auto-fill subject to the ingest service's daily limit (10) and tag cooldown. */
-    private async runStickerAutoFill(tag: string): Promise<void> {
-        const ingest = this.stickerIngest
-        if (ingest === undefined || ingest === null || typeof ingest.autoFill !== 'function') return
-        if (typeof ingest.autoFillStatus === 'function') {
-            try {
-                const status = ingest.autoFillStatus(tag, { audience: 'owner_private' })
-                if (status?.allowed !== true) return
-            } catch { return }
-        }
-        try {
-            if (this.stickerStore.list({ tag }).length >= STICKER_AUTO_FILL_MIN_TAG_COUNT) return
-        } catch { return }
-        let candidates: readonly StickerWebCandidateInput[]
-        try {
-            candidates = this.stickerAutoFillCandidateSource !== undefined
-                ? await this.stickerAutoFillCandidateSource(tag)
-                : await this.defaultStickerAutoFillCandidates(tag)
-        } catch { candidates = [] }
-        try {
-            await ingest.autoFill({ audience: 'owner_private', tag, candidates })
-        } catch (error) {
-            this.traceRouter('sticker-auto-fill-failed', { tag, error: taskErrorCode(error) })
-        }
-    }
-    /** T05/D6 (#99): production candidate discovery through the host web-search seam; direct HTTPS image URLs only. */
-    private async defaultStickerAutoFillCandidates(tag: string): Promise<StickerWebCandidateInput[]> {
-        const web = this.ctx.get('web' as never) as
-            | { search?: (request: { query: string; maxResults?: number }, signal?: AbortSignal) => Promise<{ sources?: readonly { url?: unknown }[] }> }
-            | undefined
-        if (web === undefined || web === null || typeof web.search !== 'function') return []
-        let result: { sources?: readonly { url?: unknown }[] } | undefined
-        try { result = await web.search({ query: `${tag} 表情包`, maxResults: 6 }, this.lifetime) } catch { return [] }
-        const sources = Array.isArray(result?.sources) ? result.sources : []
-        const candidates: StickerWebCandidateInput[] = []
-        for (const source of sources) {
-            const url = source?.url
-            if (typeof url !== 'string' || !isHttpsStickerImageUrl(url)) continue
-            candidates.push({ url, suggestedTags: [tag] })
-            if (candidates.length >= 6) break
-        }
-        return candidates
-    }
-    /** T05/D3: `react_emoji` tool body; the target message id is always the host-bound `source_event_id`. */
-    private async dialogueReactEmoji(logicalSessionId: string, args: { emoji: string }, exec: ToolRunContext): Promise<Record<string, unknown>> {
-        const state = this.dialogueToolTurns.get(logicalSessionId)
-        const refused = this.dialogueToolGuard(state, exec)
-        if (refused !== undefined || state === undefined) return { ok: false, code: refused ?? 'DIALOGUE_TURN_NOT_ACTIVE' }
-        // #94 D3: QQ private chats cannot take `set_msg_emoji_like`; refuse before touching the quota or the bridge.
-        if (state.job.audience !== 'group') return { ok: false, code: 'PRIVATE_EMOJI_UNSUPPORTED' }
-        if (state.emojis >= 1) return { ok: false, code: 'EMOJI_LIMIT' }
-        const reaction = resolveDialogueReaction(args.emoji)
-        if (reaction === undefined) return { ok: false, code: 'UNKNOWN_EMOJI' }
-        const messageId = state.job.sourceEventId
-            ?? (typeof state.job.trigger.meta?.source_event_id === 'string' ? state.job.trigger.meta.source_event_id : undefined)
-        if (messageId === undefined || messageId === '') return { ok: false, code: 'SOURCE_MESSAGE_UNAVAILABLE' }
-        const conversationId = state.job.channel?.address?.conversation_id ?? state.job.trigger.channel?.address?.conversation_id
-        if (typeof conversationId !== 'string' || conversationId === '') return { ok: false, code: 'DIALOGUE_CHANNEL_MISSING' }
-        // Attempts count, not successes: a missing bridge may not be retried into a spam loop inside one turn.
-        state.emojis += 1
-        try {
-            const result = await this.dialogueBridgePorts.sendEmojiLike({
-                channel: state.job.audience === 'group' ? 'group' : 'private',
-                conversation_id: conversationId, message_id: messageId, emoji_id: reaction.emojiId,
-            })
-            if (result.ok !== true) {
-                this.traceRouter('dialogue-emoji-unavailable', {
-                    logicalSessionId, emoji: reaction.emoji, code: result.code ?? 'EMOJI_UNAVAILABLE',
-                })
-                return { ok: false, code: result.code ?? 'EMOJI_UNAVAILABLE' }
-            }
-            state.emojiSuccesses += 1
-            this.traceRouter('dialogue-emoji-sent', { logicalSessionId, emoji: reaction.emoji, messageId })
-            return { ok: true, emoji: reaction.emoji }
-        } catch (error) {
-            this.traceRouter('dialogue-emoji-failed', { logicalSessionId, emoji: reaction.emoji, error: taskErrorCode(error) })
-            return { ok: false, code: 'EMOJI_UNAVAILABLE' }
-        }
-    }
-    /** T05/D2: `finish_turn` tool body; `silent` is forbidden for every task-notice turn. */
-    private dialogueFinishTurn(logicalSessionId: string, args: { mode: 'done' | 'silent' }, exec: ToolRunContext): Record<string, unknown> {
-        const state = this.dialogueToolTurns.get(logicalSessionId)
-        const refused = this.dialogueToolGuard(state, exec, true)
-        if (refused !== undefined || state === undefined) return { ok: false, code: refused ?? 'DIALOGUE_TURN_NOT_ACTIVE' }
-        if (args.mode === 'silent' && !state.allowSilent) return { ok: false, code: 'SILENT_FORBIDDEN' }
-        state.concluded = true
-        concludeToolTurn(exec)
-        return { ok: true, mode: args.mode, bubbles: state.bubbles, stickers: state.stickers }
     }
     /**
      * A ticket was created: the acknowledgement is composed by Dialogue from a closed notice request, never by the decider.
