@@ -7,6 +7,7 @@ import { join } from 'node:path'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { KV, type PendingTriggerRecord } from '../src/kv.ts'
 import type { ChannelRef, Trigger } from '../src/core/index.ts'
+import { RoleQueues } from '../src/router/role-queues.ts'
 import { feishu, startRuntime, type Host } from './fixtures/host.ts'
 
 type RuntimeInternals = {
@@ -49,6 +50,8 @@ const until = async (predicate: () => boolean): Promise<void> => {
 const traces = (current: Host, kind: string) => current.runtime.store.keys('myfish:router:trace:')
   .map(key => current.runtime.store.get<Record<string, unknown>>(key))
   .filter((entry): entry is Record<string, unknown> => entry?.kind === kind)
+const queuedBrainTriggers = (current: Host): Set<string> =>
+  (current.runtime as unknown as { queuedBrainTriggers: Set<string> }).queuedBrainTriggers
 const pendingRecords = (current: Host, logical: string): PendingTriggerRecord[] =>
   current.runtime.store.get<PendingTriggerRecord[]>(KV.router.pendingTriggers(logical)) ?? []
 const allPending = (current: Host): PendingTriggerRecord[] => current.runtime.store.keys(KV.router.pendingTriggers.prefix)
@@ -79,24 +82,40 @@ function ticketExecution(current: Host) {
 }
 
 /** A delegated local ticket whose accepted origin is settled, ready for a real `engine.report` callback round trip. */
-function seedRunningTicket(current: Host, id: string): { ticketId: string; assignmentId: string; trigger: Trigger } {
-  const trigger = triggerOf(`qq-event-${id}`)
+function seedRunningTicket(current: Host, id: string, opts: { group?: boolean } = {}): { ticketId: string; assignmentId: string; trigger: Trigger } {
+  const group = opts.group === true
+  const trigger = triggerOf(`qq-event-${id}`, { group })
   current.runtime.store.triggers.save(trigger)
   const ticketId = `ticket-${id}`
   markAccepted(current, trigger, ticketId)
   const assignmentId = `assignment-${id}`
   const ticket = {
     id: ticketId, title: `ticket ${id}`, decisionId: `decision-${ticketId}`,
-    mandate: { strength: 'explicit', policyVersion: 'p1', basis: { via: 'addressed', addressed: 'direct' },
-      actor: { source: 'qq', id: OWNER }, scope: `qq:private:${OWNER}` },
+    mandate: { strength: 'explicit', policyVersion: 'p1', basis: { via: 'addressed', addressed: group ? 'mention' : 'direct' },
+      actor: { source: 'qq', id: OWNER }, scope: group ? `qq:group:${GROUP}` : `qq:private:${OWNER}` },
     channels: [trigger.channel],
     assignments: [{ id: assignmentId, state: 'running', createdAt: T0, startedAt: T0, mode: 'delegated' }],
     inputs: [], undelivered: [], createdAt: T0, updatedAt: T0,
     origin: { triggerId: trigger.id, triggerIds: [trigger.id] }, ledgerRevision: 1,
-    taskChannel: QQ_PRIVATE_CHANNEL, execution: ticketExecution(current),
+    ...(group ? {} : { taskChannel: QQ_PRIVATE_CHANNEL }), execution: ticketExecution(current),
   }
   current.runtime.store.tickets.save(ticket as never)
   return { ticketId, assignmentId, trigger }
+}
+
+/** Queue one ordinary user trigger into the same Brain conversation, as the QQ Router does after receive. */
+function sendBrainTrigger(current: Host, trigger: Trigger): void {
+  current.runtime.receive(trigger)
+  current.runtime.afterReceive(trigger, { action: 'brain', reason: 'ADDRESSED', ticketId: null, needsClarification: false })
+}
+
+/** Decide every trigger of one Brain batch as a suppressed group-task ignore (no Dialogue handoff). */
+async function decideBatch(current: Host, session: string, ids: readonly string[]): Promise<void> {
+  for (const id of ids) {
+    expect(await current.runTool(session, 'brain_decide', { trigger_id: id, kind: 'ignore', reason: 'not needed' }))
+      .toMatchObject({ decision: 'ignore' })
+  }
+  current.agents.get(session)!.status = 'idle'
 }
 
 /** A delegated local ticket whose accepted origin is settled; `summaryOnly` omits the document body. */
@@ -364,5 +383,164 @@ describe('#61 result_delivery sanitization', () => {
     expect(callback.prompt).not.toContain(apiKey)
     expect(callback.prompt).not.toContain('[command]')
     await finishCallback(host, callback.session, callback.eventId, 'silent')
+  })
+})
+
+describe('#101 independent Brain queue lanes', () => {
+  it('never clears another lane pending items when a batch is taken and completed', () => {
+    const queues = new RoleQueues({ coalesceMs: 0, now: () => 0 })
+    const logical = `brain:group:${GROUP}`
+    expect(queues.enqueue('brain', logical, { id: 'trigger-1', at: 0 }, 'trigger')).toEqual({ accepted: true })
+    expect(queues.enqueue('brain', logical, { id: 'trigger-2', at: 0 }, 'trigger')).toEqual({ accepted: true })
+    expect(queues.enqueue('brain', logical, { id: 'callback-1', at: 0 }, 'callback')).toEqual({ accepted: true })
+
+    const callbackBatch = queues.next('brain', logical, 'callback')
+    expect(callbackBatch?.items.map(item => item.id)).toEqual(['callback-1'])
+    queues.complete('brain', logical, callbackBatch!.batchId, 'callback')
+    // The callback batch neither consumed nor dropped the trigger lane.
+    expect(queues.pending('brain', logical, 'trigger')).toBe(2)
+    expect(queues.pending('brain', logical, 'callback')).toBe(0)
+
+    const triggerBatch = queues.next('brain', logical, 'trigger')
+    expect(triggerBatch?.items.map(item => item.id)).toEqual(['trigger-1', 'trigger-2'])
+    // Completing the callback batch again cannot release or drop the trigger batch.
+    queues.complete('brain', logical, callbackBatch!.batchId)
+    expect(queues.next('brain', logical, 'trigger')).toBeUndefined()
+    expect(queues.pending('brain', logical, 'trigger')).toBe(0)
+    queues.complete('brain', logical, triggerBatch!.batchId, 'trigger')
+    expect(queues.pending('brain', logical)).toBe(0)
+  })
+
+  it('keeps each lane consumable while the other lane holds an active batch', () => {
+    const queues = new RoleQueues({ coalesceMs: 0, now: () => 0 })
+    const logical = `brain:group:${GROUP}`
+    queues.enqueue('brain', logical, { id: 'callback', at: 0 }, 'callback')
+    queues.enqueue('brain', logical, { id: 'trigger', at: 0 }, 'trigger')
+    const callbackBatch = queues.next('brain', logical, 'callback')
+    const triggerBatch = queues.next('brain', logical, 'trigger')
+    expect(callbackBatch?.items.map(item => item.id)).toEqual(['callback'])
+    expect(triggerBatch?.items.map(item => item.id)).toEqual(['trigger'])
+    queues.complete('brain', logical, callbackBatch!.batchId, 'callback')
+    expect(queues.next('brain', logical, 'callback')).toBeUndefined()
+    expect(queues.next('brain', logical, 'trigger')).toBeUndefined()
+    queues.complete('brain', logical, triggerBatch!.batchId, 'trigger')
+    expect(queues.pending('brain', logical)).toBe(0)
+  })
+})
+
+describe('#101 Brain callback and user trigger queue isolation', () => {
+  it('runs a callback and two queued user triggers exactly once after the callback was enqueued first', async () => {
+    host = await startRuntime(undefined, { local: true })
+    setRoleCore(host)
+    const seeded = seedRunningTicket(host, 'isolated-callback', { group: true })
+    const first = triggerOf('qq-msg-isolated-1', { group: true })
+    const second = triggerOf('qq-msg-isolated-2', { group: true })
+    // The Worker callback is enqueued before both user triggers; none of the role turns has started yet.
+    host.runtime.engine.report({ ticketId: seeded.ticketId, assignmentId: seeded.assignmentId, ownerEpoch: 1 },
+      { state: 'blocked', summary: 'need input' })
+    sendBrainTrigger(host, first)
+    sendBrainTrigger(host, second)
+
+    const callback = await callbackSession(host, seeded.ticketId)
+    // The callback runs first and must leave both user triggers pending in their own lane.
+    expect([...queuedBrainTriggers(host)].sort()).toEqual([first.id, second.id].sort())
+    const callbackIndex = host.deliveries.mock.calls.findIndex(([call]) =>
+      call.sessionId === callback.session && call.text === callback.prompt)
+    await finishCallback(host, callback.session, callback.eventId, 'silent')
+
+    const decision = await brainPromptFor(host, first.id)
+    expect(decision.prompt).toContain(second.id)
+    // Reservation survives dequeue until this turn completes; a concurrent rescan cannot enqueue it twice.
+    expect([...queuedBrainTriggers(host)].sort()).toEqual([first.id, second.id].sort())
+    const decisionIndex = host.deliveries.mock.calls.findIndex(([call]) =>
+      call.sessionId === decision.session && call.text === decision.prompt)
+    expect(callbackIndex).toBeGreaterThanOrEqual(0)
+    expect(decisionIndex).toBeGreaterThan(callbackIndex)
+
+    await decideBatch(host, decision.session, [first.id, second.id])
+    await until(() => pendingRecords(host, `brain:group:${GROUP}`).length === 0)
+    await until(() => queuedBrainTriggers(host).size === 0)
+    // Exactly one callback turn and one batched decision turn carried the two user triggers.
+    expect(traces(host, 'brain-callback-enqueued').filter(entry => entry.ticketId === seeded.ticketId)).toHaveLength(1)
+    expect(traces(host, 'brain-callback-done').filter(entry => entry.eventId === callback.eventId)).toHaveLength(1)
+    expect(host.deliveries.mock.calls.filter(([call]) => call.sessionId.startsWith('role-')
+      && call.text.includes('Only decide listed trigger cards') && call.text.includes(first.id))).toHaveLength(1)
+    expect(host.deliveries.mock.calls.filter(([call]) => call.sessionId.startsWith('role-')
+      && call.text.includes('Only decide listed trigger cards') && call.text.includes(second.id))).toHaveLength(1)
+  })
+
+  it('does not lose or reserve user triggers when the callback turn throws', async () => {
+    host = await startRuntime(undefined, { local: true })
+    setRoleCore(host)
+    const current = host
+    const seeded = seedRunningTicket(current, 'throwing-callback', { group: true })
+    const first = triggerOf('qq-msg-throwing-1', { group: true })
+    const second = triggerOf('qq-msg-throwing-2', { group: true })
+    const runtime = current.runtime as unknown as { brainTurn: (job: { callback?: unknown }) => Promise<void> }
+    const originalBrainTurn = runtime.brainTurn.bind(current.runtime)
+    let injectedFailures = 0
+    runtime.brainTurn = async job => {
+      if (job.callback !== undefined) {
+        injectedFailures += 1
+        throw new Error('injected callback failure')
+      }
+      return originalBrainTurn(job)
+    }
+    current.runtime.engine.report({ ticketId: seeded.ticketId, assignmentId: seeded.assignmentId, ownerEpoch: 1 },
+      { state: 'blocked', summary: 'need input' })
+    sendBrainTrigger(current, first)
+    sendBrainTrigger(current, second)
+
+    await until(() => traces(current, 'turn-failure').some(entry => entry.key === `brain:group:${GROUP}`
+      && String(entry.error).includes('injected callback failure')))
+    const decision = await brainPromptFor(current, first.id)
+    expect(decision.prompt).toContain(second.id)
+    expect([...queuedBrainTriggers(current)].sort()).toEqual([first.id, second.id].sort())
+    await decideBatch(current, decision.session, [first.id, second.id])
+    await until(() => pendingRecords(current, `brain:group:${GROUP}`).length === 0)
+    await until(() => queuedBrainTriggers(current).size === 0)
+    expect(injectedFailures).toBe(1)
+  })
+
+  it('recovers queued user triggers after a callback failure and a Runtime restart', async () => {
+    host = await startRuntime(undefined, { local: true, keep: true })
+    setRoleCore(host)
+    const current = host
+    const seeded = seedRunningTicket(current, 'restart-callback', { group: true })
+    const first = triggerOf('qq-msg-restart-1', { group: true })
+    const second = triggerOf('qq-msg-restart-2', { group: true })
+    const runtime = current.runtime as unknown as { brainTurn: (job: { callback?: unknown }) => Promise<void> }
+    const originalBrainTurn = runtime.brainTurn.bind(current.runtime)
+    let injectedFailures = 0
+    runtime.brainTurn = async job => {
+      if (job.callback !== undefined) {
+        injectedFailures += 1
+        throw new Error('injected callback failure')
+      }
+      return originalBrainTurn(job)
+    }
+    current.runtime.engine.report({ ticketId: seeded.ticketId, assignmentId: seeded.assignmentId, ownerEpoch: 1 },
+      { state: 'blocked', summary: 'need input' })
+    sendBrainTrigger(current, first)
+    sendBrainTrigger(current, second)
+    await until(() => traces(current, 'turn-failure').some(entry => String(entry.error).includes('injected callback failure')))
+    // The user triggers still reach a Brain turn after the failed callback; stop before deciding them.
+    const decision = await brainPromptFor(current, first.id)
+    expect(decision.prompt).toContain(second.id)
+    expect(injectedFailures).toBe(1)
+
+    const directory = current.directory
+    await current.stop()
+    host = await startRuntime(undefined, { directory, keep: true, local: true })
+    setRoleCore(host)
+    await until(() => host!.deliveries.mock.calls.some(([call]) => call.sessionId.startsWith('role-')
+      && call.text.includes('Only decide listed trigger cards')
+      && call.text.includes(first.id) && call.text.includes(second.id)))
+    const recoveredCall = host.deliveries.mock.calls.map(([call]) => call)
+      .find(call => call.sessionId.startsWith('role-') && call.text.includes('Only decide listed trigger cards')
+        && call.text.includes(first.id) && call.text.includes(second.id))!
+    await decideBatch(host, recoveredCall.sessionId, [first.id, second.id])
+    await until(() => pendingRecords(host!, `brain:group:${GROUP}`).length === 0)
+    await until(() => queuedBrainTriggers(host!).size === 0)
   })
 })

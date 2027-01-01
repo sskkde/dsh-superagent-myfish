@@ -42,13 +42,20 @@ const NOTICE_PRIORITY: Record<NoticeKind, number> = {
   needs_input: 1,
 }
 
-/** Per-role/session serial queues plus a separate notice queue. */
+/**
+ * Default lane for consumers that do not partition one role/session themselves. Each role/session keeps independent
+ * lanes: a batch and its active marker belong to exactly one lane, so another lane's `next`/`complete` can never clear or
+ * swallow its pending items.
+ */
+const DEFAULT_LANE = 'default'
+
+/** Per-role/session serial queues (partitioned by optional lane) plus a separate notice queue. */
 export class RoleQueues {
   #coalesceMs: number
   #maxWaitMs: number
   readonly #maxPending: number
   readonly #now: () => number
-  readonly #queues = new Map<Role, Map<string, SessionQueue>>()
+  readonly #queues = new Map<Role, Map<string, Map<string, SessionQueue>>>()
   readonly #notices: QueuedNotice[] = []
   #batchSequence = 0
   #noticeSequence = 0
@@ -78,8 +85,8 @@ export class RoleQueues {
     return this.config
   }
 
-  enqueue(role: Role, sessionId: string, item: QueueItem): { accepted: boolean; code?: string } {
-    const queue = this.#sessionQueue(role, sessionId, true)!
+  enqueue(role: Role, sessionId: string, item: QueueItem, lane = DEFAULT_LANE): { accepted: boolean; code?: string } {
+    const queue = this.#sessionQueue(role, sessionId, lane, true)!
     if (queue.pending.length >= this.#maxPending) return { accepted: false, code: 'QUEUE_FULL' }
     const enqueuedAt = this.#now()
     if (queue.pending.length === 0) {
@@ -91,8 +98,8 @@ export class RoleQueues {
     return { accepted: true }
   }
 
-  next(role: Role, sessionId: string): { batchId: string; items: readonly QueueItem[] } | undefined {
-    const queue = this.#sessionQueue(role, sessionId, false)
+  next(role: Role, sessionId: string, lane = DEFAULT_LANE): { batchId: string; items: readonly QueueItem[] } | undefined {
+    const queue = this.#sessionQueue(role, sessionId, lane, false)
     if (queue === undefined || queue.active !== undefined || queue.pending.length === 0) return undefined
     // Debounce arrivals, but cap the wait from the first item so a steady stream cannot starve the queue.
     const readyAt = this.#readyAt(queue)
@@ -112,8 +119,8 @@ export class RoleQueues {
    * D6: the computed readiness instant of the pending batch, or `undefined` when nothing is pending. The value follows
    * the same `min(lastEnqueuedAt + coalesceMs, firstEnqueuedAt + maxWaitMs)` rule as `next`, including any typing extension.
    */
-  nextReadyAt(role: Role, sessionId: string): number | undefined {
-    const queue = this.#sessionQueue(role, sessionId, false)
+  nextReadyAt(role: Role, sessionId: string, lane = DEFAULT_LANE): number | undefined {
+    const queue = this.#sessionQueue(role, sessionId, lane, false)
     return queue === undefined ? undefined : this.#readyAt(queue)
   }
 
@@ -123,17 +130,30 @@ export class RoleQueues {
    * never starve the queue. Returns the effective readiness instant, or `undefined` when nothing is pending or `extraMs`
    * is not a finite non-negative duration.
    */
-  extendCoalesce(role: Role, sessionId: string, extraMs: number): number | undefined {
+  extendCoalesce(role: Role, sessionId: string, extraMs: number, lane = DEFAULT_LANE): number | undefined {
     if (!Number.isFinite(extraMs) || extraMs < 0) return undefined
-    const queue = this.#sessionQueue(role, sessionId, false)
+    const queue = this.#sessionQueue(role, sessionId, lane, false)
     if (queue === undefined || queue.pending.length === 0) return undefined
     queue.coalesceExtendMs += extraMs
     return this.#readyAt(queue)
   }
 
-  complete(role: Role, sessionId: string, batchId: string): void {
-    const queue = this.#sessionQueue(role, sessionId, false)
-    if (queue?.active?.batchId === batchId) queue.active = undefined
+  /**
+   * Releases the active batch marker for that exact batch id. Without a lane every lane of the role/session is checked,
+   * but only the matching batch is released and no lane's pending items are touched.
+   */
+  complete(role: Role, sessionId: string, batchId: string, lane?: string): void {
+    if (lane !== undefined) {
+      const queue = this.#sessionQueue(role, sessionId, lane, false)
+      if (queue?.active?.batchId === batchId) queue.active = undefined
+      return
+    }
+    for (const queue of this.#sessionQueues(role, sessionId)) {
+      if (queue.active?.batchId === batchId) {
+        queue.active = undefined
+        return
+      }
+    }
   }
 
   enqueueNotice(notice: { id: string; at: number; kind: NoticeKind }): void {
@@ -166,21 +186,28 @@ export class RoleQueues {
     return notice?.item
   }
 
-  pending(role: Role, sessionId: string): number {
-    return this.#sessionQueue(role, sessionId, false)?.pending.length ?? 0
+  pending(role: Role, sessionId: string, lane?: string): number {
+    if (lane !== undefined) return this.#sessionQueue(role, sessionId, lane, false)?.pending.length ?? 0
+    let count = 0
+    for (const queue of this.#sessionQueues(role, sessionId)) count += queue.pending.length
+    return count
   }
 
   /** Drops queued items and releases the batch marker only; task/Ticket state is outside this queue. */
-  cancel(role: Role, sessionId: string): string[] {
-    const queue = this.#sessionQueue(role, sessionId, false)
-    if (queue === undefined) return []
-    const cancelled = queue.pending.map(pending => pending.item.id)
-    if (queue.active !== undefined) cancelled.push(queue.active.batchId)
-    queue.pending = []
-    queue.firstEnqueuedAt = undefined
-    queue.lastEnqueuedAt = undefined
-    queue.coalesceExtendMs = 0
-    queue.active = undefined
+  cancel(role: Role, sessionId: string, lane?: string): string[] {
+    const queues = lane === undefined
+      ? this.#sessionQueues(role, sessionId)
+      : [this.#sessionQueue(role, sessionId, lane, false)].filter((queue): queue is SessionQueue => queue !== undefined)
+    const cancelled: string[] = []
+    for (const queue of queues) {
+      cancelled.push(...queue.pending.map(pending => pending.item.id))
+      if (queue.active !== undefined) cancelled.push(queue.active.batchId)
+      queue.pending = []
+      queue.firstEnqueuedAt = undefined
+      queue.lastEnqueuedAt = undefined
+      queue.coalesceExtendMs = 0
+      queue.active = undefined
+    }
     return cancelled
   }
 
@@ -199,17 +226,28 @@ export class RoleQueues {
     return Object.freeze({ ...item })
   }
 
-  #sessionQueue(role: Role, sessionId: string, create: boolean): SessionQueue | undefined {
+  #sessionQueues(role: Role, sessionId: string): SessionQueue[] {
+    const lanes = this.#queues.get(role)?.get(sessionId)
+    return lanes === undefined ? [] : [...lanes.values()]
+  }
+
+  #sessionQueue(role: Role, sessionId: string, lane: string, create: boolean): SessionQueue | undefined {
     let sessions = this.#queues.get(role)
     if (sessions === undefined) {
       if (!create) return undefined
-      sessions = new Map<string, SessionQueue>()
+      sessions = new Map<string, Map<string, SessionQueue>>()
       this.#queues.set(role, sessions)
     }
-    let queue = sessions.get(sessionId)
+    let lanes = sessions.get(sessionId)
+    if (lanes === undefined) {
+      if (!create) return undefined
+      lanes = new Map<string, SessionQueue>()
+      sessions.set(sessionId, lanes)
+    }
+    let queue = lanes.get(lane)
     if (queue === undefined && create) {
       queue = { pending: [], firstEnqueuedAt: undefined, lastEnqueuedAt: undefined, coalesceExtendMs: 0, active: undefined }
-      sessions.set(sessionId, queue)
+      lanes.set(lane, queue)
     }
     return queue
   }
