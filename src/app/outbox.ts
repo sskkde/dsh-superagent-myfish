@@ -97,6 +97,12 @@ export interface OutboxHost {
    * redacted reason code (for example `CAPABILITY_NOT_VERIFIED`), never a raw error message or path.
    */
   readonly onArtifactDeliveryFailed?: (info: { intentId: string; ticketId?: string; reason: string; mayHaveSubmitted: boolean }) => void
+  /**
+   * D4 (#103): called once for every terminal text/artifact/image delivery settlement, so the host's recent-summary state
+   * is derived from the durable Outbox receipt (never from a submit-time assumption). `reason` is a redacted code.
+   */
+  readonly onDeliverySettled?: (info: { intentId: string; ticketId?: string; kind: 'text' | 'artifact' | 'image';
+    state: 'sent' | 'unknown' | 'failed'; reason?: string }) => void
   readonly commands: Commands
   /** Current deployment backend gate for ticket-bound intents; absent in minimal hosts. */
   readonly executionAllowed?: (ticket: Ticket) => boolean
@@ -115,7 +121,17 @@ export class Outbox implements OutboxPort {
     host.effects.handle('reply', (_payload, id) => this.deliver(id), { limit: () => host.paused() ? 0 : 1, retry: [5000, 300_000] })
     // R1 §7.3 recovery: residual `sending` attempts converge to `unknown` (may have submitted)
     // and are never re-sent by a plain retry.
-    host.store.atomic(() => { host.store.deliveries.reconcileSending() })
+    const reconciled: string[] = []
+    host.store.atomic(() => {
+      for (const receipt of host.store.receipts.waiting()) {
+        if (receipt.delivery?.state === 'sending') reconciled.push(receipt.id)
+      }
+      host.store.deliveries.reconcileSending()
+    })
+    for (const id of reconciled) {
+      const receipt = host.store.receipts.get(id)
+      if (receipt !== undefined) this.deliverySettled(receipt, 'unknown', 'RECONCILED_SENDING')
+    }
   }
   /** Record a message receipt and enqueue its delivery effect atomically; duplicate message IDs are ignored. */
   send(message: OutboundMessage): void {
@@ -241,7 +257,7 @@ export class Outbox implements OutboxPort {
       ? detail.find(item => item.attempt_id === evidence.attemptId && item.outcome !== 'not_submitted' && item.outcome !== 'confirmed')
       : admissible.at(-1)
     if (attempt === undefined) return { ok: false, code: 'EVIDENCE_ATTEMPT_NOT_ADMISSIBLE' }
-    return this.host.store.atomic(() => {
+    const outcome = this.host.store.atomic(() => {
       const receipt = this.host.store.receipts.get(intentId)
       if (receipt === undefined) return { ok: false, code: 'DELIVERY_INTENT_UNKNOWN' } as const
       const confirmed = this.host.store.deliveries.confirmByEvidence(intentId, attempt.attempt_id,
@@ -251,6 +267,11 @@ export class Outbox implements OutboxPort {
       this.host.store.receipts.settle(receipt, 'sent')
       return { ok: true, outcome: 'sent' } as const
     })
+    if (outcome.ok && outcome.outcome === 'sent') {
+      const receipt = this.host.store.receipts.get(intentId)
+      if (receipt !== undefined) this.deliverySettled(receipt, 'sent', 'RECONCILED_VIA_EVIDENCE')
+    }
+    return outcome
   }
   withdraw(id: string): void {
     const { store, effects } = this.host
@@ -303,6 +324,19 @@ export class Outbox implements OutboxPort {
       }
       this.host.store.receipts.settle(receipt, 'channelIgnored')
     })
+    this.deliverySettled(receipt, 'failed', 'DIALOGUE_MATERIAL_WITHDRAWN')
+  }
+  /** D4 (#103): report one terminal delivery settlement with its durable intent facts (never a raw error or path). */
+  private deliverySettled(receipt: Pick<OutboundMessage, 'id' | 'ticketId' | 'artifact' | 'sticker' | 'image'>,
+    state: 'sent' | 'unknown' | 'failed', reason?: string): void {
+    const kind = receipt.artifact !== undefined ? 'artifact' as const
+      : receipt.sticker !== undefined || receipt.image !== undefined ? 'image' as const : 'text' as const
+    this.host.onDeliverySettled?.({
+      intentId: receipt.id,
+      ...(receipt.ticketId === undefined ? {} : { ticketId: receipt.ticketId }),
+      kind, state,
+      ...(reason === undefined ? {} : { reason }),
+    })
   }
   private async deliver(id: string): Promise<void> {
     const { store, sources, commands } = this.host
@@ -324,6 +358,7 @@ export class Outbox implements OutboxPort {
         store.receipts.settle(receipt, 'channelIgnored')
       })
       if (receipt.artifact !== undefined) artifactFailed('ARTIFACT_INTENT_SUPERSEDED', receipt.delivery?.may_have_submitted === true)
+      this.deliverySettled(receipt, 'failed', receipt.artifact !== undefined ? 'ARTIFACT_INTENT_SUPERSEDED' : 'SUPERSEDED')
       return
     }
     if (!sources.instance(receipt.channel.source)?.enabled) throw new Later('The Source is off or not installed')
@@ -333,6 +368,7 @@ export class Outbox implements OutboxPort {
       forgetImage()
       store.receipts.settle(receipt, 'channelIgnored')
       if (receipt.artifact !== undefined) artifactFailed('CHANNEL_NOT_ALLOWED')
+      this.deliverySettled(receipt, 'failed', 'CHANNEL_NOT_ALLOWED')
       return
     }
     const durable = sources.instance(receipt.channel.source) !== undefined && sources.durable(receipt.channel.source)
@@ -343,6 +379,7 @@ export class Outbox implements OutboxPort {
         store.receipts.settle(receipt, 'channelIgnored')
       })
       if (receipt.artifact !== undefined) artifactFailed('DURABLE_DELIVERY_REQUIRED')
+      this.deliverySettled(receipt, 'failed', 'DURABLE_DELIVERY_REQUIRED')
       return
     }
     if (imageIntent !== undefined && imagePayload === undefined) {
@@ -353,6 +390,7 @@ export class Outbox implements OutboxPort {
         if (durable) store.deliveries.settle(id, 'failed', false)
         store.receipts.settle(receipt, 'channelIgnored')
       })
+      this.deliverySettled(receipt, 'failed', 'IMAGE_PAYLOAD_UNAVAILABLE')
       return
     }
     const dispatch: OutboundMessage = imagePayload === undefined
@@ -385,6 +423,7 @@ export class Outbox implements OutboxPort {
           })
           m34.close('gate_refused', verdict.code)
           artifactFailed(verdict.code, mayHave)
+          this.deliverySettled(receipt, 'failed', verdict.code)
           return
         }
       }
@@ -392,6 +431,7 @@ export class Outbox implements OutboxPort {
         // R3 §3.4: the same intent accumulates at most two submit attempts; unknown spends none of them and is never auto-retried.
         store.atomic(() => store.deliveries.settle(id, 'failed', ledger?.may_have_submitted === true))
         artifactFailed('MAX_ATTEMPTS_EXCEEDED', ledger?.may_have_submitted === true)
+        this.deliverySettled(receipt, 'failed', 'MAX_ATTEMPTS_EXCEEDED')
         return
       }
       // R3 §3.4: capability gate BEFORE staging or submit. Missing, unverified, oversized or wrong-mode file capability
@@ -418,6 +458,7 @@ export class Outbox implements OutboxPort {
           })
           if (m34 !== undefined) m34.close('gate_refused', 'CAPABILITY_NOT_VERIFIED')
           artifactFailed('CAPABILITY_NOT_VERIFIED')
+          this.deliverySettled(receipt, 'failed', 'CAPABILITY_NOT_VERIFIED')
           return
         }
       }
@@ -434,6 +475,7 @@ export class Outbox implements OutboxPort {
           store.atomic(() => store.deliveries.settle(id, 'failed', false))
           if (m34 !== undefined) m34.close('gate_refused', 'ARTIFACT_PORT_UNAVAILABLE')
           artifactFailed('ARTIFACT_PORT_UNAVAILABLE')
+          this.deliverySettled(receipt, 'failed', 'ARTIFACT_PORT_UNAVAILABLE')
           return
         }
         try {
@@ -443,7 +485,11 @@ export class Outbox implements OutboxPort {
           store.atomic(() => store.deliveries.resolveAttempt(id, attemptId!, 'not_submitted', undefined, stageCode))
           store.atomic(() => store.deliveries.settle(id, 'failed', false))
           artifactFailed(stageCode)
-          if (m34 !== undefined) { m34.close('attempt_consumed', `${stageCode}: ${String(error).slice(0, 150)}`); return }
+          if (m34 !== undefined) {
+            m34.close('attempt_consumed', `${stageCode}: ${String(error).slice(0, 150)}`)
+            this.deliverySettled(receipt, 'failed', stageCode)
+            return
+          }
           throw new Later(`Staging failed; retrying: ${String(error).slice(0, 200)}`)
         }
         // Do not let an ArtifactPort substitution or stale stage cross the approval boundary. The concrete ArtifactPort
@@ -459,6 +505,7 @@ export class Outbox implements OutboxPort {
           artifacts.releaseStage(staged.stagingId)
           if (m34 !== undefined) m34.close('gate_refused', reason)
           artifactFailed(reason)
+          this.deliverySettled(receipt, 'failed', reason)
           return
         }
         // D9: an inline delivery must carry the sealed bytes and nothing path-shaped; a local_path delivery carries a path.
@@ -471,6 +518,7 @@ export class Outbox implements OutboxPort {
           artifacts.releaseStage(staged.stagingId)
           if (m34 !== undefined) m34.close('gate_refused', reason)
           artifactFailed(reason)
+          this.deliverySettled(receipt, 'failed', reason)
           return
         }
       }
@@ -492,6 +540,7 @@ export class Outbox implements OutboxPort {
               store.deliveries.settle(id, 'failed', false)
             })
             store.receipts.settle(receipt, 'channelIgnored')
+            this.deliverySettled(receipt, 'failed', reservation.code)
             return
           }
         }
@@ -504,11 +553,24 @@ export class Outbox implements OutboxPort {
         sent = await sources.send(dispatch, commands, sendStaged)
       } catch (error) {
         if (error instanceof NotSubmittedError) {
-          store.atomic(() => store.deliveries.resolveAttempt(id, attemptId!, 'not_submitted', undefined, 'NOT_SUBMITTED'))
-          store.atomic(() => store.deliveries.settle(id, 'failed', false))
+          const reasonCode = error.code ?? 'NOT_SUBMITTED'
+          // D3/D4 (#109/#103): a deterministic pre-submit refusal settles failed immediately — never a Later retry.
+          const terminal = error.retryable === false || m34 !== undefined
+          store.atomic(() => {
+            store.deliveries.resolveAttempt(id, attemptId!, 'not_submitted', undefined, reasonCode)
+            store.deliveries.settle(id, 'failed', false)
+            // A terminal refusal must also close the pending receipt; otherwise `receipts.behind` keeps blocking every
+            // later message of the same ticket and conversation behind this row forever.
+            if (terminal) store.receipts.settle(receipt, 'channelIgnored')
+          })
           if (staged !== undefined) this.host.artifacts?.releaseStage(staged.stagingId)
-          artifactFailed('NOT_SUBMITTED')
-          if (m34 !== undefined) { m34.close('attempt_consumed', `NOT_SUBMITTED: ${String(error.message).slice(0, 150)}`); return }
+          artifactFailed(reasonCode)
+          if (terminal) {
+            forgetImage()
+            if (m34 !== undefined) m34.close('attempt_consumed', `NOT_SUBMITTED: ${String(error.message).slice(0, 150)}`)
+            this.deliverySettled(receipt, 'failed', reasonCode)
+            return
+          }
           throw new Later(`Not submitted; retrying: ${String(error.message).slice(0, 200)}`)
         }
         // Unexplained failure: converge to unknown (may have submitted); plain retries never re-send.
@@ -516,6 +578,7 @@ export class Outbox implements OutboxPort {
         store.atomic(() => store.deliveries.resolveAttempt(id, attemptId!, 'unknown', undefined, 'SUBMIT_OUTCOME_UNCLEAR'))
         store.atomic(() => store.deliveries.settle(id, 'unknown', true))
         artifactFailed('SUBMIT_OUTCOME_UNCLEAR', true)
+        this.deliverySettled(receipt, 'unknown', 'SUBMIT_OUTCOME_UNCLEAR')
         if (m34 !== undefined) m34.close('attempt_consumed', 'SUBMIT_OUTCOME_UNCLEAR')
         return
       }
@@ -527,6 +590,7 @@ export class Outbox implements OutboxPort {
           if (staged !== undefined) this.host.artifacts?.releaseStage(staged.stagingId)
           m34.close('attempt_consumed', 'SOURCE_WAITING')
           artifactFailed('SOURCE_WAITING')
+          this.deliverySettled(receipt, 'failed', 'SOURCE_WAITING')
           return
         }
         throw new Later('The Source is not installed')
@@ -537,6 +601,7 @@ export class Outbox implements OutboxPort {
         store.atomic(() => store.deliveries.resolveAttempt(id, attemptId!, 'unknown', undefined, 'OUTCOME_UNKNOWN'))
         store.atomic(() => store.deliveries.settle(id, 'unknown', true))
         artifactFailed('OUTCOME_UNKNOWN', true)
+        this.deliverySettled(receipt, 'unknown', 'OUTCOME_UNKNOWN')
         if (m34 !== undefined) m34.close('attempt_consumed', 'OUTCOME_UNKNOWN')
         return
       }
@@ -553,11 +618,13 @@ export class Outbox implements OutboxPort {
           store.receipts.settle(receipt, 'sent')
           if (staged !== undefined) this.host.artifacts?.releaseStage(staged.stagingId)
           if (m34 !== undefined) m34.close('attempt_consumed', 'sent')
+          this.deliverySettled(receipt, 'sent')
           return
         }
         store.atomic(() => store.deliveries.resolveAttempt(id, attemptId!, 'unknown', undefined, 'FILE_ACK_INCOMPLETE'))
         store.atomic(() => store.deliveries.settle(id, 'unknown', true))
         artifactFailed('FILE_ACK_INCOMPLETE', true)
+        this.deliverySettled(receipt, 'unknown', 'FILE_ACK_INCOMPLETE')
         if (m34 !== undefined) m34.close('attempt_consumed', 'FILE_ACK_INCOMPLETE')
         return
       }
@@ -566,6 +633,8 @@ export class Outbox implements OutboxPort {
       store.atomic(() => store.deliveries.settle(id, 'sent', true, result.confirmation))
       store.receipts.settle(receipt, result.status === 'gone' ? 'channelGone' : 'sent')
       if (staged !== undefined) this.host.artifacts?.releaseStage(staged.stagingId)
+      if (result.status === 'gone') this.deliverySettled(receipt, 'failed', 'CHANNEL_GONE')
+      else this.deliverySettled(receipt, 'sent')
       return
     }
     // A permanently unreachable target (such as a recalled message or deleted Issue) settles as `channelGone` so its receipt prevents retries.
@@ -574,11 +643,13 @@ export class Outbox implements OutboxPort {
       // before any submit, and the artifact stays sealed.
       store.atomic(() => store.deliveries.settle(id, 'failed', false))
       artifactFailed('DURABLE_DELIVERY_REQUIRED')
+      this.deliverySettled(receipt, 'failed', 'DURABLE_DELIVERY_REQUIRED')
       return
     }
     if (imageIntent !== undefined && imagePayload === undefined) {
       forgetImage()
       store.atomic(() => store.receipts.settle(receipt, 'channelIgnored'))
+      this.deliverySettled(receipt, 'failed', 'IMAGE_PAYLOAD_UNAVAILABLE')
       return
     }
     if (receipt.roleSession !== undefined && (!this.dialogueDeliveryAllowed(receipt)
@@ -592,6 +663,9 @@ export class Outbox implements OutboxPort {
     const result = typeof sent === 'string' ? { status: sent } : sent
     forgetImage()
     store.receipts.settle(receipt, result.status === 'gone' ? 'channelGone' : 'sent')
+    if (result.status === 'unknown') this.deliverySettled(receipt, 'unknown', 'OUTCOME_UNKNOWN')
+    else if (result.status === 'gone') this.deliverySettled(receipt, 'failed', 'CHANNEL_GONE')
+    else this.deliverySettled(receipt, 'sent')
   }
 }
 

@@ -28,6 +28,15 @@ const until = async (predicate: () => boolean): Promise<void> => { await vi.wait
 const traces = (host: Host, kind: string) => host.runtime.store.keys('myfish:router:trace:')
   .map(key => host.runtime.store.get<Record<string, unknown>>(key))
   .filter((entry): entry is Record<string, unknown> => entry?.kind === kind)
+type QueueInternals = {
+  immediateQueues: {
+    enqueue: (role: 'brain' | 'dialogue', sessionId: string, item: { id: string; at: number }, lane?: string)
+      => { accepted: boolean; code?: string }
+    cancel: (role: 'brain' | 'dialogue', sessionId: string, lane?: string) => string[]
+  }
+  processQueueRetry: (id: string) => void
+}
+const queueInternals = (host: Host): QueueInternals => host.runtime as unknown as QueueInternals
 
 /** A delegated local ticket whose Worker reported `failed` (local backend auto-ends the ticket). */
 function failedTicket(host: Host, id: string, summary: string, opts: { groupOrigin?: boolean; local?: boolean } = {}): string {
@@ -431,5 +440,41 @@ describe('QQ file capability gate and failure receipt (D9/D10)', () => {
     const prompt = host.deliveries.mock.calls.map(([c]) => c).find(c => c.text.includes('CAPABILITY_NOT_VERIFIED'))!.text
     expect(prompt).toContain('文件没有发出去')
     expect(traces(host, 'dialogue-turn-start').some(t => String(t.logicalSessionId).startsWith('dialogue:group:'))).toBe(false)
+  })
+})
+
+describe('#104 durable recovery of a refused result callback', () => {
+  it('keeps the short result recoverable when the Brain callback lane is full and the wake key cannot block the retry', async () => {
+    const host = await startRuntime(undefined, { local: true })
+    h = host
+    setRoleCore(host)
+    const internals = queueInternals(host)
+    const logical = `brain:private:${OWNER}`
+    for (let index = 0; index < 32; index++) {
+      expect(internals.immediateQueues.enqueue('brain', logical, { id: `fill-${index}`, at: 0 }, 'callback').accepted).toBe(true)
+    }
+    const ticketId = readyShortTicket(host, 'queue-full', '结论：队列满时短结果也必须可达。')
+    const eventId = `result:${ticketId}:1`
+    const retryKey = KV.router.retryQueue(`brain-callback:${eventId}`)
+    await until(() => host.runtime.store.get(retryKey) !== undefined)
+    // The dedupe key is written only after the durable retry registration; it must not suppress the compensation path.
+    expect(host.runtime.store.get(KV.router.brainWake(eventId))).toBeDefined()
+    expect(host.runtime.store.get(`myfish:text-delivery:${ticketId}`)).toBeDefined()
+    expect(traces(host, 'result-delivery-queue-refused').some(entry => entry.eventId === eventId)).toBe(true)
+    expect(host.deliveries.mock.calls.some(([call]) => call.sessionId.startsWith('role-')
+      && call.text.includes('Trusted Worker callback') && call.text.includes(ticketId))).toBe(false)
+    internals.immediateQueues.cancel('brain', logical, 'callback')
+    internals.processQueueRetry(`brain-callback:${eventId}`)
+    await until(() => traces(host, 'brain-callback-enqueued')
+      .some(entry => entry.eventId === eventId && entry.result === true))
+    await until(() => host.deliveries.mock.calls.some(([call]) => call.sessionId.startsWith('role-')
+      && call.text.includes('Trusted Worker callback') && call.text.includes(ticketId)))
+    const brainCall = host.deliveries.mock.calls.map(([call]) => call)
+      .find(call => call.sessionId.startsWith('role-') && call.text.includes('Trusted Worker callback') && call.text.includes(ticketId))!
+    expect(brainCall.text).toContain('"result_delivery":true')
+    expect(host.runtime.store.get(retryKey)).toBeUndefined()
+    await host.runTool(brainCall.sessionId, 'brain_progress_notify', { event_id: eventId, action: 'silent' })
+    host.agents.get(brainCall.sessionId)!.status = 'idle'
+    await until(() => traces(host, 'brain-callback-done').some(entry => entry.eventId === eventId))
   })
 })

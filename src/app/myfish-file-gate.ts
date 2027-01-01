@@ -335,6 +335,8 @@ export function requestMyFishFileApproval(approvals: Approvals, input: MyFishFil
  * Consume/revoke a sealed-file approval only for the canonical, authenticated owner-private QQ ingress. Approve and the
  * single existing Outbox receipt/effect are committed inside the same Store transaction; after a restart the durable
  * request is already consumed and the durable Outbox remains queued/sending/unknown/sent, never minted a second time.
+ * D4 (#103): the returned status only proves approval and Outbox enqueue; it never implies the file was sent. The host
+ * advances its recent summary to `file_sent` only when the Outbox durable receipt later settles `sent`.
  */
 export function consumeMyFishFileApproval(input: {
   readonly store: Store

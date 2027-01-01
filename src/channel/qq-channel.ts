@@ -8,6 +8,7 @@
  *   - 接收走原权威 Store：稳定 key 的 channel_receive 摘要记录与 Engine.receive 在同一
  *     `repo.atomic` 内提交，之后才回 accepted；普通聊天只有可靠接收记录，不建 Ticket
  *     （Ticket 只能由授权 Decision/Mandate 经原 Engine 创建）；
+ *   - accepted 只表示接收已落账：同事务写入的 dispatch_intent 负责 Brain/Dialogue 派发及其崩溃恢复；
  *   - 同键同摘要返回原接收引用，异摘要返回 IDEMPOTENCY_CONFLICT；
  *   - report 围栏只读校验原 Ticket/Assignment（terminal/stale 判定），不再维护第二份 owner 表；
  *   - 提供 `qq` SourceKind：出站经原 Outbox→SourceRegistry→桥 router-only 发送 seam，
@@ -63,6 +64,8 @@ export interface TransportSession {
 export interface QqBridgeSendResult {
   status: 'sent' | 'unknown' | 'failed'
   provably_not_submitted?: boolean
+  retryable?: boolean
+  code?: string
   message_id?: string
   reason?: string
 }
@@ -71,6 +74,8 @@ export interface QqBridgeSendResult {
 export interface QqBridgeFileResult {
   status: 'sent' | 'unknown' | 'failed'
   provably_not_submitted?: boolean
+  retryable?: boolean
+  code?: string
   file_id?: string | null
   message_id?: string
   action?: string
@@ -93,6 +98,7 @@ export interface QqBridgeImageResult {
   code?: string
   reason?: string
   provably_not_submitted?: boolean
+  retryable?: boolean
   message_id?: string
 }
 /** T04 (#98): one bridge-provided inbound image/mface item (authorized owner private chat only). */
@@ -683,6 +689,16 @@ export function createQqChannelHost(deps: QqChannelHostDeps): QqChannelHost {
     // R4 §8.4：管理控制消息仍留一条可靠接收记录（幂等/对账），但绝不进 Engine.receive ——
     // 不建 Ticket、不算学习证据、不触发普通 Brain 决策；结构化回执挂在 accepted 上。
     const managementDispatch = management === undefined ? undefined : toDispatch(management)
+    // #102 D2: the durable dispatch intent is written in this same receive transaction, so a crash after the commit
+    // (before afterReceive, during the async Jev bypass, or while the Dialogue queue is not yet drained) is recoverable
+    // from the Receive ledger alone. `accepted` still only means the receive is durably recorded.
+    const dispatchRole: 'brain' | 'dialogue' | 'none' = decision.action === 'brain' ? 'brain' : decision.action === 'dialogue' ? 'dialogue' : 'none'
+    const dispatchAudience: 'group' | 'private' = trigger.channel?.address.kind === 'private' ? 'private' : 'group'
+    const dispatchLogicalSessionId = dispatchRole === 'none'
+      ? null : `${dispatchRole}:${dispatchAudience}:${trigger.channel?.thread ?? trigger.threads[0]?.id ?? ''}`
+    const dispatchRouteGeneration = dispatchLogicalSessionId === null
+      ? 0 : store.get(KV.router.sessionGeneration(dispatchLogicalSessionId)) ?? 1
+    const dispatchCreatedAtMs = Date.now()
     // Onboarding and the workspace-trash confirmation own their state transitions already; both still get the same
     // durable receive row for idempotency, but neither ever enters Engine.receive.
     const onboardingReply = onboarding?.reply
@@ -714,6 +730,22 @@ export function createQqChannelHost(deps: QqChannelHostDeps): QqChannelHost {
           audience: bound.value.audience,
           received_at_ms: Date.now(),
         })
+        if (managementDispatch === undefined && controlledReply === undefined) {
+          store.set(KV.router.dispatchIntent(inbound.event_key), {
+            schema_version: 1,
+            eventKey: inbound.event_key,
+            triggerId: inbound.event_key,
+            role: dispatchRole,
+            action: decision.action,
+            reason: decision.reason,
+            ticketId: decision.ticketId,
+            needsClarification: decision.needsClarification,
+            logicalSessionId: dispatchLogicalSessionId,
+            routeGeneration: dispatchRouteGeneration,
+            createdAtMs: dispatchCreatedAtMs,
+            state: 'pending',
+          })
+        }
         return { status: 'accepted' as const }
       })
     } catch {
@@ -836,7 +868,10 @@ export function qqSourceKind(deps: { sendViaBridge: QqChannelHostDeps['sendViaBr
           }
         }
         if (result.status === 'unknown') return 'unknown' as const
-        if (result.provably_not_submitted === true) throw new NotSubmittedError(result.reason ?? 'bridge refused before submission')
+        if (result.provably_not_submitted === true) {
+          throw new NotSubmittedError(result.reason ?? result.code ?? 'bridge refused before submission',
+            { retryable: result.retryable !== false, ...(result.code === undefined ? {} : { code: result.code }) })
+        }
         return 'unknown' as const
       },
       // T04 (#98): controlled inline image/sticker branch of the one Outbox → SourceRegistry → bridge sendRouterImage.
@@ -864,7 +899,8 @@ export function qqSourceKind(deps: { sendViaBridge: QqChannelHostDeps['sendViaBr
         }
         if (result.status === 'unknown') return 'unknown' as const
         if (result.provably_not_submitted === true) {
-          throw new NotSubmittedError(result.reason ?? result.code ?? 'bridge refused the image before submission')
+          throw new NotSubmittedError(result.reason ?? result.code ?? 'bridge refused the image before submission',
+            { retryable: result.retryable !== false, ...(result.code === undefined ? {} : { code: result.code }) })
         }
         return 'unknown' as const
       },
@@ -899,7 +935,10 @@ export function qqSourceKind(deps: { sendViaBridge: QqChannelHostDeps['sendViaBr
           }
         }
         if (result.status === 'unknown') return 'unknown' as const
-        if (result.provably_not_submitted === true) throw new NotSubmittedError(result.reason ?? 'bridge refused the file before submission')
+        if (result.provably_not_submitted === true) {
+          throw new NotSubmittedError(result.reason ?? result.code ?? 'bridge refused the file before submission',
+            { retryable: result.retryable !== false, ...(result.code === undefined ? {} : { code: result.code }) })
+        }
         return 'unknown' as const
       },
     },
