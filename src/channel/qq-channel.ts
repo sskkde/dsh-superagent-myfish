@@ -18,7 +18,7 @@ import { timingSafeEqual } from 'node:crypto'
 import { randomUUID } from 'node:crypto'
 import { z } from 'zod'
 import { KV } from '../kv.ts'
-import { claimM34RunPermit, m34InboundView, parseM34RunPermit } from '../app/m34-run-permit.ts'
+import { createLegacyAcceptanceAdapter, type AcceptanceAdapter } from '../app/acceptance-adapter.ts'
 import type { Store } from '../app/store.ts'
 import type { ChannelRef, OutboundImagePayload, OutboundStickerPayload, ReceiveResult, Trigger } from '../core/index.ts'
 import { isoTime } from '../core/index.ts'
@@ -164,6 +164,8 @@ export interface QqWorkspaceTrashConfirmationIntake {
 export interface QqChannelHostDeps {
   /** 原权威仓储（orchestrator.sqlite）。 */
   store: Store
+  /** Historical acceptance boundary; absent keeps the legacy M34 permit view for existing host wiring. */
+  acceptance?: AcceptanceAdapter
   /** 原接收入口（Runtime.receive → passes.receive → Engine.receive）。 */
   receive: (trigger: Trigger) => ReceiveResult | Promise<ReceiveResult>
   /** 逐事件读取的宿主 ACL 策略；undefined 或空名单 = 未配置 = 拒绝。 */
@@ -453,6 +455,7 @@ export function resolveDecision(store: Store, trigger: Trigger, inbound: { chann
 export function createQqChannelHost(deps: QqChannelHostDeps): QqChannelHost {
   const sessions = new Map<string, TransportSession>()
   const { store } = deps
+  const acceptance = deps.acceptance ?? createLegacyAcceptanceAdapter({ store })
 
   const authenticateTransport = (tokenRaw: string, botId: number): { ok: true; session_id: string } | { ok: false; code: string } => {
     const expected = deps.transportToken()
@@ -664,9 +667,8 @@ export function createQqChannelHost(deps: QqChannelHostDeps): QqChannelHost {
     if (isControlCommand(trigger, policy)) trigger.meta.control = true
     // M34 单任务许可（R3 SnowLuma 详案 §5.3）：armed 许可且 bot/owner/recipient/输入 sha256/截止
     // 精确匹配的唯一入站获得窄的有效运行视图；其余任何入站（含全局 paused 下的一切）保持原判。
-    const permit = parseM34RunPermit(store.get(KV.m34.permit))
-    const m34View = m34InboundView(permit, { bot_id: inbound.bot_id, actor_id: inbound.actor.id,
-      conversation_id: inbound.conversation_id, text: inbound.content.text, nowMs: Date.now() }).ok
+    const m34View = acceptance.m34.inboundView({ bot_id: inbound.bot_id, actor_id: inbound.actor.id,
+      conversation_id: inbound.conversation_id, text: inbound.content.text, nowMs: Date.now() })
     const decision = resolveDecision(store, trigger, inbound, policy, (deps.paused?.() ?? false) && !m34View)
     trigger.meta.route = decision.action === 'ticket' && decision.ticketId !== null
       ? { mode: 'exact', ticketId: decision.ticketId }
@@ -718,7 +720,7 @@ export function createQqChannelHost(deps: QqChannelHostDeps): QqChannelHost {
         if (m34View) {
           // M34：认领与接收同一事务——namespace 复核不过（旧 Ticket/待发 receipt/Effect）或已被
           // 其他 trigger 认领时整事务回滚拒绝，绝不清空旧记录，也绝不让第二条输入启新任务。
-          const claimed = claimM34RunPermit(store, inbound.event_key)
+          const claimed = acceptance.m34.claimInbound(inbound.event_key)
           if (!claimed.ok) throw new Error(claimed.code)
         }
         if (managementDispatch === undefined && controlledReply === undefined) void deps.receive(trigger)

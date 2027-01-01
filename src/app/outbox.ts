@@ -10,6 +10,7 @@ import { FAILURES_BEFORE_ERROR, Later, type Effects } from './effects.ts'
 import { FILE_ACTION_ACK, INLINE_BASE64_MAX_BYTES, inlineBase64WireBytes, type SealedDeliveryRefV1 } from './artifacts.ts'
 import type { M34OutboxGate } from './m34-run-permit.ts'
 import type { Store } from './store.ts'
+import type { OutboxAcceptancePort } from './acceptance-adapter.ts'
 
 const addressKey = (channel: OutboundMessage['channel']): string => `${channel.source}:${channel.address.kind}:${channel.address.conversation_id}`
 const toTaskChannel = (channel: OutboundMessage['channel'], task: OutboundMessage['channel']): boolean => addressKey(channel) === addressKey(task)
@@ -78,6 +79,8 @@ export interface OutboxHost {
    * ArtifactPort keeps working for text — the first artifact intent without it is refused before staging or submit.
    */
   readonly artifacts?: Pick<import('./artifacts.ts').Artifacts, 'prepareDelivery' | 'releaseStage'>
+  /** Unified historical acceptance view; when present it supersedes the raw legacy fields below. */
+  readonly acceptance?: OutboxAcceptancePort
   /** M34 单任务批次许可的 deliver 入口核验（详案 §5.3）；undefined 时行为与原来完全一致。 */
   readonly m34Gate?: M34OutboxGate
   /** R4/R5 文件门：本批 owner-private 文件预算（≤4 次 attempt、单个 ≤64 KiB Markdown、单 intent 单次）。 */
@@ -117,7 +120,15 @@ export interface OutboxHost {
 export class Outbox implements OutboxPort {
   /** In-memory image bytes keyed by intent id; never persisted (a receipt carries only the compact marker/summary). */
   private readonly imagePayloads = new Map<string, OutboundStickerPayload | OutboundImagePayload>()
+  private readonly acceptance: OutboxAcceptancePort
   constructor(private readonly host: OutboxHost) {
+    this.acceptance = host.acceptance ?? {
+      ...(host.m34Gate === undefined ? {} : { m34Gate: host.m34Gate }),
+      ...(host.artifactGate === undefined ? {} : { artifactGate: host.artifactGate }),
+      ...(host.reserveTextAttempt === undefined ? {} : { reserveTextAttempt: host.reserveTextAttempt }),
+      requireDurableDelivery: host.requireDurableDelivery === true,
+      verifyStagedBinding: host.artifactGate !== undefined,
+    }
     host.effects.handle('reply', (_payload, id) => this.deliver(id), { limit: () => host.paused() ? 0 : 1, retry: [5000, 300_000] })
     // R1 §7.3 recovery: residual `sending` attempts converge to `unknown` (may have submitted)
     // and are never re-sent by a plain retry.
@@ -372,7 +383,7 @@ export class Outbox implements OutboxPort {
       return
     }
     const durable = sources.instance(receipt.channel.source) !== undefined && sources.durable(receipt.channel.source)
-    if (!durable && this.host.requireDurableDelivery === true) {
+    if (!durable && this.acceptance.requireDurableDelivery) {
       forgetImage()
       store.atomic(() => {
         store.deliveries.settle(id, 'failed', false)
@@ -407,7 +418,7 @@ export class Outbox implements OutboxPort {
       // M34 单任务分支（R3 SnowLuma 详案 §5.3）：先验证许可/绑定/账本 attempt 计数，再进入任何
       // begin/submit；一次 attempt 结束后无论结果都关闭许可；本分支内任何失败都不抛可重试 Later。
       // The R4/R5 file gate takes precedence; a run assembled with only the M34 permit keeps the old behavior.
-      const m34 = receipt.artifact !== undefined ? (this.host.artifactGate ?? this.host.m34Gate) : undefined
+      const m34 = receipt.artifact !== undefined ? (this.acceptance.artifactGate ?? this.acceptance.m34Gate) : undefined
       if (m34 !== undefined) {
         const verdict = m34.verifyIntent(id, receipt)
         if (!verdict.ok) {
@@ -494,7 +505,7 @@ export class Outbox implements OutboxPort {
         }
         // Do not let an ArtifactPort substitution or stale stage cross the approval boundary. The concrete ArtifactPort
         // re-hashes sealed bytes; this equality check also binds its returned ref to the already-approved Outbox receipt.
-        if (this.host.artifactGate !== undefined && (staged.manifestId !== payload.manifestId
+        if (this.acceptance.verifyStagedBinding && (staged.manifestId !== payload.manifestId
           || staged.packageArtifactId !== payload.packageArtifactId || staged.bytes !== payload.bytes
           || staged.packageSha256 !== payload.packageSha256 || staged.filename !== payload.filename || payload.deliveryKey !== id)) {
           const reason = 'STAGED_FILE_BINDING_MISMATCH'
@@ -533,7 +544,7 @@ export class Outbox implements OutboxPort {
           return
         }
         if (receipt.artifact === undefined && imageIntent === undefined) {
-          const reservation = this.host.reserveTextAttempt?.(receipt)
+          const reservation = this.acceptance.reserveTextAttempt?.(receipt)
           if (reservation !== undefined && !reservation.ok) {
             store.atomic(() => {
               store.deliveries.resolveAttempt(id, attemptId!, 'not_submitted', undefined, reservation.code)
