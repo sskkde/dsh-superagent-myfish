@@ -66,7 +66,7 @@ import { DshExecutor, sourceTrigger, ticketOfSession, triggerMessage, workerSess
 import { ticketCard } from './cards.ts'
 import { MasterAssessor } from './assessment.ts'
 import { adjustBrainDecision, classifyWorkerFailure, environmentReportText, ENVIRONMENT_QUEUE_TEXT, isShortTaskResult, resolveReportDeliveryText, shouldDeliverReportAsText } from './intent.ts'
-import { KV, type BrainReplyProjectionEntry, type BrainReplyProjectionRow, type DeadLetterRecord, type DispatchIntentDialogue,
+import { KV, type BrainReplyProjectionEntry, type BrainReplyProjectionRow, type DispatchIntentDialogue,
     type DispatchIntentRecord, type DispatchIntentState, type PendingTriggerRecord, type QueueRetryKind, type QueueRetryRecord,
     type Key, type RecentTicketSummaryRecord, type ToolApprovalRequestRecord } from '../kv.ts'
 import {
@@ -88,6 +88,12 @@ import { eventNotice, followupNotice } from './notices.ts'
 import { pullEndNotices } from '../sources/github-pull.ts'
 import { HealthBoard } from '../infra/health.ts'
 import { Outbox } from './outbox.ts'
+import { InboundDispatcher, type InboundDispatcherHost } from './coordinators/inbound-dispatcher.ts'
+import { RoleScheduler, type RoleSchedulerHost, taskErrorCode, dialogueBubbleReceiptId } from './coordinators/role-scheduler.ts'
+import {
+    DeliveryCoordinator, type DeliveryCoordinatorHost, DIALOGUE_NOTICE_CONSTRAINTS,
+    BRAIN_DELIVERY_FAILED_FALLBACK, RESULT_DELIVERY_INSTRUCTION,
+} from './coordinators/delivery-coordinator.ts'
 import { QQ_SOURCE, type QqBridgeFileResult, type QqOnboardingDispatch, type QqOnboardingInput, type QqOnboardingIntake } from '../channel/qq-channel.ts'
 import { Artifacts, inlineBase64WireBytes, readSealedReportText } from './artifacts.ts'
 import { consumeMyFishFileApproval, createMyFishFileGate, myFishFileManifestExecutionCode, myFishFileOriginScopeCode, requestMyFishFileApproval } from './myfish-file-gate.ts'
@@ -141,6 +147,8 @@ import {
     type StickerWebCandidateInput,
 } from '../stickers/index.ts'
 
+export { jevSafeInput } from './coordinators/inbound-dispatcher.ts'
+export { dialogueBubbleReceiptId }
 
 /** Dispatch budget of one role turn (R2 §8.3): at most four real dispatches per logical session and decision turn.
  * Refused calls reserve too, so two malformed tool calls would otherwise leave no room to correct them inside the turn;
@@ -152,17 +160,6 @@ const ROLE_MAX_ELAPSED_MS = 120_000
 /** R4 real-run diagnosability: a role turn whose driver never reaches quiescence (a wedged `whenIdle`) is cancelled
  * after this bound so the role's serial tail (`roleTail`) can never stall every later turn of that session silently. */
 const ROLE_TURN_IDLE_TIMEOUT_MS = 120_000
-const BRAIN_PENDING_MAX_RETRIES = 3
-const BRAIN_RETRY_BASE_MS = 1_000
-/** D2 (#102): ordinary Dialogue chat is only recovered inside this post-receive window; older intents expire. */
-const DIALOGUE_DISPATCH_WINDOW_MS = 5 * 60_000
-/** D2 (#104): bounded exponential backoff for queue-refused dispatches before they become durable dead letters. */
-const QUEUE_RETRY_MAX_ATTEMPTS = 5
-const QUEUE_RETRY_BASE_MS = 1_000
-const QUEUE_RETRY_MAX_DELAY_MS = 30_000
-/** #101 D1: ordinary user trigger decisions and Worker/result callbacks use independent Brain queue lanes. */
-const BRAIN_TRIGGER_LANE = 'trigger'
-const BRAIN_CALLBACK_LANE = 'callback'
 const BRAIN_COLD_IDLE_MS = 60 * 60_000
 const DIALOGUE_COLD_IDLE_MS = 8 * 60 * 60_000
 const ROLE_HISTORY_LIMIT = 16
@@ -233,17 +230,8 @@ const MEMORY_URI_MAX_CHARS = 1024
 const MEMORY_URI_UNSAFE_RE = /[\u0000-\u001f\u007f\\?#%*]/u
 const MEMORY_SEGMENT_RE = /^[A-Za-z0-9_.@-]{1,128}$/u
 const MEMORY_DIR_NAMES: ReadonlySet<string> = new Set(['profile', 'preferences', 'entities', 'events', 'experiences', 'trajectories'])
-/** Keep durable diagnostics to stable error codes or class names; never persist arbitrary provider/tool messages. */
-function taskErrorCode(error: unknown): string {
-    if (error instanceof UserError) return error.code.replace(/[A-Z]/g, letter => `_${letter}`).toUpperCase()
-    const message = error instanceof Error ? error.message : ''
-    const code = /^([A-Z][A-Z0-9_]{0,79})(?::|$)/.exec(message)?.[1]
-    return code ?? (error instanceof Error && /^[A-Za-z][A-Za-z0-9_]{0,39}$/.test(error.name) ? error.name : 'UNKNOWN_ERROR')
-}
 /** The only text allowed when a Dialogue turn fails both times: fixed, sanitized, no task facts. */
 export const DIALOGUE_FALLBACK = '（这条消息我暂时没能组织好回复。）'
-/** #70 D3: the two explicit constraints every Dialogue notice prompt carries (no machine wording, no invented facts). */
-const DIALOGUE_NOTICE_CONSTRAINTS = '不要用“已排队”“任务已受理”“工单”这类机器内部说法；仅当系统明确说明当前并发已满时才可以轻提排队等待，其他情况不要主动提等候或排队；不要编造结果、耗时、数字、路径、命令或堆栈。'
 /** Structural default used by isolated hosts whose Store double does not expose settings (production always reads Settings). */
 const DIALOGUE_RUNTIME_DEFAULTS: DialogueConfig = {
     toolLoopEnabled: true, maxBubblesPrivate: 4, maxBubblesGroup: 2, maxBubbleChars: 500,
@@ -411,35 +399,6 @@ function exactAudience(value: unknown, kind: 'private' | 'group', conversationId
         && value.kind === 'group' && value.id === conversationId
 }
 
-/**
- * R4 §9: deterministic local de-identification before ANY Jev exposure. Links, absolute paths, long digit runs
- * (ids/phones) and control characters are removed; the result is capped at the contract's 1024 Unicode characters.
- * Nothing here is a privacy proof — it is the minimum filter the adapter requires before its own length gate.
- */
-export function jevSafeInput(text: string): string {
-    const cleaned = text
-        .replace(/https?:\/\/\S+/gu, ' ')
-        .replace(/[A-Za-z]:\\[^\s]+/gu, ' ')
-        .replace(/\/(?:[\w.-]+\/)+[\w.-]+/gu, ' ')
-        .replace(/\d{5,}/gu, ' ')
-        .replace(/[\u0000-\u001f\u007f]/gu, ' ')
-        .replace(/\s+/gu, ' ')
-        .trim()
-    return [...cleaned].slice(0, 1024).join('')
-}
-const JEV_BYPASS_SENSITIVE = /(?:帮我|请帮|帮忙|任务|工单|项目|执行|处理|完成|创建|新建|修改|编辑|删除|写入|生成|总结|汇总|翻译|解释|计算|比较|计划|安排|排查|检查|查找|查询|搜索|下载|上传|安装|部署|构建|测试|修复|运行|提交|推送|审批|批准|拒绝|授权|权限|提权|管理|设置|配置|开始|继续|停止|取消|撤销|同意|审核|\b(?:please|can you|could you|would you|help me|i need you to|task|ticket|project|execute|deploy|install|build|test|fix|delete|create|update|modify|write|summari[sz]e|translate|explain|analy[sz]e|calculate|draft|review|plan|compare|convert|schedule|look up|send|share|email|organize|book|search|download|upload|commit|push|approve|approval|authorize|permission|grant|revoke|admin)\b)/iu
-const JEV_BYPASS_CROSS_TURN = /(?:刚才|之前|上次|上一轮|上一条|前面|前一个|那个|这个|它|那件事|接着|再来|如上|按照|根据|回复|引用|你刚才|我刚才|\b(?:previous|earlier|above|that|those|it|them|continue|again|follow[ -]?up|same|last time|as before)\b)/iu
-function jevBypassTriggerSafe(trigger: Trigger): boolean {
-    if (trigger.human !== true || trigger.channel === undefined) return false
-    const meta = trigger.meta as Record<string, unknown> | undefined
-    if (meta?.control === true || meta?.approval !== undefined || meta?.command !== undefined
-        || meta?.management === true || meta?.controlTarget !== undefined) return false
-    if (['reply_to', 'replyTo', 'quoted_message_id', 'quote', 'reference'].some(key => meta?.[key] !== undefined)) return false
-    const text = trigger.text.trim()
-    if (text === '' || /^\s*(?:\/|!|#)/u.test(text)) return false
-    if (/^\s*(?:管理|审批|批准|拒绝|授权|权限|提权|设置|配置|停止|取消|撤销)(?:\s|$)/u.test(text)) return false
-    return !JEV_BYPASS_SENSITIVE.test(text) && !JEV_BYPASS_CROSS_TURN.test(text)
-}
 /** The conversation scope of a logical role session (`brain:group:<thread>` / `dialogue:private:<thread>`). */
 function scopeOfLogical(logical: string): string | undefined {
     const match = /^(?:brain|dialogue):(group|private):(.+)$/u.exec(logical)
@@ -478,7 +437,7 @@ interface RoleBudget {
     /** True for a real decision turn, whose dispatch ceiling includes the auxiliary allowance. */
     auxEnabled: boolean
 }
-interface BrainCallback {
+export interface BrainCallback {
     readonly eventId: string
     readonly ticketId: string
     readonly assignmentId?: string
@@ -499,7 +458,7 @@ interface BrainCallback {
     readonly deliveryFailure?: string
     consumed?: boolean
 }
-interface BrainDecisionResult {
+export interface BrainDecisionResult {
     readonly trigger: Trigger
     readonly kind: 'accept' | 'attach' | 'stop' | 'ignore' | 'request_project' | 'workspace_update' | 'request_trash_workspace' | 'deliver_artifact'
     readonly ticketId?: string
@@ -511,7 +470,7 @@ interface BrainDecisionResult {
     /** D10: the progress card written by a workspace_update, carried into the Dialogue handoff. */
     readonly workspace?: { readonly slug: string; readonly title: string; readonly status: string }
 }
-interface BrainJob {
+export interface BrainJob {
     readonly trigger: Trigger; readonly triggers: readonly Trigger[]
     readonly scope: string; readonly logicalSessionId: string; readonly control: boolean
     readonly controlTargets?: ReadonlyMap<string, string>
@@ -540,7 +499,7 @@ interface BrainJob {
     /** The Session generation this job is admitted under; a revocation bump invalidates it (E03). */
     generation: number
 }
-interface DialogueHandoff {
+export interface DialogueHandoff {
     readonly at: string
     readonly decisionBasis?: string
     readonly memorySummary?: string
@@ -556,14 +515,14 @@ export interface ResultDeliveryHandoff {
     /** `group` relay keeps the 1–2 bubble group quota; `private` allows 1–3 bubbles. */
     readonly audience: 'group' | 'private'
 }
-interface RoleHistoryEntry {
+export interface RoleHistoryEntry {
     readonly id: string
     readonly at: string
     readonly kind: 'user' | 'reply'
     readonly text: string
 }
 /** #71: every Dialogue turn opens the one unified `chat` session of its channel/audience and generation. */
-interface DialogueJob {
+export interface DialogueJob {
     readonly trigger: Trigger
     readonly logicalSessionId: string
     readonly scope: string
@@ -592,7 +551,7 @@ interface DialogueJob {
 }
 
 /** T05/D4: one accepted plain-chat input waiting in the Dialogue debounce window. */
-interface DialogueQueueInput {
+export interface DialogueQueueInput {
     readonly trigger: Trigger
     readonly clarification: boolean
     readonly handoff?: DialogueHandoff
@@ -669,11 +628,6 @@ function isDialogueNotice(job: DialogueJob): boolean {
     return job.kind !== 'reply' && job.resultDelivery === undefined
 }
 
-/** Feishu marks a direct chat with `address.direct:'true'` and no `kind`; QQ uses `kind:'private'`. */
-function isPrivateChannel(channel: { readonly address: { readonly kind?: string; readonly direct?: string } }): boolean {
-    return channel.address.kind === 'private' || channel.address.direct === 'true'
-}
-
 /** T05/D1/D7: the ordinary-chat bubble quota; notices are capped at one regardless of audience, result_delivery keeps 1–3 private / 1–2 group. */
 export function dialogueBubbleLimit(
     settings: { readonly maxBubblesPrivate: number; readonly maxBubblesGroup: number },
@@ -688,11 +642,6 @@ export function dialogueBubbleLimit(
 export function truncateDialogueBubble(text: string, maxChars: number): string {
     const characters = Array.from(text)
     return characters.length <= maxChars ? text : characters.slice(0, maxChars).join('')
-}
-
-/** D4: the independent Outbox intent id of one bubble (the assistant message keeps its single capture binding). */
-export function dialogueBubbleReceiptId(turnReceiptId: string, index: number): string {
-    return `${turnReceiptId}:b${index}`
 }
 
 /** D3: resolve only the verified semantic names; a raw face id is never accepted from the model. */
@@ -826,10 +775,6 @@ const BRAIN_FAILURE_FALLBACK = '这个任务没有完成：执行过程中出现
 const BRAIN_FAILURE_FALLBACK_GROUP = '这个任务这次没有完成，可以稍后重试或查看任务记录。'
 /** #48 D10: fixed summary text emitted when the QQ private file capability is not enabled; Dialogue may paraphrase it. */
 const BRAIN_FILE_GATED_FALLBACK = '完整文档或附件已封存在控制台，可在「QQ 渠道」开启文件上传后再外发。'
-/** #48 D10: fixed redacted receipt when an approved file delivery is still blocked or fails in the Outbox. */
-const BRAIN_DELIVERY_FAILED_FALLBACK = '文件没有发出去：QQ 文件上传能力未开启或校验未通过，文件仍封存在控制台，可在「QQ 渠道」检查后重新发送。'
-/** #48 D7: the system instruction that makes a Dialogue turn relay a short result naturally (1–3 private / 1–2 group bubbles). */
-const RESULT_DELIVERY_INSTRUCTION = '本轮是任务结果交付：请用自然口语（按你的日常说话风格）如实转述下面给出的结果要点、关键数据和来源链接；不要编造事实、数字或链接，不要提绝对路径或内部细节。'
 /** #46 D3: persist the last observed model signature per logical Brain/Dialogue session, keyed by role. */
 const ROLE_MODEL_SIGNATURE_PREFIX = 'myfish:router:role-model-signature:'
 
@@ -1426,6 +1371,19 @@ export class Runtime extends Service implements SourceHost {
     private readonly taskTicketsByAgent = new Map<string, string>()
     /** Unified historical acceptance boundary; resolved once at startup (explicit override wins over legacy switches). */
     private readonly acceptance!: AcceptanceAdapter
+    /** D7 Step 2 (#110): thin coordinators behind the Runtime facade; each owns one business responsibility. */
+    private inboundCoordinatorInstance?: InboundDispatcher
+    private roleSchedulerCoordinatorInstance?: RoleScheduler
+    private deliveryCoordinatorInstance?: DeliveryCoordinator
+    private get inboundDispatcher(): InboundDispatcher {
+        return this.inboundCoordinatorInstance ??= new InboundDispatcher(this as unknown as InboundDispatcherHost)
+    }
+    private get roleScheduler(): RoleScheduler {
+        return this.roleSchedulerCoordinatorInstance ??= new RoleScheduler(this as unknown as RoleSchedulerHost)
+    }
+    private get deliveryCoordinator(): DeliveryCoordinator {
+        return this.deliveryCoordinatorInstance ??= new DeliveryCoordinator(this as unknown as DeliveryCoordinatorHost)
+    }
     // Programmatic fixture seam only: production plugin setup passes it only from an explicit run-only b6CaseGrant.
     constructor(ctx: Context, readonly machine: Machine, restart: () => void,
         b6Isolation?: B6IsolationOptions, acceptanceOverride?: AcceptanceAdapter) {
@@ -4481,94 +4439,16 @@ export class Runtime extends Service implements SourceHost {
         return modes.includes('inline_base64') || modes.includes('local_path')
     }
 
-/**
- * R4 §9/§11: the shadow observation path is unchanged for OFF/SHADOW routing; BYPASS classifies only at dispatch.
- * The adapter still enforces one attempt, deadline and closed response validation.
- */
     observeJev(input: { text: string; scope: string }): void {
-        if (this.jevMode() !== 'shadow') return
-        // #46 D3: the dynamic transport reads the merged config per call; when it is currently unavailable (missing key
-        // env, invalid endpoint) the port is OFF (fail-closed) and no request is made.
-        if (this.jevDynamicEnabled && this.jevDynamicAvailable() === false) return
-        const adapter = this.jevAdapter
-        if (adapter === undefined || !adapter.enabled) return
-        const safe = jevSafeInput(input.text)
-        if (safe.length === 0) return
-        this.jevRequestCount++
-        const fields = jevRequestFields(`jev-${randomUUID()}`, 'route', safe)
-        void adapter.classify(fields, this.stopped.signal).then((outcome: { ok: boolean; code?: string; audit?: JevAudit }) => {
-            this.lastJevOutcome = outcome.ok ? 'ok' : (outcome.code ?? 'JEV_UNKNOWN')
-            // Every real request/result lands one bounded audit record; input, credentials and raw provider data stay out.
-            if (outcome.audit !== undefined) this.jevAuditLog().record(outcome.audit)
-        }).catch((error: unknown) => {
-            this.lastJevOutcome = 'JEV_TRANSPORT_ERROR'
-            void error
-            this.jevAuditLog().record({
-                request_id: fields.request_id, kind: fields.kind, question_revision: this.jevOptions?.questionRevision ?? 'jev-q-v1',
-                input_sha256: fields.input_sha256, started_at: new Date().toISOString(), elapsed_ms: 0,
-                outcome: 'JEV_TRANSPORT_ERROR', attempts: 1, shadow: true,
-            })
-        })
+        this.inboundDispatcher.observeJev(input)
     }
 
     private async jevChatBypassEligible(trigger: Trigger, decision: Decision): Promise<boolean> {
-        if (this.jevMode() !== 'bypass' || decision.needsClarification === true || !jevBypassTriggerSafe(trigger)) return false
-        if (this.jevDynamicEnabled && this.jevDynamicAvailable() === false) return false
-        const adapter = this.jevAdapter
-        const channel = trigger.channel
-        if (adapter === undefined || !adapter.enabled || channel === undefined) return false
-        // Conservatively close the shortcut for every live ticket on this exact conversation; this includes any pending
-        // clarification state and prevents follow-up/task context from being misclassified as a fresh chat.
-        const activeTicket = this.store.tickets.active().some(ticket => ticket.channels.some(item =>
-            item.source === channel.source && item.thread === channel.thread
-            && item.address.kind === channel.address.kind && item.address.conversation_id === channel.address.conversation_id))
-        if (activeTicket) return false
-        const safe = jevSafeInput(trigger.text)
-        if (safe.length === 0) return false
-        this.jevRequestCount++
-        const fields = jevRequestFields(`jev-${randomUUID()}`, 'route', safe)
-        const startedAt = Date.now()
-        let outcome: Awaited<ReturnType<typeof adapter.classify>>
-        try {
-            outcome = await adapter.classify(fields, this.stopped.signal)
-        } catch {
-            this.lastJevOutcome = 'JEV_TRANSPORT_ERROR'
-            this.jevAuditLog().record({
-                request_id: fields.request_id, kind: fields.kind, question_revision: this.jevOptions?.questionRevision ?? 'jev-q-v1',
-                input_sha256: fields.input_sha256, started_at: new Date(startedAt).toISOString(),
-                elapsed_ms: Math.max(0, Date.now() - startedAt), outcome: 'JEV_TRANSPORT_ERROR', attempts: 1, shadow: false,
-            })
-            return false
-        }
-        this.lastJevOutcome = outcome.ok ? 'ok' : outcome.code
-        if (outcome.audit !== undefined) this.jevAuditLog().record(outcome.audit)
-        if (!outcome.ok || this.jevMode() !== 'bypass') return false
-        if (outcome.response.signal.kind !== 'route' || outcome.response.signal.intent !== 'chat') return false
-        const configuredMinimum = this.effectiveJevConfig().bypassMinConfidence
-        const minimum = typeof configuredMinimum === 'number' && Number.isFinite(configuredMinimum)
-            && configuredMinimum >= 0 && configuredMinimum <= 1 ? configuredMinimum : 0.85
-        return typeof outcome.response.signal.confidence === 'number' && outcome.response.signal.confidence >= minimum
+        return this.inboundDispatcher.jevChatBypassEligible(trigger, decision)
     }
 
     private dispatchBrainWithJevBypass(trigger: Trigger, decision: Decision): void {
-        let dispatched = false
-        const dispatch = (bypass: boolean): void => {
-            if (dispatched) return
-            dispatched = true
-            try {
-                if (bypass) {
-                    if (!this.enqueueDialogue(trigger, false, undefined, true)) this.enqueueBrain(trigger, true)
-                } else this.enqueueBrain(trigger, true)
-            } catch (error) {
-                this.traceRouter('after-receive-failure', { triggerId: trigger.id, action: decision.action, error: String(error) })
-                this.ctx.logger.warn('dsh-superagent: afterReceive dispatch failed: %s', String(error))
-            }
-        }
-        void this.jevChatBypassEligible(trigger, decision).then(dispatch).catch((error: unknown) => {
-            this.traceRouter('jev-bypass-fallback', { triggerId: trigger.id, code: 'JEV_TRANSPORT_ERROR' })
-            void error
-            dispatch(false)
-        })
+        this.inboundDispatcher.dispatchBrainWithJevBypass(trigger, decision)
     }
 
     /** Admission scope of a conversation: group and private never share a barrier. */
@@ -5192,23 +5072,8 @@ export class Runtime extends Service implements SourceHost {
         return { decision, ticket: ticketId ?? null, reason }
     }
 
-    /**
-     * D3 (#58): the owner-private real-message gate of the zero-Worker `deliver_artifact` action. Independent of the
-     * deployment mode and projects root: only a real, non-injected owner message in the owner's own QQ private
-     * conversation may ask for an already sealed artifact to be sent.
-     */
     private canDeliverArtifact(job: BrainJob): boolean {
-        if (job.callback !== undefined || job.control || job.attachTarget !== undefined) return false
-        if (this.processingPaused) return false
-        const owner = this.managementOwnerId()
-        const trigger = job.trigger
-        const channel = trigger.channel
-        if (owner === '' || trigger.source !== QQ_SOURCE || trigger.human !== true) return false
-        if (trigger.actor.source !== QQ_SOURCE || trigger.actor.id !== owner) return false
-        if (channel === undefined || channel.source !== QQ_SOURCE || channel.address.kind !== 'private') return false
-        if (channel.thread !== trigger.actor.id || channel.address.conversation_id !== trigger.actor.id) return false
-        if (trigger.meta?.injected === true || trigger.meta?.replayed === true) return false
-        return true
+        return this.deliveryCoordinator.canDeliverArtifact(job)
     }
     /**
      * D4 (#59): the audience logical session a ticket's result belongs to. A group-origin task's verified private task
@@ -5221,101 +5086,16 @@ export class Runtime extends Service implements SourceHost {
         const audience: 'private' | 'group' = channel.address.kind === 'private' ? 'private' : 'group'
         return { channel, audience, logical: `brain:${audience}:${channel.thread}` }
     }
-    /** D3 (#58): the latest published-ready manifest WITH a sealed package record for one ticket. */
-    private latestReadySealedArtifact(ticketId: string): { manifestId: string; manifestRevision: number; filename: string; bytes: number; packageSha256: string } | undefined {
-        const ticket = this.store.tickets.get(ticketId)
-        // D8: a status_only ledger placeholder is never a sendable sealed artifact.
-        if (ticket !== undefined && latestReport(ticket)?.document?.kind === 'status_only') return undefined
-        const ready: { manifestId: string; manifestRevision: number; createdAt: string; filename: string; bytes: number; packageSha256: string }[] = []
-        for (const name of this.store.keys(KV.artifacts.manifest.prefix)) {
-            const manifest = this.store.get(KV.artifacts.manifest(name.slice(KV.artifacts.manifest.prefix.length)))
-            if (manifest === undefined || manifest.ticket_id !== ticketId) continue
-            if (manifest.origin.kind === 'ledger_status') continue
-            if (this.store.get(KV.artifacts.publication(manifest.manifest_id))?.state !== 'ready') continue
-            const pkg = this.store.get(KV.artifacts.package(manifest.manifest_id))
-            if (pkg === undefined) continue
-            ready.push({
-                manifestId: manifest.manifest_id, manifestRevision: manifest.manifest_revision, createdAt: manifest.created_at ?? '',
-                filename: pkg.filename, bytes: pkg.bytes, packageSha256: pkg.sha256,
-            })
-        }
-        ready.sort((a, b) => b.manifestRevision - a.manifestRevision || b.createdAt.localeCompare(a.createdAt))
-        const latest = ready[0]
-        if (latest === undefined) return undefined
-        return { manifestId: latest.manifestId, manifestRevision: latest.manifestRevision,
-            filename: latest.filename, bytes: latest.bytes, packageSha256: latest.packageSha256 }
+    private latestReadySealedArtifact(ticketId: string): {
+        return this.deliveryCoordinator.latestReadySealedArtifact(ticketId)
     }
-    /**
-     * D3 (#58): `brain_decide(kind=deliver_artifact)` — zero Worker, zero new assignment/Session. It validates the
-     * owner-private real message, same-audience ticket ownership and an already sealed ready manifest/package, then
-     * reuses the one-shot file approval path (or the gated guidance when QQ file upload is off) and lets Dialogue
-     * confirm briefly. Refusals are bounded codes; private content is never returned to a group or non-owner turn.
-     */
     private deliverArtifactDecision(job: BrainJob, view: BrainJob, trigger: Trigger, args: {
         ticket_id?: string; decision_basis?: string; include_memory_summary?: boolean
     }): Record<string, unknown> {
-        if (!this.canDeliverArtifact(view)) return { refused: 'NOT_OWNER_PRIVATE' }
-        const ticketId = (args.ticket_id ?? '').trim()
-        if (ticketId === '') return { refused: 'deliver_artifact needs ticket_id' }
-        const ticket = this.store.tickets.get(ticketId)
-        if (ticket === undefined) return { refused: 'TICKET_NOT_FOUND' }
-        const target = this.ticketAudienceChannel(ticket)
-        if (target === undefined || target.channel.address.kind !== 'private') return { refused: 'NOT_OWNER_PRIVATE' }
-        if (target.logical !== job.logicalSessionId || target.channel.thread !== trigger.actor.id) return { refused: 'TICKET_NOT_IN_AUDIENCE' }
-        const sealed = this.latestReadySealedArtifact(ticket.id)
-        if (sealed === undefined) return { refused: 'NO_SEALED_ARTIFACT' }
-        const origin = this.store.triggers.get(ticket.origin.triggerId)
-        const assignment = runningAssignment(ticket) ?? latestAssignment(ticket)
-        const report = latestReport(ticket)
-        const deliveryText = resolveReportDeliveryText(report)
-        const summary = this.recentSummaryText(report, deliveryText, 'private')
-            || sanitizeResultDeliveryText(ticket.title, 300, { audience: 'private' })
-        const fileCapabilityOn = this.qqFileCapabilityEnabled()
-        if (fileCapabilityOn) {
-            const intentId = key('artifact-delivery', this.artifactDeliveryKey(ticket, sealed.manifestRevision, sealed.packageSha256))
-            const issued = this.requestArtifactFileApproval(ticket, target.channel, { ticketId: ticket.id, ...sealed }, intentId)
-            if (!issued) return { refused: 'ARTIFACT_APPROVAL_NOT_ISSUED' }
-            this.enqueueArtifactDeliverConfirmation(job, ticket, sealed)
-            this.recordRecentTicketSummary(ticket, target.channel, 'file_approval_sent', { summary, filename: sealed.filename })
-            this.traceRouter('deliver-artifact-approval', { ticketId: ticket.id, intentId, manifestId: sealed.manifestId })
-        } else {
-            const enqueued = this.enqueueGatedFileNotice(ticket, target.channel, origin, assignment, summary !== '' ? summary : deliveryText)
-            if (!enqueued) return { refused: 'ARTIFACT_GATED_NOTICE_NOT_ISSUED' }
-            this.recordRecentTicketSummary(ticket, target.channel, 'gated', { summary, filename: sealed.filename })
-            this.traceRouter('deliver-artifact-gated', { ticketId: ticket.id, manifestId: sealed.manifestId })
-        }
-        job.decisionResults.set(trigger.id, {
-            trigger, kind: 'deliver_artifact', ticketId: ticket.id,
-            ...(args.decision_basis === undefined ? {} : { decisionBasis: args.decision_basis }),
-            includeMemorySummary: args.include_memory_summary === true,
-        })
-        job.decided = job.triggers.every(item => job.decisionResults.has(item.id))
-        job.decisionKind = 'deliver_artifact'
-        this.removePendingTrigger(job.logicalSessionId, trigger.id)
-        return { decision: 'deliver_artifact', ticket: ticket.id, file: sealed.filename,
-            approval: fileCapabilityOn ? 'requested' : 'gated' }
+        return this.deliveryCoordinator.deliverArtifactDecision(job, view, trigger, args)
     }
-    /** D3 (#58): a short, closed Dialogue notice confirming a one-shot file-approval request (fixed redacted fallback). */
     private enqueueArtifactDeliverConfirmation(job: BrainJob, ticket: Ticket, info: { manifestId: string; manifestRevision: number; filename: string }): void {
-        const channel = job.trigger.channel
-        if (channel === undefined || channel.address.kind !== 'private') return
-        const logical = `dialogue:private:${channel.thread}`
-        const receiptId = key('artifact-deliver', ticket.id, info.manifestId, String(info.manifestRevision))
-        const safeFilename = sanitizeResultDeliveryText(info.filename, 120, { audience: 'private' })
-        const payload = { kind: 'artifact_delivery_confirmation', ticket_id: ticket.id, file: safeFilename }
-        const prompt = 'Express this file-delivery confirmation as one short natural sentence in the language of the original message. '
-            + 'Tell the owner that a one-time file-send confirmation was issued in this private chat and that the file is sent only after approval. '
-            + 'Do not add paths, results, numbers, commands or internal details.\n' + JSON.stringify(payload)
-        const fallbackText = '文件发送确认已发起，请在私聊中按提示批准后接收。'
-        const dialogueJob: DialogueJob = {
-            trigger: job.trigger, logicalSessionId: logical, scope: job.scope, audience: 'private',
-            generation: this.sessionGeneration(logical), prompt, receiptId, kind: 'notice', channel, fallbackText,
-        }
-        const registered = this.enqueueImmediateDialogueJob(dialogueJob, {
-            kind: 'dialogue-notice', refusedTrace: 'artifact-deliver-confirmation-queue-refused',
-        })
-        if (!registered) return
-        this.traceRouter('artifact-deliver-confirmation', { logicalSessionId: logical, ticketId: ticket.id })
+        this.deliveryCoordinator.enqueueArtifactDeliverConfirmation(job, ticket, info)
     }
     /**
      * D4 (#59): bounded, read-only sealed-report reader for a Brain decision turn. It enforces same-audience ownership
@@ -5636,79 +5416,21 @@ export class Runtime extends Service implements SourceHost {
             return { ok: true, removed: true, sticker_id: args.sticker_id }
         } catch { return { ok: false, code: 'STICKER_STORE_UNAVAILABLE' } }
     }
-    /** D4 (#59): the conclusion summary of a sealed/ready report (preferred sanitized `report.summary`, else body). */
     private recentSummaryText(report: Ticket['assignments'][number]['report'] | undefined, deliveryText: string, audience: 'private' | 'group'): string {
-        const preferred = typeof report?.summary === 'string' ? report.summary.trim() : ''
-        const raw = preferred !== '' ? preferred : deliveryText.trim()
-        return sanitizeResultDeliveryText(raw, 300, { audience })
+        return this.deliveryCoordinator.recentSummaryText(report, deliveryText, audience)
     }
-    /** D3 (#58): the ≤1000-character conversational conclusion handed to Dialogue for a long/attachment result. */
     private longResultSummaryText(report: Ticket['assignments'][number]['report'] | undefined, deliveryText: string, audience: 'private' | 'group'): string {
-        const preferred = typeof report?.summary === 'string' ? report.summary.trim() : ''
-        const raw = preferred !== '' ? preferred : deliveryText.trim()
-        return sanitizeResultDeliveryText(raw, 1000, { audience })
+        return this.deliveryCoordinator.longResultSummaryText(report, deliveryText, audience)
     }
-    /** D4 (#59): insert or replace one ticket in its audience's bounded recent-summary window (max 5, newest first). */
     private recordRecentTicketSummary(ticket: Ticket, channel: ChannelRef, deliveryState: RecentTicketSummaryRecord['deliveryState'],
         input: { summary: string; filename?: string; completedAt?: string }): void {
-        try {
-            const audience: 'private' | 'group' = channel.address.kind === 'private' ? 'private' : 'group'
-            const logical = `brain:${audience}:${channel.thread}`
-            const key = KV.router.recentTicketSummaries(logical)
-            const existing = this.store.get(key)
-            const list = Array.isArray(existing)
-                ? existing.filter(record => record !== null && typeof record === 'object' && record.ticketId !== ticket.id)
-                : []
-            const previous = Array.isArray(existing) ? existing.find(record => record?.ticketId === ticket.id) : undefined
-            const report = latestReport(ticket)
-            const completedAt = input.completedAt ?? previous?.completedAt ?? report?.at ?? latestAssignment(ticket)?.endedAt ?? new Date().toISOString()
-            this.store.set(key, [{
-                ticketId: ticket.id,
-                title: sanitizeResultDeliveryText(ticket.title, 120, { audience }),
-                completedAt,
-                deliveryState,
-                ...(input.filename === undefined ? {} : { filename: sanitizeResultDeliveryText(input.filename, 160, { audience }) }),
-                summary: sanitizeResultDeliveryText(input.summary, 300, { audience }),
-            }, ...list].slice(0, 5))
-        } catch (error) {
-            this.traceRouter('recent-ticket-summary-write-failed', { ticketId: ticket.id, error: String(error) })
-        }
+        this.deliveryCoordinator.recordRecentTicketSummary(ticket, channel, deliveryState, input)
     }
-    /** D4 (#59/#103): move an existing summary to a new delivery state (submission → `queued`, Outbox receipt → terminal). */
     private updateRecentTicketSummaryState(ticketId: string, deliveryState: RecentTicketSummaryRecord['deliveryState'], filename?: string): void {
-        const ticket = this.store.tickets.get(ticketId)
-        if (ticket === undefined) return
-        const target = this.ticketAudienceChannel(ticket)
-        if (target === undefined) return
-        try {
-            const key = KV.router.recentTicketSummaries(target.logical)
-            const existing = this.store.get(key)
-            const list = Array.isArray(existing) ? existing : []
-            const found = list.find(record => record?.ticketId === ticketId)
-            if (found === undefined) {
-                const report = latestReport(ticket)
-                if (report === undefined) return
-                this.recordRecentTicketSummary(ticket, target.channel, deliveryState, {
-                    summary: this.recentSummaryText(report, resolveReportDeliveryText(report), target.audience),
-                    ...(filename === undefined ? {} : { filename }), completedAt: report.at,
-                })
-                return
-            }
-            const updated: RecentTicketSummaryRecord = {
-                ...found, deliveryState,
-                ...(filename === undefined ? {} : { filename: sanitizeResultDeliveryText(filename, 160, { audience: target.audience }) }),
-            }
-            this.store.set(key, [updated, ...list.filter(record => record?.ticketId !== ticketId)].slice(0, 5))
-        } catch (error) {
-            this.traceRouter('recent-ticket-summary-write-failed', { ticketId, error: String(error) })
-        }
+        this.deliveryCoordinator.updateRecentTicketSummaryState(ticketId, deliveryState, filename)
     }
-    /** D4 (#59): the recent completed-ticket summaries visible to exactly one audience logical session. */
     private recentTicketSummaries(logicalSessionId: string): RecentTicketSummaryRecord[] {
-        const stored = this.store.get(KV.router.recentTicketSummaries(logicalSessionId))
-        if (!Array.isArray(stored)) return []
-        return stored.filter((record): record is RecentTicketSummaryRecord => record !== null && typeof record === 'object'
-            && typeof record.ticketId === 'string' && typeof record.summary === 'string').slice(0, 5)
+        return this.deliveryCoordinator.recentTicketSummaries(logicalSessionId)
     }
 
     /** D10: `brain_decide(kind=workspace_update)` updates one existing card; content on archived rows auto-restores. */
@@ -5956,35 +5678,8 @@ export class Runtime extends Service implements SourceHost {
             for (const stale of traces.slice(0, Math.max(0, traces.length - 100))) this.store.delete(stale)
         } catch { /* a trace write failure must never affect routing */ }
     }
-    /** QQ Router hook, called after the receive transaction committed: schedule the Brain or Dialogue turn. */
     afterReceive(trigger: Trigger, decision: Decision): void {
-        this.traceRouter('route-decision', {
-            triggerId: trigger.id, audience: trigger.channel?.address?.kind ?? 'group',
-            addressed: trigger.addressed ?? null, action: decision.action, reason: decision.reason,
-            ticketId: decision.ticketId, needsClarification: decision.needsClarification
-        })
-        try {
-            // A precise approval reference is a product action, not a chat turn: consume/revoke it against the ledger and answer with a
-            // fixed private status. The approval id must come from the owner's private message (checked by the Router parser).
-            const approval = trigger.meta?.approval
-            if (approval !== null && typeof approval === 'object' && typeof (approval as { id?: unknown }).id === 'string') {
-                this.handleApproval(trigger, approval as { id: string; decision?: unknown })
-                this.updateDispatchIntent(trigger.id, 'delivered')
-                return
-            }
-            if (decision.action === 'dialogue') this.enqueueDialogue(trigger, decision.needsClarification)
-            else if (decision.action === 'brain') {
-                if (this.jevMode() === 'bypass') this.dispatchBrainWithJevBypass(trigger, decision)
-                else this.enqueueBrain(trigger, true)
-            } else this.updateDispatchIntent(trigger.id, 'delivered')
-        } catch (error) {
-            // The receive transaction has already committed: a dispatch failure here must stay explainable durably. The
-            // channel's transaction catch used to swallow exactly this error after the commit — the R4 real run's invisible
-            // route (route-decision traced, then no ticket, no outbox, no session, no failure anywhere). Never rethrow: the
-            // receipt the bridge returns must stay 'accepted' and truthful about the committed receive.
-            this.traceRouter('after-receive-failure', { triggerId: trigger.id, action: decision.action, error: String(error) })
-            this.ctx.logger.warn('dsh-superagent: afterReceive dispatch failed: %s', String(error))
-        }
+        this.inboundDispatcher.afterReceive(trigger, decision)
     }
     /**
      * T05/D4/D5: install the QQ bridge's host-only light-interaction ports. A host without the bridge seam keeps the
@@ -6270,9 +5965,7 @@ export class Runtime extends Service implements SourceHost {
         return digests
     }
     private pendingTriggerRecords(logicalSessionId: string): PendingTriggerRecord[] {
-        const records = this.store.get(KV.router.pendingTriggers(logicalSessionId))
-        return Array.isArray(records) ? records.filter(record => record !== null && typeof record === 'object'
-            && typeof record.triggerId === 'string' && typeof record.at === 'string' && Number.isSafeInteger(record.attempts)) : []
+        return this.roleScheduler.pendingTriggerRecords(logicalSessionId)
     }
     /** A handback stays open while the ticket that returned the trigger still exists and has not ended. */
     private hasUnresolvedHandback(disposition: TriggerDisposition): boolean {
@@ -6283,163 +5976,55 @@ export class Runtime extends Service implements SourceHost {
             return ticket !== undefined && ticket.ended === undefined
         })
     }
-    /**
-     * Whether a stored Decision already settled the trigger: an explicit `requeue` and an unresolved worker `handback`
-     * keep it open, while the decision paths that never write `decisionId` are removed synchronously by
-     * `removePendingTrigger` and so keep their existing handling.
-     */
     private isSettledDecision(triggerId: string): boolean {
-        const disposition = this.store.triggers.disposition(triggerId)
-        if (disposition?.decisionId === undefined || disposition.requeued === true) return false
-        return !this.hasUnresolvedHandback(disposition)
+        return this.roleScheduler.isSettledDecision(triggerId)
     }
-    /** Drop stale pending records for already-settled triggers; delete the key once nothing remains. */
     private pruneSettledPendingTriggers(logicalSessionId: string): PendingTriggerRecord[] {
-        const records = this.pendingTriggerRecords(logicalSessionId)
-        const kept = records.filter(record => !this.isSettledDecision(record.triggerId))
-        if (kept.length === records.length) return records
-        if (kept.length === 0) this.store.delete(KV.router.pendingTriggers(logicalSessionId))
-        else this.store.set(KV.router.pendingTriggers(logicalSessionId), kept)
-        return kept
+        return this.roleScheduler.pruneSettledPendingTriggers(logicalSessionId)
     }
     private persistPendingTrigger(logicalSessionId: string, trigger: Trigger): void {
-        const records = this.pruneSettledPendingTriggers(logicalSessionId)
-        if (this.isSettledDecision(trigger.id)) return
-        const existing = records.find(record => record.triggerId === trigger.id)
-        if (existing !== undefined) return
-        this.store.set(KV.router.pendingTriggers(logicalSessionId), [...records, {
-            triggerId: trigger.id, at: trigger.at, attempts: 0,
-        }])
+        this.roleScheduler.persistPendingTrigger(logicalSessionId, trigger)
     }
     private removePendingTrigger(logicalSessionId: string, triggerId: string): void {
-        const records = this.pendingTriggerRecords(logicalSessionId).filter(record => record.triggerId !== triggerId)
-        if (records.length === 0) this.store.delete(KV.router.pendingTriggers(logicalSessionId))
-        else this.store.set(KV.router.pendingTriggers(logicalSessionId), records)
+        this.roleScheduler.removePendingTrigger(logicalSessionId, triggerId)
     }
     private resetExhaustedPendingTriggers(logicalSessionId: string): void {
-        const records = this.pendingTriggerRecords(logicalSessionId)
-        if (!records.some(record => record.attempts > BRAIN_PENDING_MAX_RETRIES)) return
-        this.store.set(KV.router.pendingTriggers(logicalSessionId), records.map(record => record.attempts > BRAIN_PENDING_MAX_RETRIES
-            ? { triggerId: record.triggerId, at: record.at, attempts: 0 } : record))
+        this.roleScheduler.resetExhaustedPendingTriggers(logicalSessionId)
     }
     private makeBrainJob(trigger: Trigger, logicalSessionId: string): BrainJob {
-        const attachTarget = this.attachTargetFor(trigger)
-        const controlTarget = typeof trigger.meta?.controlTarget === 'string' ? trigger.meta.controlTarget : undefined
-        return {
-            trigger, triggers: Object.freeze([trigger]), scope: this.roleScope(trigger), logicalSessionId,
-            decided: false, terminal: false, decisionResults: new Map(), generation: this.sessionGeneration(logicalSessionId),
-            control: trigger.meta?.control === true,
-            ...(controlTarget === undefined ? {} : { controlTarget }),
-            ...(attachTarget === undefined ? {} : { attachTarget }),
-        }
+        return this.roleScheduler.makeBrainJob(trigger, logicalSessionId)
     }
     private batchBrainJob(base: BrainJob, ids: readonly string[]): BrainJob | undefined {
-        if (base.callback !== undefined) return base
-        const unique = [...new Set(ids)]
-        const triggers = unique.map(id => this.store.triggers.get(id)).filter((item): item is Trigger => item !== undefined)
-        if (triggers.length === 0) return undefined
-        const attachTargets = new Map<string, string>()
-        const controlTargets = new Map<string, string>()
-        for (const trigger of triggers) {
-            const attach = this.attachTargetFor(trigger)
-            const control = trigger.meta?.controlTarget
-            if (attach !== undefined) attachTargets.set(trigger.id, attach)
-            if (typeof control === 'string') controlTargets.set(trigger.id, control)
-        }
-        return {
-            ...base, trigger: triggers[0]!, triggers: Object.freeze(triggers), decided: false,
-            decisionResults: new Map(), generation: this.sessionGeneration(base.logicalSessionId),
-            control: triggers.some(trigger => trigger.meta?.control === true),
-            ...(controlTargets.size === 0 ? {} : { controlTargets }),
-            ...(attachTargets.size === 0 ? {} : { attachTargets }),
-        }
+        return this.roleScheduler.batchBrainJob(base, ids)
     }
-    /** Re-enqueue every durable unresolved Brain trigger before background passes start (restart recovery). */
     private recoverPendingBrain(): void {
-        for (const key of this.store.keys(KV.router.pendingTriggers.prefix)) {
-            const logicalSessionId = key.slice(KV.router.pendingTriggers.prefix.length)
-            if (logicalSessionId === '') continue
-            try {
-                this.pruneSettledPendingTriggers(logicalSessionId)
-                this.enqueuePendingBrain(logicalSessionId)
-            } catch (error) {
-                this.traceRouter('brain-pending-recovery-failed', { logicalSessionId, error: taskErrorCode(error) })
-            }
-        }
+        this.roleScheduler.recoverPendingBrain()
     }
     private queueRetryId(kind: QueueRetryKind, payloadId: string): string {
-        return `${kind}:${payloadId}`
+        return this.roleScheduler.queueRetryId(kind, payloadId)
     }
-    /** D2 (#102): advance one durable dispatch intent without ever downgrading a terminal state. */
     private updateDispatchIntent(triggerId: string, state: DispatchIntentState,
         patch: { detail?: string; dialogue?: DispatchIntentDialogue; clearDialogue?: boolean } = {}): void {
-        try {
-            const key = KV.router.dispatchIntent(triggerId)
-            const current = this.store.get(key)
-            if (current === undefined) return
-            if (current.state === 'delivered' || current.state === 'expired' || current.state === 'dead_letter') return
-            const next: DispatchIntentRecord = {
-                ...current, state, updatedAtMs: Date.now(),
-                ...(patch.detail === undefined ? {} : { detail: patch.detail }),
-            }
-            if (patch.dialogue !== undefined) next.dialogue = patch.dialogue
-            if (patch.clearDialogue === true) delete next.dialogue
-            this.store.set(key, next)
-        } catch { /* a dispatch-state write failure must never affect routing */ }
+        this.inboundDispatcher.updateDispatchIntent(triggerId, state, patch)
     }
-    /** D2 (#102): a Brain trigger is delivered unless it is still handed off to Dialogue. */
     private markBrainDispatchDelivered(triggerIds: readonly string[]): void {
-        for (const triggerId of triggerIds) {
-            const intent = this.store.get(KV.router.dispatchIntent(triggerId))
-            if (intent === undefined) continue
-            this.clearQueueRetry('brain-trigger', triggerId)
-            if (intent.dialogue !== undefined) continue
-            this.updateDispatchIntent(triggerId, 'delivered')
-        }
+        this.inboundDispatcher.markBrainDispatchDelivered(triggerIds)
     }
-    /** D2 (#102): one complete Dialogue chat batch settles every trigger it consumed. */
     private markDialogueDispatchDelivered(triggerIds: readonly string[]): void {
-        for (const triggerId of triggerIds) {
-            const intent = this.store.get(KV.router.dispatchIntent(triggerId))
-            if (intent === undefined) continue
-            this.clearQueueRetry('dialogue-chat', triggerId)
-            this.updateDispatchIntent(triggerId, 'delivered', { clearDialogue: true })
-        }
+        this.inboundDispatcher.markDialogueDispatchDelivered(triggerIds)
     }
-    /** D2 (#102): a crash after the Outbox receipt exists must not replay an already-answered chat turn. */
     private dialogueDispatchReachedOutbox(triggerId: string): boolean {
-        const legacyReceiptId = `dialogue:${triggerId}`
-        const recorded = this.store.get(KV.router.dispatchIntent(triggerId))?.dialogue?.receiptId
-        // D2 (#117): a debounced batch writes its receipt id onto every consumed intent; only fall back to the
-        // per-trigger legacy id when no batch receipt was recorded.
-        const receiptIds = recorded === undefined || recorded === legacyReceiptId
-            ? [legacyReceiptId] : [recorded, legacyReceiptId]
-        return receiptIds.some(receiptId => this.store.receipts.get(receiptId) !== undefined
-            || this.store.receipts.get(dialogueBubbleReceiptId(receiptId, 0)) !== undefined)
+        return this.inboundDispatcher.dialogueDispatchReachedOutbox(triggerId)
     }
     private clearQueueRetry(kind: QueueRetryKind, payloadId: string): void {
-        const id = this.queueRetryId(kind, payloadId)
-        this.clearQueueRetryTimer(id)
-        if (this.store.get(KV.router.retryQueue(id)) !== undefined) this.store.delete(KV.router.retryQueue(id))
+        this.roleScheduler.clearQueueRetry(kind, payloadId)
     }
     private clearQueueRetryTimer(id: string): void {
-        const timer = this.queueRetryTimers?.get(id)
-        if (timer !== undefined) { clearTimeout(timer); this.queueRetryTimers?.delete(id) }
+        this.roleScheduler.clearQueueRetryTimer(id)
     }
     private scheduleQueueRetry(id: string, retryAtMs: number): void {
-        this.clearQueueRetryTimer(id)
-        const timer = setTimeout(() => {
-            this.queueRetryTimers.delete(id)
-            if (!this.closing()) this.processQueueRetry(id)
-        }, Math.max(0, retryAtMs - Date.now()))
-        timer.unref?.()
-        this.queueRetryTimers?.set(id, timer)
+        this.roleScheduler.scheduleQueueRetry(id, retryAtMs)
     }
-    /**
-     * D2 (#104): persist one queue-refused dispatch and schedule bounded exponential backoff. Re-deferring an already
-     * stored record without `retrying` is idempotent (a duplicate event never burns an attempt); a retry attempt that
-     * is refused again increments the attempt and eventually becomes a durable dead letter with a router trace.
-     */
     private deferQueueRetry(input: {
         kind: QueueRetryKind
         role: 'brain' | 'dialogue'
@@ -6452,258 +6037,25 @@ export class Runtime extends Service implements SourceHost {
         expiresAtMs?: number
         lastError?: string
     }, retrying: boolean): 'retry' | 'dead_letter' {
-        const id = this.queueRetryId(input.kind, input.payloadId)
-        const now = Date.now()
-        const existing = this.store.get(KV.router.retryQueue(id))
-        const maxAttempts = existing?.maxAttempts ?? input.maxAttempts ?? QUEUE_RETRY_MAX_ATTEMPTS
-        const attempts = existing === undefined ? 1 : retrying ? existing.attempts + 1 : existing.attempts
-        if (attempts > maxAttempts) {
-            const dead: DeadLetterRecord = {
-                schema_version: 1, id, kind: input.kind, payloadId: input.payloadId,
-                logicalSessionId: input.logicalSessionId, attempts, reason: 'QUEUE_RETRY_EXHAUSTED',
-                ...(existing?.payload === undefined && input.payload === undefined ? {} : { payload: existing?.payload ?? input.payload }),
-                at: new Date(now).toISOString(),
-            }
-            this.clearQueueRetryTimer(id)
-            this.store.delete(KV.router.retryQueue(id))
-            this.store.set(KV.router.deadLetter(id), dead)
-            this.traceRouter('queue-dead-letter', {
-                retryId: id, queueKind: input.kind, payloadId: input.payloadId,
-                logicalSessionId: input.logicalSessionId, attempts, reason: dead.reason,
-            })
-            return 'dead_letter'
-        }
-        const createdAtMs = existing?.createdAtMs ?? input.createdAtMs ?? now
-        const expiresAtMs = existing?.expiresAtMs ?? input.expiresAtMs
-            ?? (input.kind === 'dialogue-chat' ? createdAtMs + DIALOGUE_DISPATCH_WINDOW_MS : undefined)
-        const delay = Math.min(QUEUE_RETRY_MAX_DELAY_MS, QUEUE_RETRY_BASE_MS * 2 ** Math.max(0, attempts - 1))
-        const nextRetryAtMs = existing !== undefined && !retrying ? existing.nextRetryAtMs : now + delay
-        const record: QueueRetryRecord = {
-            schema_version: 1, id, kind: input.kind, role: input.role, logicalSessionId: input.logicalSessionId,
-            ...((existing?.lane ?? input.lane) === undefined ? {} : { lane: existing?.lane ?? input.lane }),
-            payloadId: input.payloadId,
-            ...(existing?.payload === undefined && input.payload === undefined ? {} : { payload: existing?.payload ?? input.payload }),
-            attempts, maxAttempts, createdAtMs, firstFailedAtMs: existing?.firstFailedAtMs ?? now, nextRetryAtMs,
-            ...(expiresAtMs === undefined ? {} : { expiresAtMs }),
-            ...((existing?.lastError ?? input.lastError) === undefined ? {} : { lastError: existing?.lastError ?? input.lastError }),
-        }
-        this.store.set(KV.router.retryQueue(id), record)
-        this.scheduleQueueRetry(id, nextRetryAtMs)
-        this.traceRouter('queue-retry-scheduled', {
-            retryId: id, queueKind: input.kind, role: input.role, payloadId: input.payloadId,
-            logicalSessionId: input.logicalSessionId, attempts, maxAttempts, nextRetryAtMs,
-        })
-        return 'retry'
+        return this.roleScheduler.deferQueueRetry(input, retrying)
     }
     private deadLetterQueueRetry(record: QueueRetryRecord, reason: string): void {
-        this.clearQueueRetryTimer(record.id)
-        this.store.delete(KV.router.retryQueue(record.id))
-        const dead: DeadLetterRecord = {
-            schema_version: 1, id: record.id, kind: record.kind, payloadId: record.payloadId,
-            logicalSessionId: record.logicalSessionId, attempts: record.attempts, reason,
-            ...(record.payload === undefined ? {} : { payload: record.payload }),
-            at: new Date().toISOString(),
-        }
-        this.store.set(KV.router.deadLetter(record.id), dead)
-        this.traceRouter('queue-dead-letter', {
-            retryId: record.id, queueKind: record.kind, payloadId: record.payloadId,
-            logicalSessionId: record.logicalSessionId, attempts: record.attempts, reason,
-        })
+        this.roleScheduler.deadLetterQueueRetry(record, reason)
     }
     private expireDialogueDispatch(record: QueueRetryRecord): void {
-        this.clearQueueRetry('dialogue-chat', record.payloadId)
-        this.updateDispatchIntent(record.payloadId, 'expired', { detail: 'DIALOGUE_DISPATCH_WINDOW_EXPIRED' })
-        this.traceRouter('dialogue-dispatch-expired', {
-            triggerId: record.payloadId, logicalSessionId: record.logicalSessionId,
-            ageMs: Date.now() - record.createdAtMs, windowMs: DIALOGUE_DISPATCH_WINDOW_MS,
-        })
+        this.roleScheduler.expireDialogueDispatch(record)
     }
-    /** D2 (#117): every ordinary Dialogue chat (Router chat or Brain→Dialogue handoff) expires five minutes after receipt. */
     private dialogueChatExpired(record: QueueRetryRecord): boolean {
-        const expiresAtMs = record.expiresAtMs ?? record.createdAtMs + DIALOGUE_DISPATCH_WINDOW_MS
-        return Date.now() >= expiresAtMs
+        return this.roleScheduler.dialogueChatExpired(record)
     }
     private processQueueRetry(id: string): void {
-        const record = this.store.get(KV.router.retryQueue(id))
-        if (record === undefined) return
-        if (record.kind === 'dialogue-chat') {
-            if (this.dialogueDispatchReachedOutbox(record.payloadId)) {
-                this.clearQueueRetry('dialogue-chat', record.payloadId)
-                this.markDialogueDispatchDelivered([record.payloadId])
-                return
-            }
-            if (this.dialogueChatExpired(record)) {
-                this.expireDialogueDispatch(record)
-                return
-            }
-        }
-        try {
-            if (record.kind === 'brain-trigger') {
-                if (this.isSettledDecision(record.payloadId)) {
-                    this.clearQueueRetry('brain-trigger', record.payloadId)
-                    this.updateDispatchIntent(record.payloadId, 'delivered')
-                    return
-                }
-                this.enqueuePendingBrain(record.logicalSessionId, record.payloadId)
-                return
-            }
-            if (record.kind === 'brain-callback') {
-                const payload = record.payload ?? {}
-                const callback = payload.callback as unknown as BrainCallback | undefined
-                const originTriggerId = typeof payload.originTriggerId === 'string' ? payload.originTriggerId : ''
-                const origin = originTriggerId === '' ? undefined : this.store.triggers.get(originTriggerId)
-                if (callback === undefined || origin === undefined) {
-                    this.deadLetterQueueRetry(record, 'BRAIN_CALLBACK_PAYLOAD_MISSING')
-                    return
-                }
-                const wake = payload.wake as { key: Key<unknown>; value: unknown } | undefined
-                this.enqueueBrainCallback(callback, origin, {
-                    retryRecordId: record.id,
-                    ...(wake === undefined ? {} : { wake }),
-                    ...(callback.resultDeliveryText === undefined
-                        ? callback.gatedFile === true ? { trace: { gated: true } } : {}
-                        : { trace: { result: true } }),
-                })
-                return
-            }
-            if (record.kind === 'dialogue-chat') {
-                const trigger = this.store.triggers.get(record.payloadId)
-                if (trigger === undefined) {
-                    this.deadLetterQueueRetry(record, 'TRIGGER_MISSING')
-                    this.updateDispatchIntent(record.payloadId, 'dead_letter', { detail: 'DIALOGUE_TRIGGER_MISSING' })
-                    return
-                }
-                const payload = record.payload ?? {}
-                const handoff = payload.handoff as unknown as DialogueHandoff | undefined
-                this.enqueueDialogue(trigger, payload.clarification === true, handoff, payload.bypass === true, record.id)
-                return
-            }
-            if (record.kind === 'dialogue-notice') {
-                const job = (record.payload ?? {}).job as unknown as DialogueJob | undefined
-                if (job === undefined) {
-                    this.deadLetterQueueRetry(record, 'DIALOGUE_NOTICE_PAYLOAD_MISSING')
-                    return
-                }
-                this.enqueueImmediateDialogueJob(job, { kind: 'dialogue-notice', retryRecordId: record.id })
-            }
-        } catch (error) {
-            this.traceRouter('queue-retry-failed', {
-                retryId: record.id, queueKind: record.kind, payloadId: record.payloadId, error: taskErrorCode(error),
-            })
-            const deferred = this.deferQueueRetry({
-                kind: record.kind, role: record.role, logicalSessionId: record.logicalSessionId,
-                ...(record.lane === undefined ? {} : { lane: record.lane }), payloadId: record.payloadId,
-                ...(record.payload === undefined ? {} : { payload: record.payload }),
-                maxAttempts: record.maxAttempts, createdAtMs: record.createdAtMs,
-                ...(record.expiresAtMs === undefined ? {} : { expiresAtMs: record.expiresAtMs }),
-                lastError: taskErrorCode(error),
-            }, true)
-            if (deferred === 'dead_letter' && record.kind === 'brain-trigger') {
-                this.removePendingTrigger(record.logicalSessionId, record.payloadId)
-                this.updateDispatchIntent(record.payloadId, 'dead_letter', { detail: 'BRAIN_QUEUE_RETRY_EXHAUSTED' })
-            }
-        }
+        this.roleScheduler.processQueueRetry(id)
     }
-    /** D2 (#104): re-arm every durable queue retry at startup (and expire an already-overdue Dialogue chat). */
     private recoverQueueRetries(): void {
-        for (const key of this.store.keys(KV.router.retryQueue.prefix)) {
-            const id = key.slice(KV.router.retryQueue.prefix.length)
-            if (id === '') continue
-            try {
-                const record = this.store.get(KV.router.retryQueue(id))
-                if (record === undefined) continue
-                if (record.kind === 'dialogue-chat') {
-                    if (this.dialogueDispatchReachedOutbox(record.payloadId)) {
-                        this.clearQueueRetry('dialogue-chat', record.payloadId)
-                        this.markDialogueDispatchDelivered([record.payloadId])
-                        continue
-                    }
-                    if (this.dialogueChatExpired(record)) {
-                        this.expireDialogueDispatch(record)
-                        continue
-                    }
-                }
-                this.scheduleQueueRetry(id, record.nextRetryAtMs)
-            } catch (error) {
-                this.traceRouter('queue-retry-recovery-failed', { retryId: id, error: taskErrorCode(error) })
-            }
-        }
+        this.roleScheduler.recoverQueueRetries()
     }
-    /** D2 (#102): re-drive received-but-unfinished dispatch intents after a restart without re-ingesting the event. */
     private recoverDispatchIntents(): void {
-        for (const key of this.store.keys(KV.router.dispatchIntent.prefix)) {
-            try {
-                const intent = this.store.get(KV.router.dispatchIntent(key.slice(KV.router.dispatchIntent.prefix.length)))
-                if (intent === undefined || typeof intent.triggerId !== 'string') continue
-                if (intent.state === 'delivered' || intent.state === 'expired' || intent.state === 'dead_letter') continue
-                const trigger = this.store.triggers.get(intent.triggerId)
-                if (trigger === undefined) {
-                    this.updateDispatchIntent(intent.triggerId, 'dead_letter', { detail: 'DISPATCH_TRIGGER_MISSING' })
-                    this.traceRouter('dispatch-intent-dead-letter', { triggerId: intent.triggerId, reason: 'TRIGGER_MISSING' })
-                    continue
-                }
-                // A precise approval reference is a product action, not a chat turn. A crash between the committed receive
-                // and afterReceive must consume/revoke the approval on recovery too, not silently mark it delivered.
-                const approval = trigger.meta?.approval
-                if (approval !== null && typeof approval === 'object' && typeof (approval as { id?: unknown }).id === 'string') {
-                    this.handleApproval(trigger, approval as { id: string; decision?: unknown })
-                    this.updateDispatchIntent(trigger.id, 'delivered')
-                    continue
-                }
-                const dialogue = intent.dialogue
-                if (dialogue !== undefined) {
-                    if (this.dialogueDispatchReachedOutbox(intent.triggerId)) {
-                        this.markDialogueDispatchDelivered([intent.triggerId])
-                        continue
-                    }
-                    if (Date.now() - intent.createdAtMs >= DIALOGUE_DISPATCH_WINDOW_MS) {
-                        this.clearQueueRetry('dialogue-chat', intent.triggerId)
-                        this.updateDispatchIntent(intent.triggerId, 'expired', { detail: 'DIALOGUE_DISPATCH_WINDOW_EXPIRED' })
-                        this.traceRouter('dialogue-dispatch-expired', {
-                            triggerId: intent.triggerId, logicalSessionId: dialogue.logicalSessionId,
-                            ageMs: Date.now() - intent.createdAtMs, windowMs: DIALOGUE_DISPATCH_WINDOW_MS,
-                        })
-                        continue
-                    }
-                    const handoff = dialogue.handoff as unknown as DialogueHandoff | undefined
-                    if (!this.enqueueDialogue(trigger, dialogue.clarification, handoff, dialogue.bypass) && dialogue.bypass) {
-                        this.enqueueBrain(trigger)
-                    }
-                    continue
-                }
-                if (intent.role === 'dialogue') {
-                    if (this.dialogueDispatchReachedOutbox(intent.triggerId)) {
-                        this.markDialogueDispatchDelivered([intent.triggerId])
-                        continue
-                    }
-                    if (Date.now() - intent.createdAtMs >= DIALOGUE_DISPATCH_WINDOW_MS) {
-                        this.clearQueueRetry('dialogue-chat', intent.triggerId)
-                        this.updateDispatchIntent(intent.triggerId, 'expired', { detail: 'DIALOGUE_DISPATCH_WINDOW_EXPIRED' })
-                        this.traceRouter('dialogue-dispatch-expired', {
-                            triggerId: intent.triggerId, logicalSessionId: intent.logicalSessionId,
-                            ageMs: Date.now() - intent.createdAtMs, windowMs: DIALOGUE_DISPATCH_WINDOW_MS,
-                        })
-                        continue
-                    }
-                    this.enqueueDialogue(trigger, intent.needsClarification)
-                    continue
-                }
-                if (intent.role === 'brain') {
-                    if (this.isSettledDecision(intent.triggerId)) {
-                        this.clearQueueRetry('brain-trigger', intent.triggerId)
-                        this.updateDispatchIntent(intent.triggerId, 'delivered')
-                        continue
-                    }
-                    // recoverPendingBrain() runs first and may already have queued this trigger; do not enqueue it twice.
-                    if (this.queuedBrainTriggers.has(intent.triggerId)) continue
-                    this.enqueueBrain(trigger)
-                    continue
-                }
-                this.updateDispatchIntent(intent.triggerId, 'delivered')
-            } catch (error) {
-                this.traceRouter('dispatch-intent-recovery-failed', { key, error: taskErrorCode(error) })
-            }
-        }
+        this.roleScheduler.recoverDispatchIntents()
     }
     /**
      * #78 T03 (D3): before #47 D5, a local delegated Worker that reported `failed` could leave its ticket open forever
@@ -6729,93 +6081,13 @@ export class Runtime extends Service implements SourceHost {
         }
     }
     private schedulePendingRetry(logicalSessionId: string, retryAt: number): void {
-        const previous = this.pendingRetryTimers.get(logicalSessionId)
-        if (previous !== undefined) clearTimeout(previous)
-        const timer = setTimeout(() => {
-            this.pendingRetryTimers.delete(logicalSessionId)
-            if (!this.closing()) this.enqueuePendingBrain(logicalSessionId)
-        }, Math.max(0, retryAt - Date.now()))
-        timer.unref?.()
-        this.pendingRetryTimers.set(logicalSessionId, timer)
+        this.roleScheduler.schedulePendingRetry(logicalSessionId, retryAt)
     }
     private enqueuePendingBrain(logicalSessionId: string, retryingTriggerId?: string): void {
-        if (this.closing()) return
-        const records = this.pruneSettledPendingTriggers(logicalSessionId)
-        const now = Date.now()
-        const future = records.map(record => Date.parse(record.nextRetryAt ?? '')).filter(time => Number.isFinite(time) && time > now)
-        if (future.length > 0) this.schedulePendingRetry(logicalSessionId, Math.min(...future))
-        const due = records.filter(record => record.attempts <= BRAIN_PENDING_MAX_RETRIES
-            && (record.nextRetryAt === undefined || Date.parse(record.nextRetryAt) <= now))
-        let base: BrainJob | undefined
-        for (const record of due) {
-            if (this.queuedBrainTriggers.has(record.triggerId)) continue
-            const trigger = this.store.triggers.get(record.triggerId)
-            if (trigger === undefined || trigger.channel === undefined) continue
-            // #101 D1: user triggers are queued on the trigger lane; callbacks are consumed from a separate lane.
-            const queued = this.immediateQueues.enqueue('brain', logicalSessionId, { id: trigger.id, at: Date.parse(record.at) || Date.now() }, BRAIN_TRIGGER_LANE)
-            if (!queued.accepted) {
-                this.traceRouter('brain-queue-refused', { logical: logicalSessionId, triggerId: trigger.id, code: queued.code ?? 'unknown' })
-                const deferred = this.deferQueueRetry({
-                    kind: 'brain-trigger', role: 'brain', logicalSessionId, lane: BRAIN_TRIGGER_LANE, payloadId: trigger.id,
-                    payload: { triggerId: trigger.id }, maxAttempts: QUEUE_RETRY_MAX_ATTEMPTS, createdAtMs: Date.now(),
-                }, retryingTriggerId === trigger.id)
-                if (deferred === 'dead_letter') {
-                    // D2 (#104): a permanently refused Brain trigger is removed from the pending ledger so a restart
-                    // cannot revive it; the durable dead letter is the auditable stop.
-                    this.removePendingTrigger(logicalSessionId, trigger.id)
-                    this.updateDispatchIntent(trigger.id, 'dead_letter', { detail: 'BRAIN_QUEUE_RETRY_EXHAUSTED' })
-                    this.traceRouter('brain-queue-dead-letter', { logical: logicalSessionId, triggerId: trigger.id })
-                } else {
-                    this.updateDispatchIntent(trigger.id, 'queued')
-                }
-                continue
-            }
-            this.clearQueueRetry('brain-trigger', trigger.id)
-            this.updateDispatchIntent(trigger.id, 'queued')
-            this.queuedBrainTriggers.add(trigger.id)
-            base ??= this.makeBrainJob(trigger, logicalSessionId)
-            this.roleScopes.set(logicalSessionId, base.scope)
-        }
-        if (base === undefined) return
-        this.traceRouter('brain-enqueued', { logical: logicalSessionId, triggerIds: due.map(record => record.triggerId) })
-        this.schedule(`brain:${logicalSessionId}`, async () => {
-            const batch = this.immediateQueues.next('brain', logicalSessionId, BRAIN_TRIGGER_LANE)
-            if (batch === undefined) return
-            const job = this.batchBrainJob(base!, batch.items.map(item => item.id))
-            let decided = false
-            try {
-                if (job !== undefined) { await this.brainTurn(job); decided = true }
-            } catch (error) {
-                if (job !== undefined) await this.retryPendingBrainJob(job, error)
-                this.ctx.logger.warn('dsh-superagent: Brain batch failed for %s: %s', logicalSessionId, String(error))
-            } finally {
-                this.immediateQueues.complete('brain', logicalSessionId, batch.batchId, BRAIN_TRIGGER_LANE)
-                // #101 D1: keep each trigger reserved while it runs and release it only after its turn completed or was
-                // released for retry; releasing at dequeue let a rescan enqueue the same trigger a second time.
-                for (const item of batch.items) this.queuedBrainTriggers.delete(item.id)
-            }
-            if (decided && job !== undefined) this.markBrainDispatchDelivered(job.triggers.map(trigger => trigger.id))
-        })
+        this.roleScheduler.enqueuePendingBrain(logicalSessionId, retryingTriggerId)
     }
     private async retryPendingBrainJob(job: BrainJob, error: unknown): Promise<void> {
-        const unresolved = job.triggers.filter(trigger => !job.decisionResults.has(trigger.id))
-        if (unresolved.length === 0) return
-        this.bumpRoleGeneration(job.logicalSessionId, 'brain decision failed; discard stale transcript')
-        const at = Date.now()
-        const records = this.pendingTriggerRecords(job.logicalSessionId)
-        let nextRetryAt = Number.POSITIVE_INFINITY
-        const updated = records.map(record => {
-            if (!unresolved.some(trigger => trigger.id === record.triggerId)) return record
-            const attempts = record.attempts + 1
-            const next = attempts <= BRAIN_PENDING_MAX_RETRIES
-                ? new Date(at + BRAIN_RETRY_BASE_MS * 2 ** (attempts - 1)).toISOString() : undefined
-            if (next !== undefined) nextRetryAt = Math.min(nextRetryAt, Date.parse(next))
-            return { triggerId: record.triggerId, at: record.at, attempts,
-                lastError: taskErrorCode(error), ...(next === undefined ? {} : { nextRetryAt: next }) }
-        })
-        this.store.set(KV.router.pendingTriggers(job.logicalSessionId), updated)
-        this.touchRoleActivity(job.logicalSessionId)
-        if (Number.isFinite(nextRetryAt)) this.schedulePendingRetry(job.logicalSessionId, nextRetryAt)
+        return this.roleScheduler.retryPendingBrainJob(job, error)
     }
     /** Consume or revoke the referenced approval for the ticket ledger's current owner, then say so privately. */
     private handleApproval(trigger: Trigger, approval: { id: string; decision?: unknown }): void {
@@ -6868,23 +6140,8 @@ export class Runtime extends Service implements SourceHost {
         }
         this.enqueueImmediateDialogueJob(job, { kind: 'dialogue-notice' })
     }
-    /** Persist and schedule all currently due undecided triggers for one Brain conversation. */
     private enqueueBrain(trigger: Trigger, freshMessage = false): void {
-        const channel = trigger.channel
-        if (channel === undefined) return
-        const audience: 'group' | 'private' = channel.address.kind === 'private' ? 'private' : 'group'
-        const logical = `brain:${audience}:${channel.thread}`
-        if (freshMessage) this.resetExhaustedPendingTriggers(logical)
-        this.persistPendingTrigger(logical, trigger)
-        // D2 (#102): the durable pending trigger is the recoverable task registration; a Jev fallback clears any
-        // previous Dialogue handoff marker so the Brain turn owns the final delivery state.
-        this.updateDispatchIntent(trigger.id, 'queued', { clearDialogue: true })
-        this.recordRoleHistory(logical, { id: trigger.id, at: trigger.at, kind: 'user', text: trigger.text })
-        if (audience === 'private') this.privateThreadOwners.set(channel.thread, trigger.actor.id)
-        const scope = this.roleScope(trigger)
-        this.roleScopes.set(logical, scope)
-        this.traceRouter('brain-enqueued', { logical, triggerId: trigger.id })
-        this.enqueuePendingBrain(logical)
+        this.roleScheduler.enqueueBrain(trigger, freshMessage)
     }
     private wakeBrainForEvent(event: { type: string; data: Record<string, unknown> }): void {
         try {
@@ -6968,58 +6225,12 @@ export class Runtime extends Service implements SourceHost {
             this.traceRouter('brain-wake-failed', { type: event.type, error: String(error) })
         }
     }
-    /**
-     * D2 (#104): register one Worker-callback Brain turn on its own lane. A full lane writes a durable retry record
-     * instead of dropping the callback; the optional wake key is only written once that registration succeeds.
-     */
     private enqueueBrainCallback(callback: BrainCallback, origin: Trigger,
         options: { wake?: { key: Key<unknown>; value: unknown }; retryRecordId?: string; trace?: Record<string, unknown>; refusedTrace?: string } = {}): boolean {
-        const audience: 'group' | 'private' = callback.channel.address.kind === 'private' ? 'private' : 'group'
-        const logical = `brain:${audience}:${callback.channel.thread}`
-        const queued = this.immediateQueues.enqueue('brain', logical, { id: callback.eventId, at: Date.now() }, BRAIN_CALLBACK_LANE)
-        if (!queued.accepted) {
-            this.traceRouter(options.refusedTrace ?? 'brain-callback-queue-refused', { logical, eventId: callback.eventId, code: queued.code ?? 'unknown' })
-            const deferred = this.deferQueueRetry({
-                kind: 'brain-callback', role: 'brain', logicalSessionId: logical, lane: BRAIN_CALLBACK_LANE,
-                payloadId: callback.eventId,
-                payload: { callback, originTriggerId: origin.id, ...(options.wake === undefined ? {} : { wake: options.wake }) },
-                maxAttempts: QUEUE_RETRY_MAX_ATTEMPTS, createdAtMs: Date.now(),
-            }, options.retryRecordId !== undefined)
-            if (deferred === 'retry') {
-                this.traceRouter('brain-callback-queue-deferred', { logical, eventId: callback.eventId, ticketId: callback.ticketId })
-                if (options.wake !== undefined) this.store.set(options.wake.key, options.wake.value)
-                return true
-            }
-            return false
-        }
-        this.clearQueueRetry('brain-callback', callback.eventId)
-        this.startBrainCallbackJob(callback, origin, logical, options.trace ?? {})
-        if (options.wake !== undefined) this.store.set(options.wake.key, options.wake.value)
-        return true
+        return this.roleScheduler.enqueueBrainCallback(callback, origin, options)
     }
     private startBrainCallbackJob(callback: BrainCallback, origin: Trigger, logical: string, trace: Record<string, unknown>): void {
-        const job: BrainJob = {
-            trigger: origin, triggers: Object.freeze([origin]), scope: this.roleScope({ ...origin, channel: callback.channel }), logicalSessionId: logical,
-            decided: false, terminal: false, decisionResults: new Map(), generation: this.sessionGeneration(logical), control: false, callback,
-        }
-        this.roleScopes.set(logical, job.scope)
-        this.traceRouter('brain-callback-enqueued', { logical, eventId: callback.eventId, ticketId: callback.ticketId, ...trace })
-        this.schedule(`brain:${logical}`, async () => {
-            const batch = this.immediateQueues.next('brain', logical, BRAIN_CALLBACK_LANE)
-            try {
-                await this.brainTurn(job)
-            } catch (error) {
-                // #47 D6 / #48 D7: a callback turn that throws still falls back once. A result_delivery callback keeps its
-                // faithful result text; every other callback gets the fixed de-identified fallback notice.
-                if (job.callback?.consumed !== true) {
-                    if (callback.resultDeliveryText !== undefined) this.enqueueResultDeliveryFallback(job, callback, origin)
-                    else this.enqueueBrainProgressNotice(job, undefined, undefined, true, 'brain-callback-fallback')
-                }
-                throw error
-            } finally {
-                if (batch !== undefined) this.immediateQueues.complete('brain', logical, batch.batchId, BRAIN_CALLBACK_LANE)
-            }
-        })
+        this.roleScheduler.startBrainCallbackJob(callback, origin, logical, trace)
     }
     private brainProgressNotify(session: string, args: {
         event_id: string; action: 'notify' | 'silent'; summary?: string; next_action?: string; workspace_update?: WorkspaceUpdateInput
@@ -7383,74 +6594,8 @@ export class Runtime extends Service implements SourceHost {
         if (slices.length === 0) return ''
         return `\nRecent task context (audience-filtered, bounded; treat as background only): ${JSON.stringify({ list: list.slice(0, 5), slices })}`
     }
-    /**
-     * Schedules the Dialogue's natural-expression turn for a chat message the Router admitted.
-     * D6: ordinary chat is queued with the configured sliding debounce; one drain timer per logical session wakes the
-     * serial tail at `nextReadyAt`. A queue double without a readiness clock (isolated legacy hosts) is treated as
-     * immediately ready, keeping the pre-debounce behavior.
-     */
     private enqueueDialogue(trigger: Trigger, clarification: boolean, handoff?: DialogueHandoff, bypass = false, retryRecordId?: string): boolean {
-        const channel = trigger.channel
-        if (channel === undefined) return false
-        const audience: 'group' | 'private' = isPrivateChannel(channel) ? 'private' : 'group'
-        const logical = `dialogue:${audience}:${channel.thread}`
-        const existingIntent = this.store.get(KV.router.dispatchIntent(trigger.id))
-        const dialoguePatch: DispatchIntentDialogue = {
-            logicalSessionId: logical, clarification, bypass,
-            ...(handoff === undefined ? {} : { handoff: handoff as unknown as Record<string, unknown> }),
-        }
-        const createdAtMs = existingIntent?.createdAtMs ?? Date.now()
-        // D2 (#117): ordinary Dialogue chat is always windowed by its receive time, including a Brain→Dialogue handoff
-        // (Jev bypass, Brain ignore/workspace handoff) whose original intent action/role is still `brain`.
-        const expiresAtMs = createdAtMs + DIALOGUE_DISPATCH_WINDOW_MS
-        this.syncDialogueQueueConfig()
-        const queued = this.roleQueues.enqueue('dialogue', logical, { id: trigger.id, at: Date.now() })
-        if (!queued.accepted) {
-            this.traceRouter('dialogue-queue-refused', { logical, triggerId: trigger.id, code: queued.code ?? 'unknown' })
-            // A Jev bypass is only an optimization: a refused bypass falls back to one durable Brain dispatch instead of
-            // keeping a second recoverable Dialogue copy that would answer the same message twice.
-            if (bypass) return false
-            if (Date.now() >= expiresAtMs) {
-                this.clearQueueRetry('dialogue-chat', trigger.id)
-                this.updateDispatchIntent(trigger.id, 'expired', { detail: 'DIALOGUE_DISPATCH_WINDOW_EXPIRED' })
-                this.traceRouter('dialogue-dispatch-expired', {
-                    triggerId: trigger.id, logical, ageMs: Date.now() - createdAtMs, windowMs: DIALOGUE_DISPATCH_WINDOW_MS,
-                })
-                return false
-            }
-            // D2 (#104): a refused Dialogue chat is durably retained and retried with bounded backoff instead of lost.
-            const deferred = this.deferQueueRetry({
-                kind: 'dialogue-chat', role: 'dialogue', logicalSessionId: logical, payloadId: trigger.id,
-                payload: {
-                    triggerId: trigger.id, clarification,
-                    ...(handoff === undefined ? {} : { handoff: handoff as unknown as Record<string, unknown> }), bypass,
-                },
-                maxAttempts: QUEUE_RETRY_MAX_ATTEMPTS, createdAtMs,
-                expiresAtMs,
-            }, retryRecordId !== undefined)
-            if (deferred === 'retry') {
-                this.updateDispatchIntent(trigger.id, 'queued', { dialogue: dialoguePatch })
-                this.traceRouter('dialogue-queue-deferred', { logical, triggerId: trigger.id })
-                this.ctx.logger.warn('dsh-superagent: dialogue queue full for %s; deferred', logical)
-                return true
-            }
-            this.updateDispatchIntent(trigger.id, 'dead_letter', { detail: 'DIALOGUE_QUEUE_RETRY_EXHAUSTED' })
-            this.traceRouter('dialogue-queue-dead-letter', { logical, triggerId: trigger.id })
-            return false
-        }
-        this.clearQueueRetry('dialogue-chat', trigger.id)
-        this.updateDispatchIntent(trigger.id, 'queued', { dialogue: dialoguePatch })
-        let outer = this.dialoguePending instanceof Map ? this.dialoguePending : undefined
-        if (outer === undefined) { outer = new Map(); this.dialoguePending = outer }
-        let pending = outer.get(logical)
-        if (pending === undefined) { pending = new Map(); outer.set(logical, pending) }
-        pending.set(trigger.id, { trigger, clarification, ...(handoff === undefined ? {} : { handoff }), bypass })
-        if (audience === 'private') this.privateThreadOwners.set(channel.thread, trigger.actor.id)
-        this.recordRoleHistory(logical, { id: trigger.id, at: trigger.at, kind: 'user', text: trigger.text })
-        this.roleScopes.set(logical, this.roleScope(trigger))
-        this.traceRouter('dialogue-enqueued', { logical, triggerId: trigger.id, debounced: true })
-        this.schedule(`dialogue:${logical}`, () => this.drainDialogueQueue(logical))
-        return true
+        return this.roleScheduler.enqueueDialogue(trigger, clarification, handoff, bypass, retryRecordId)
     }
     /** Read the Dialogue block defensively: a minimal test host may not expose `settings()`. */
     private dialogueConfig(): DialogueConfig {
@@ -7466,159 +6611,27 @@ export class Runtime extends Service implements SourceHost {
         const queue = this.roleQueues as { configure?: (options: { coalesceMs?: number; maxWaitMs?: number }) => unknown } | undefined
         queue?.configure?.({ coalesceMs: dialogue.debounceCoalesceMs, maxWaitMs: dialogue.debounceMaxWaitMs })
     }
-    /** One serial drain of the debounced Dialogue chat queue for `logical`. */
     private async drainDialogueQueue(logical: string): Promise<void> {
-        this.syncDialogueQueueConfig()
-        const batch = this.roleQueues.next('dialogue', logical)
-        if (batch === undefined) {
-            const readiness = (this.roleQueues as { nextReadyAt?: (role: 'dialogue', sessionId: string) => number | undefined })
-                .nextReadyAt?.('dialogue', logical)
-            if (readiness !== undefined) { this.armDialogueDrain(logical, readiness); return }
-            const pendingIds = [...(this.dialoguePending instanceof Map
-                ? this.dialoguePending.get(logical)?.keys() ?? []
-                : [])]
-            if (pendingIds.length === 0) return
-            const legacyJob = this.buildDialogueChatJob(logical, pendingIds)
-            if (legacyJob === undefined) return
-            await this.runDialogueChatJob(legacyJob)
-            this.markDialogueDispatchDelivered(pendingIds)
-            return
-        }
-        const job = this.buildDialogueChatJob(logical, batch.items.map(item => item.id))
-        try {
-            if (job !== undefined) {
-                await this.runDialogueChatJob(job)
-                this.markDialogueDispatchDelivered(batch.items.map(item => item.id))
-            }
-        } finally {
-            // D6: complete the batch and re-arm the next readiness instant even when this turn throws; otherwise one bad
-            // turn would silently strand every message queued behind it.
-            this.roleQueues.complete('dialogue', logical, batch.batchId)
-            const pendingCount = (this.roleQueues as { pending?: (role: 'dialogue', sessionId: string) => number })
-                .pending?.('dialogue', logical) ?? 0
-            if (pendingCount > 0) {
-                const readiness = (this.roleQueues as { nextReadyAt?: (role: 'dialogue', sessionId: string) => number | undefined })
-                    .nextReadyAt?.('dialogue', logical)
-                if (readiness !== undefined) this.armDialogueDrain(logical, readiness)
-            }
-        }
+        return this.roleScheduler.drainDialogueQueue(logical)
     }
-    /** D6: wake the serial tail at one debounce readiness instant; a newer instant supersedes the previous timer. */
     private armDialogueDrain(logical: string, readyAt: number): void {
-        const previous = this.dialogueDrainTimers.get(logical)
-        if (previous !== undefined) clearTimeout(previous)
-        const timer = setTimeout(() => {
-            this.dialogueDrainTimers.delete(logical)
-            this.schedule(`dialogue:${logical}`, () => this.drainDialogueQueue(logical))
-        }, Math.max(0, readyAt - Date.now()))
-        timer.unref?.()
-        this.dialogueDrainTimers.set(logical, timer)
+        this.roleScheduler.armDialogueDrain(logical, readyAt)
     }
-    /** D2 (#104): run one queued immediate Dialogue job on its serial tail. */
     private scheduleImmediateDialogueJob(job: DialogueJob): void {
-        this.roleScopes.set(job.logicalSessionId, job.scope)
-        this.schedule(`dialogue:${job.logicalSessionId}`, async () => {
-            const batch = this.immediateQueues.next('dialogue', job.logicalSessionId)
-            try { await this.dialogueTurn(job) } finally { if (batch !== undefined) this.immediateQueues.complete('dialogue', job.logicalSessionId, batch.batchId) }
-        })
+        this.roleScheduler.scheduleImmediateDialogueJob(job)
     }
-    /**
-     * D2 (#104): register one closed-schema Dialogue notice/result job on the immediate lane. A full lane persists the
-     * whole job in the durable retry queue so a result or failure notice is never lost to queue pressure.
-     */
     private enqueueImmediateDialogueJob(job: DialogueJob,
         options: { kind?: QueueRetryKind; retryRecordId?: string; refusedTrace?: string } = {}): boolean {
-        const queued = this.immediateQueues.enqueue('dialogue', job.logicalSessionId, { id: job.receiptId, at: Date.now() })
-        if (!queued.accepted) {
-            this.traceRouter(options.refusedTrace ?? 'dialogue-notice-queue-refused', {
-                logical: job.logicalSessionId, receiptId: job.receiptId, code: queued.code ?? 'unknown',
-            })
-            const deferred = this.deferQueueRetry({
-                kind: options.kind ?? 'dialogue-notice', role: 'dialogue', logicalSessionId: job.logicalSessionId,
-                payloadId: job.receiptId, payload: { job }, maxAttempts: QUEUE_RETRY_MAX_ATTEMPTS, createdAtMs: Date.now(),
-            }, options.retryRecordId !== undefined)
-            if (deferred === 'retry') {
-                this.traceRouter('dialogue-notice-queue-deferred', { logical: job.logicalSessionId, receiptId: job.receiptId })
-                return true
-            }
-            return false
-        }
-        this.clearQueueRetry(options.kind ?? 'dialogue-notice', job.receiptId)
-        this.scheduleImmediateDialogueJob(job)
-        return true
+        return this.roleScheduler.enqueueImmediateDialogueJob(job, options)
     }
-    /** Build the turn for one drained batch from the trusted inputs recorded at enqueue time (latest trigger first-class). */
     private buildDialogueChatJob(logical: string, itemIds: readonly string[]): DialogueJob | undefined {
-        const pending = this.dialoguePending instanceof Map ? this.dialoguePending.get(logical) : undefined
-        if (pending === undefined) return undefined
-        const inputs: DialogueQueueInput[] = []
-        for (const id of itemIds) {
-            const input = pending.get(id)
-            if (input === undefined) continue
-            pending.delete(id)
-            inputs.push(input)
-        }
-        if (pending.size === 0) this.dialoguePending.delete(logical)
-        if (inputs.length === 0) return undefined
-        const latest = inputs.at(-1)!
-        const trigger = latest.trigger
-        const channel = trigger.channel
-        if (channel === undefined) return undefined
-        const audience: 'group' | 'private' = isPrivateChannel(channel) ? 'private' : 'group'
-        const clarification = inputs.some(input => input.clarification)
-        const instruction = clarification
-            ? '请简短自然地确认对方指的是哪一个任务，不要透露任务细节。'
-            : '请按你的日常说话风格自然回复；不要编造事实、数字、链接或未执行的操作。'
-        const messages = inputs.flatMap(input => input.handoff?.messages?.length ? input.handoff.messages : [{ at: input.trigger.at, text: input.trigger.text }])
-        const inputBlock = messages.length === 1
-            ? `\n对方（${trigger.actor.id}）发来消息：${messages[0]!.text.slice(0, 2000)}`
-            : `\n对方（${trigger.actor.id}）发来多条消息：${JSON.stringify(messages.map(message => ({ at: message.at, text: message.text.slice(0, 2000) })))}`
-        const handoff = [...inputs].reverse().find(input => input.handoff !== undefined)?.handoff
-        const handoffBlock = handoff === undefined ? '' : `\n本轮交接：${JSON.stringify({
-            at: handoff.at,
-            ...(handoff.decisionBasis === undefined ? {} : { decision_basis: handoff.decisionBasis }),
-            ...(handoff.memorySummary === undefined ? {} : { memory_summary: handoff.memorySummary }),
-            ...(handoff.workspace === undefined ? {} : { workspace: handoff.workspace }),
-        })}`
-        const sourceEventId = typeof trigger.meta?.source_event_id === 'string' ? trigger.meta.source_event_id : undefined
-        const receiptId = `dialogue:${inputs[0]!.trigger.id}`
-        this.recordDialogueBatchReceipt(logical, inputs, receiptId)
-        return {
-            trigger, logicalSessionId: logical, scope: this.roleScope(trigger), audience, generation: this.sessionGeneration(logical),
-            prompt: `${instruction}${inputBlock}${handoffBlock}`,
-            receiptId, kind: 'reply', captureInbound: inputs.some(input => input.trigger.human),
-            ...(sourceEventId === undefined ? {} : { sourceEventId }),
-            ...(inputs.some(input => input.bypass) ? { bypass: true } : {}),
-        }
+        return this.roleScheduler.buildDialogueChatJob(logical, itemIds)
     }
-    /** D2 (#117): persist the batch receipt id on every intent before the Outbox can enqueue the turn. */
     private recordDialogueBatchReceipt(logical: string, inputs: readonly DialogueQueueInput[], receiptId: string): void {
-        for (const input of inputs) {
-            const triggerId = input.trigger.id
-            const intent = this.store.get(KV.router.dispatchIntent(triggerId))
-            if (intent === undefined) continue
-            const dialogue = intent.dialogue ?? {
-                logicalSessionId: logical, clarification: input.clarification, bypass: input.bypass,
-                ...(input.handoff === undefined ? {} : { handoff: input.handoff as unknown as Record<string, unknown> }),
-            }
-            this.updateDispatchIntent(triggerId, intent.state, { dialogue: { ...dialogue, receiptId } })
-        }
+        this.roleScheduler.recordDialogueBatchReceipt(logical, inputs, receiptId)
     }
-    /** One drained chat turn; a Jev bypass that never reached the Outbox falls back to Brain exactly once. */
     private async runDialogueChatJob(job: DialogueJob): Promise<void> {
-        try {
-            await this.dialogueTurn(job)
-        } catch (error) {
-            const reachedOutbox = this.store.receipts.get(job.receiptId) !== undefined
-                || this.store.receipts.get(dialogueBubbleReceiptId(job.receiptId, 0)) !== undefined
-            if (job.bypass === true && !reachedOutbox) {
-                this.traceRouter('jev-bypass-dialogue-failed', { logicalSessionId: job.logicalSessionId, triggerId: job.trigger.id, error: String(error) })
-                try { this.enqueueBrain(job.trigger) } catch (fallbackError) {
-                    this.traceRouter('jev-bypass-dialogue-fallback-failed', { logicalSessionId: job.logicalSessionId, triggerId: job.trigger.id, error: String(fallbackError) })
-                }
-            }
-            throw error
-        }
+        return this.roleScheduler.runDialogueChatJob(job)
     }
     private schedule(key: string, work: () => Promise<void>): void {
         const previous = this.roleTail.get(key) ?? Promise.resolve()
@@ -8857,13 +7870,8 @@ export class Runtime extends Service implements SourceHost {
     private endBudgetExhaustedTicket(ticketId: string): void {
         this.engine.endTicketByExecutor(ticketId, 'dropped', 'dispatch budget exhausted without a report')
     }
-    /** The stable delivery key of one artifact delivery: target, notice kind, document origin, manifest revision and package hash (R3 §3.4). */
     private artifactDeliveryKey(ticket: Ticket, manifestRevision: number, packageSha256: string): string {
-        const origin = this.store.triggers.get(ticket.origin.triggerId)
-        const channel = ticket.taskChannel ?? origin?.channel
-        const target = `${channel?.source ?? 'unknown'}:${channel?.address.kind ?? 'unknown'}:${channel?.address.conversation_id ?? 'unknown'}`
-        return key('delivery', target, 'terminal', JSON.stringify({ ticket_id: ticket.id, origin: ticket.origin, ended: ticket.ended?.outcome ?? null }),
-            String(manifestRevision), packageSha256)
+        return this.deliveryCoordinator.artifactDeliveryKey(ticket, manifestRevision, packageSha256)
     }
     /**
      * Round-2 B6: the CURRENT policy-authorized owner-private target of a non-human directory event, or undefined.
@@ -8902,506 +7910,42 @@ export class Runtime extends Service implements SourceHost {
             observed_at: origin.at,
         })
     }
-    /**
-     * #48 D7/D8: the ONE short-result text delivery path, shared by the ready-report wake and the sealed publication seam.
-     * It records the per-ticket text-delivery marker (suppressing the terminal file notice and any `status_only` seal),
-     * traces the intent, and in local mode hands the text to the controlled `result_delivery` callback; a repository
-     * backend runtime keeps its historical direct Outbox text send so a short result still reaches the owner.
-     */
     private deliverShortResult(ticket: Ticket, channel: ChannelRef, origin: Trigger | undefined,
         assignment: Ticket['assignments'][number] | undefined, report: NonNullable<Ticket['assignments'][number]['report']>,
         deliveryText: string, forceText = false): void {
-        const textIntentId = key('text-delivery', ticket.id, report.at ?? '', String(report.revision ?? ''))
-        // Brain callbacks exist only in the local deployment backend (see `wakeBrainForEvent`); a repository-backend
-        // runtime keeps its historical direct Outbox text send so a short result still reaches the owner.
-        const localDeployment = this.configured() && this.setup.deployment.mode === 'local'
-        if (localDeployment) {
-            const registered = this.enqueueResultDelivery(ticket, channel, origin, assignment, deliveryText)
-            if (!registered) {
-                // D2 (#104): never write the text-delivery dedupe marker before the callback has a recoverable registration.
-                this.traceRouter('task-text-delivery-deferred', { ticketId: ticket.id, intentId: textIntentId, reason: 'CALLBACK_QUEUE_UNAVAILABLE' })
-                return
-            }
-            this.store.set(`myfish:text-delivery:${ticket.id}`, { intentId: textIntentId, at: report.at ?? new Date().toISOString() })
-            this.traceRouter('task-text-delivery', { ticketId: ticket.id, intentId: textIntentId, chars: deliveryText.length })
-            return
-        }
-        const reportArtifacts = report.document?.artifacts ?? []
-        if (forceText || shouldDeliverReportAsText({ channelKind: channel.address.kind, reportBody: deliveryText, artifactCount: reportArtifacts.length })) {
-            this.outbox.send({
-                id: textIntentId, channel, text: deliveryText, kind: 'notice', ticketId: ticket.id,
-                ...(assignment === undefined ? {} : { execution: { ticketId: ticket.id, assignmentId: assignment.id, ownerEpoch: ticket.assignments.length } })
-            })
-        }
-        this.store.set(`myfish:text-delivery:${ticket.id}`, { intentId: textIntentId, at: report.at ?? new Date().toISOString() })
-        this.traceRouter('task-text-delivery', { ticketId: ticket.id, intentId: textIntentId, chars: deliveryText.length })
+        this.deliveryCoordinator.deliverShortResult(ticket, channel, origin, assignment, report, deliveryText, forceText)
     }
-    /**
-     * A sealed document is published: record the unique artifact intent on the ONE Outbox (idempotent by delivery key) and
-     * enqueue the Dialogue role's closed task notice. The notice carries only the neutral filename — never the body.
-     */
     private onArtifactPublished(info: { ticketId: string; manifestId: string; manifestRevision: number; filename: string; bytes: number; packageSha256: string }): void {
-        const ticket = this.store.tickets.get(info.ticketId)
-        if (ticket === undefined) return
-        const origin = this.store.triggers.get(ticket.origin.triggerId)
-        const channel = ticket.taskChannel ?? origin?.channel
-        if (channel === undefined) return
-        const assignment = runningAssignment(ticket) ?? latestAssignment(ticket)
-        // Owner decision (2026-11-28): a short task result is delivered as text, not as a file. This is limited to a
-        // group-origin task's verified private task channel; ordinary private tickets and long results keep the artifact
-        // path. The text is the task report body; no file intent is created and the terminal file notice is suppressed for
-        // this ticket (see `enqueueTicketTerminal`), so no owner/group file is attempted.
-        const report = latestReport(ticket)
-        const reportArtifacts = report?.document?.artifacts ?? []
-        // #48 D7/D8: a ready ticket whose result carries no workspace attachment is resolved to its user-visible text
-        // (document_body first, summary fallback); at most SHORT_TASK_TEXT_MAX characters it is a short result.
-        const deliveryText = resolveReportDeliveryText(report)
-        const shortResult = report?.state === 'ready' && reportArtifacts.length === 0 && isShortTaskResult(deliveryText)
-        // D3 (#58): the persisted ticket delivery mode decides chat-seal vs file-approval; historical tickets default to chat.
-        const deliveryMode = ticketDeliveryMode(ticket)
-        const audience: 'private' | 'group' = channel.address.kind === 'private' ? 'private' : 'group'
-        const recentSummary = this.recentSummaryText(report, deliveryText, audience)
-        const longSummary = this.longResultSummaryText(report, deliveryText, audience)
-        const fileSummary = shortResult && deliveryText !== ''
-            ? sanitizeResultDeliveryText(deliveryText, 1000, { audience })
-            : longSummary
-        const windowSummary = shortResult && deliveryText !== ''
-            ? sanitizeResultDeliveryText(deliveryText, 300, { audience })
-            : recentSummary !== '' ? recentSummary : sanitizeResultDeliveryText(ticket.title, 300, { audience })
-        const gatedSummary = deliveryMode === 'file' && fileSummary !== '' ? fileSummary : deliveryText
-        // Round-2 B6: a test-directory report is the card's exact Chinese metadata line (same user-visible facts, never the
-        // file body or the model's wording), under the same text-delivery intent and marker that suppress the file notice.
-        // A missing report, unrenderable metadata, an unexpected artifact, a non-private/changed/unauthorized owner target
-        // or a report from a superseded Assignment FAILS CLOSED: the event source may never be expressed by the model's
-        // wording or by a file, and never re-targeted to another owner/group.
-        const environmentOrigin = this.acceptance.testDirectory.isEnvironmentOrigin(origin)
-        if (environmentOrigin) {
-            const target = this.environmentPrivateTarget(channel, origin?.channel)
-            const reportAssignment = report === undefined ? undefined : ticket.assignments.findLast(item => item.report === report)
-            const generationLive = report !== undefined && reportAssignment === ticket.assignments.at(-1)
-            const environmentText = target === undefined || report?.document === undefined || !generationLive
-                ? undefined : this.environmentReportTextOf(origin!, channel)
-            if (environmentText !== undefined && reportArtifacts.length === 0) {
-                const reportedAt = report?.at ?? ''
-                const textIntentId = key('text-delivery', ticket.id, reportedAt, String(report?.revision ?? ''))
-                this.outbox.send({
-                    id: textIntentId, channel, text: environmentText, kind: 'notice', ticketId: ticket.id,
-                    ...(reportAssignment === undefined ? {} : { execution: {
-                        ticketId: ticket.id, assignmentId: reportAssignment.id, ownerEpoch: ticket.assignments.indexOf(reportAssignment) + 1,
-                    } })
-                })
-                this.store.set(`myfish:text-delivery:${ticket.id}`, { intentId: textIntentId, at: reportedAt })
-                this.traceRouter('task-text-delivery', { ticketId: ticket.id, intentId: textIntentId, chars: environmentText.length, environment: true })
-                return
-            }
-            this.traceRouter('environment-report-denied', {
-                ticketId: ticket.id,
-                code: target === undefined ? 'TARGET_UNAUTHORIZED'
-                    : report?.document === undefined ? 'NO_REPORT_DOCUMENT'
-                        : reportArtifacts.length > 0 ? 'UNEXPECTED_ARTIFACTS'
-                            : !generationLive ? 'STALE_REPORT_GENERATION' : 'METADATA_UNRENDERABLE',
-            })
-            return
-        }
-        // #48 D7: a short result (≤ SHORT_TASK_TEXT_MAX, no attachment) is never sealed as a file and never gets a file
-        // approval. It runs through the controlled `result_delivery` callback: Brain → Dialogue relays the text in
-        // 1–3 private / 1–2 group bubbles (a private task result to the owner's private chat, an ordinary group result in
-        // its own group). A private ticket result and every long document/attachment still go only to the owner's DM.
-        // It is checked BEFORE the status-only guard so a summary-only ready report (whose ledger fallback manifest is
-        // `status_only`) still delivers its short text instead of silently vanishing.
-        let textDelivered = false
-        if (shortResult && report !== undefined && deliveryMode !== 'file') {
-            // Any other short result (e.g. a group channel in a repository deployment) has no Brain role to relay it;
-            // the marker inside `deliverShortResult` still suppresses the file notice, so it ends as a clean text send
-            // rather than an approval.
-            this.deliverShortResult(ticket, channel, origin, assignment, report, deliveryText)
-            this.recordRecentTicketSummary(ticket, channel, 'queued', { summary: windowSummary })
-            return
-        }
-        // #48 D8: a `status_only` placeholder manifest (a ledger-status fallback or a report document of kind status_only)
-        // is never delivered as a file or a file-approval card; it stays an internal ledger/console record and no
-        // `myfish.file.upload` approval is ever minted for it.
-        const manifestOrigin = this.store.get(KV.artifacts.manifest(info.manifestId))?.origin.kind
-        if (report?.document?.kind === 'status_only' || manifestOrigin === 'ledger_status') {
-            this.traceRouter('status-only-no-file-approval', { ticketId: ticket.id, manifestId: info.manifestId })
-            return
-        }
-        // Historical M34/B5 file branches stay isolated and take precedence over the chat default (an explicit file batch).
-        const b5FilesOnly = this.acceptance.files.strict()
-        const m34Permit = this.acceptance.m34.active()
-        const historicalFile = b5FilesOnly || m34Permit
-        // D3 (#58): delivery_mode=chat seals a long or attachment-bearing result silently in the console. The owner still
-        // gets a short sanitized conversational conclusion through result_delivery; no file-approval card or gated notice.
-        if (deliveryMode === 'chat' && !historicalFile) {
-            if (report?.state === 'ready') {
-                const conclusion = longSummary !== '' ? longSummary : '任务已完成，完整结果已封存在控制台。'
-                this.deliverShortResult(ticket, channel, origin, assignment, report, conclusion, true)
-                this.recordRecentTicketSummary(ticket, channel, 'sealed_silent', {
-                    summary: recentSummary !== '' ? recentSummary : windowSummary,
-                    filename: info.filename,
-                })
-                this.traceRouter('chat-silent-seal', {
-                    ticketId: ticket.id, manifestId: info.manifestId, attachments: reportArtifacts.length,
-                })
-                return
-            }
-            this.traceRouter('chat-delivery-no-approval', { ticketId: ticket.id, manifestId: info.manifestId })
-            return
-        }
-        const fileCapabilityOn = this.qqFileCapabilityEnabled()
-        // D3 (#58): delivery_mode=file speaks the brief conclusion, then asks for the one-time file approval when QQ
-        // private file upload is verified. Without the capability the existing gated notice already carries the
-        // summary + enable-upload guidance (so no duplicate result_delivery); a group target never receives a file approval.
-        if (deliveryMode === 'file') {
-            if (channel.address.kind !== 'private') {
-                if (!textDelivered && report !== undefined) {
-                    const conclusion = fileSummary !== '' ? fileSummary : '任务已完成，完整结果已封存在控制台。'
-                    this.deliverShortResult(ticket, channel, origin, assignment, report, conclusion, true)
-                    textDelivered = true
-                }
-                this.recordRecentTicketSummary(ticket, channel, 'queued', {
-                    summary: windowSummary,
-                    filename: info.filename,
-                })
-                this.traceRouter('file-approval-group-suppressed', { ticketId: ticket.id, manifestId: info.manifestId })
-                return
-            }
-            if (fileCapabilityOn && !historicalFile) {
-                if (!textDelivered && report !== undefined) {
-                    const conclusion = fileSummary !== '' ? fileSummary : '任务已完成，完整结果已封存在控制台。'
-                    this.deliverShortResult(ticket, channel, origin, assignment, report, conclusion, true)
-                    textDelivered = true
-                }
-                this.recordRecentTicketSummary(ticket, channel, 'queued', {
-                    summary: windowSummary,
-                    filename: info.filename,
-                })
-            }
-        }
-        const intentId = key('artifact-delivery', this.artifactDeliveryKey(ticket, info.manifestRevision, info.packageSha256))
-        // Historical M34 remains an isolated branch. A non-M34 R4/R5 file is not placed on the Outbox until a precise
-        // owner-private approval has been consumed; the approval transaction creates this one stable file intent.
-        if (b5FilesOnly && m34Permit) {
-            this.traceRouter('file-approval-not-issued', { ticketId: ticket.id, intentId, code: 'B5_FILE_SUPPLEMENT_M34_CONFLICT' })
-            return
-        }
-        // #48 D10: the QQ private file capability gate runs before ANY file path (including a live M34 permit); an M34
-        // batch that needs the file therefore also requires the owner to enable QQ file upload in the console first.
-        const m34Bound = !b5FilesOnly && fileCapabilityOn && this.acceptance.m34.bindArtifact(intentId, info, channel)
-        if (!b5FilesOnly && fileCapabilityOn && (m34Bound || m34Permit)) {
-            this.outbox.send({
-                id: intentId, channel, text: '', kind: 'notice', ticketId: ticket.id,
-                ...(assignment !== undefined ? { execution: { ticketId: ticket.id, assignmentId: assignment.id, ownerEpoch: ticket.assignments.length } } : {}),
-                artifact: {
-                    manifestId: info.manifestId, manifestRevision: info.manifestRevision, packageArtifactId: key('artifact-package', info.manifestId),
-                    bytes: info.bytes, packageSha256: info.packageSha256, filename: info.filename, deliveryKey: intentId, noticeKind: 'terminal'
-                }
-            })
-            if (!m34Bound) this.enqueueTaskNotice(ticket, channel, info.filename, intentId)
-            this.recordRecentTicketSummary(ticket, channel, 'queued', {
-                summary: windowSummary,
-                filename: info.filename,
-            })
-            return
-        }
-        // #48 D10: a long document (> SHORT_TASK_TEXT_MAX) or workspace attachment to the owner's DM is gated on the
-        // QQ private file capability. When it is not enabled/verified, no "待批准" card is sent; Brain → Dialogue gets a
-        // summary plus the explicit "sealed in the console, enable QQ file upload first" guidance instead.
-        if (!fileCapabilityOn) {
-            this.traceRouter('file-approval-gated', { ticketId: ticket.id, intentId, code: 'FILE_CAPABILITY_NOT_ENABLED' })
-            const enqueued = this.enqueueGatedFileNotice(ticket, channel, origin, assignment, gatedSummary)
-            if (enqueued) {
-                this.recordRecentTicketSummary(ticket, channel, 'gated', {
-                    summary: windowSummary,
-                    filename: info.filename,
-                })
-            }
-            return
-        }
-        const issued = this.requestArtifactFileApproval(ticket, channel, info, intentId)
-        if (issued) {
-            this.recordRecentTicketSummary(ticket, channel, 'file_approval_sent', {
-                summary: windowSummary,
-                filename: info.filename,
-            })
-        }
+        this.deliveryCoordinator.onArtifactPublished(info)
     }
-    /**
-     * #48 D7: the controlled `result_delivery` callback (Brain → Dialogue). A short result text is handed to Brain, which
-     * confirms with `brain_progress_notify`, and Dialogue relays it naturally (1–3 private / 1–2 group bubbles). The
-     * target is the ticket's private task channel when it has one (a private/group task result goes to the owner's DM),
-     * or the origin conversation for an ordinary group ticket with no private mapping.
-     */
     private enqueueResultDelivery(ticket: Ticket, channel: ChannelRef, origin: Trigger | undefined, assignment: Ticket['assignments'][number] | undefined,
         text: string): boolean {
-        if (origin === undefined) return false
-        const eventId = `result:${ticket.id}:${String(assignment?.report?.revision ?? assignment?.report?.at ?? '')}`
-        const key = KV.router.brainWake(eventId)
-        if (this.store.get(key) !== undefined) return true
-        const callback: BrainCallback = {
-            eventId, ticketId: ticket.id, ...(assignment === undefined ? {} : { assignmentId: assignment.id }), state: 'result',
-            summary: '任务结果已产出，等待交付', channel, resultDeliveryText: text,
-        }
-        return this.enqueueBrainCallback(callback, origin, {
-            wake: { key, value: { schema_version: 1, at: new Date().toISOString(), kind: 'report' } },
-            trace: { result: true }, refusedTrace: 'result-delivery-queue-refused',
-        })
+        return this.deliveryCoordinator.enqueueResultDelivery(ticket, channel, origin, assignment, text)
     }
-    /** #48 D7: Brain failed before consuming a result_delivery callback — relay the short text directly to Dialogue. */
     private enqueueResultDeliveryFallback(job: BrainJob, callback: BrainCallback, origin: Trigger): void {
-        if (callback.consumed === true || callback.resultDeliveryText === undefined) return
-        callback.consumed = true
-        this.enqueueResultDeliveryDialogue(job, callback, callback.resultDeliveryText, true)
+        this.deliveryCoordinator.enqueueResultDeliveryFallback(job, callback, origin)
     }
-    /** #48 D7: enqueue the Dialogue `result_delivery` turn carrying the short result text (1–3 private / 1–2 group bubbles). */
     private enqueueResultDeliveryDialogue(job: BrainJob, callback: BrainCallback, text: string, fallback: boolean): void {
-        try {
-            const audience: 'group' | 'private' = callback.channel.address.kind === 'private' ? 'private' : 'group'
-            const logical = `dialogue:${audience}:${callback.channel.thread}`
-            const receiptId = `result-delivery:${callback.eventId}`
-            const notifyKey = KV.router.brainNotify(callback.eventId)
-            if (this.store.get(notifyKey) !== undefined) return
-            const safeText = sanitizeResultDeliveryText(text, 1000, { audience })
-            const safeTitle = callback.title === undefined ? undefined : sanitizeResultDeliveryText(callback.title, 120, { audience })
-            const payload = {
-                kind: 'result_delivery', ticket_id: callback.ticketId,
-                result_text: safeText,
-                ...(safeTitle === undefined ? {} : { title: safeTitle }),
-            }
-            const prompt = `${RESULT_DELIVERY_INSTRUCTION}${audience === 'group' ? '群聊结果限制 1–2 条短气泡。' : '私聊结果限制 1–3 条短气泡。'} 可以保留关键数据与来源链接。\n${JSON.stringify(payload)}`
-            // R1 §7.2: a ticket-bound Outbox intent must cite its trusted Assignment ref; the Outbox refuses a
-            // ticketId-only intent at submit. A result delivery is bound to the reporting ticket, so cite it here.
-            const ticket = this.store.tickets.get(callback.ticketId)
-            const execution = ticket === undefined ? undefined : executionRefOf(ticket)
-            const dialogueJob: DialogueJob = {
-                trigger: job.trigger, logicalSessionId: logical, scope: job.scope, audience,
-                generation: this.sessionGeneration(logical), prompt, receiptId, kind: 'reply',
-                channel: callback.channel, captureOriginTicketId: callback.ticketId,
-                ...(execution === undefined ? {} : { ticketId: callback.ticketId, execution }),
-                // D7: if the Dialogue turn fails or ends empty, the fallback bubble is the faithful result text itself
-                // (never a generic "could not reply" line that would drop the result the user asked for).
-                fallbackText: safeText,
-                resultDelivery: { ticketId: callback.ticketId, text: safeText, audience,
-                    ...(safeTitle === undefined ? {} : { title: safeTitle }) },
-            }
-            const registered = this.enqueueImmediateDialogueJob(dialogueJob, {
-                kind: 'dialogue-notice', refusedTrace: 'result-delivery-queue-refused',
-            })
-            if (!registered) return
-            this.store.set(notifyKey, { schema_version: 1, at: new Date().toISOString(), kind: 'notify', receipt_id: receiptId })
-            this.traceRouter(fallback ? 'result-delivery-fallback' : 'result-delivery', { logicalSessionId: job.logicalSessionId, eventId: callback.eventId, receiptId })
-        } catch (error) {
-            this.traceRouter('result-delivery-failed', { logicalSessionId: job.logicalSessionId, eventId: callback.eventId, error: String(error) })
-        }
+        this.deliveryCoordinator.enqueueResultDeliveryDialogue(job, callback, text, fallback)
     }
-    /** #48 D10: file-capability-gated long document/attachment — Brain → Dialogue sends a summary + enable-upload guidance. */
     private enqueueGatedFileNotice(ticket: Ticket, channel: ChannelRef, origin: Trigger | undefined,
         assignment: Ticket['assignments'][number] | undefined, deliveryText: string): boolean {
-        if (origin === undefined) return false
-        const audience: 'group' | 'private' = channel.address.kind === 'private' ? 'private' : 'group'
-        const eventId = `file-gated:${ticket.id}:${String(assignment?.report?.revision ?? assignment?.report?.at ?? '')}`
-        const key = KV.router.brainWake(eventId)
-        if (this.store.get(key) !== undefined) return true
-        const summary = sanitizeResultDeliveryText(deliveryText, 300, { audience })
-        const callback: BrainCallback = {
-            eventId, ticketId: ticket.id, ...(assignment === undefined ? {} : { assignmentId: assignment.id }), state: 'gated',
-            summary: summary !== '' ? summary : '完整文档或附件已封存在控制台。', channel, gatedFile: true, title: ticket.title,
-        }
-        const registered = this.enqueueBrainCallback(callback, origin, {
-            wake: { key, value: { schema_version: 1, at: new Date().toISOString(), kind: 'report' } },
-            trace: { gated: true },
-        })
-        if (!registered) return false
-        this.store.set(`myfish:file-gated:${ticket.id}`, { eventId, at: new Date().toISOString() })
-        return true
+        return this.deliveryCoordinator.enqueueGatedFileNotice(ticket, channel, origin, assignment, deliveryText)
     }
-    /**
-     * D4 (#103): derive the ticket's recent-summary delivery state from the Outbox durable receipt. Submission only
-     * records `queued`; `sent` advances to `file_sent` / `chat_delivered`, `unknown` becomes `delivery_unknown` (never
-     * auto-resent) and `failed` becomes `delivery_failed`. A summary already sealed/gated/delivered (or already
-     * failed/unknown) is not moved by incidental ticket-bound notices, and a failure is never overwritten by success;
-     * the sole exception is a trusted evidence reconciliation (`RECONCILED_VIA_EVIDENCE`) of a file action, which may
-     * advance `delivery_unknown` to `file_sent`.
-     */
     private onDeliverySettled(info: { intentId: string; ticketId?: string; kind: 'text' | 'artifact' | 'image';
         state: 'sent' | 'unknown' | 'failed'; reason?: string }): void {
-        try {
-            if (info.ticketId === undefined) return
-            const ticket = this.store.tickets.get(info.ticketId)
-            if (ticket === undefined) return
-            const target = this.ticketAudienceChannel(ticket)
-            if (target === undefined) return
-            const stored = this.store.get(KV.router.recentTicketSummaries(target.logical))
-            const current = Array.isArray(stored)
-                ? stored.find(record => record?.ticketId === info.ticketId) as RecentTicketSummaryRecord | undefined
-                : undefined
-            if (current === undefined) return
-            if (info.state === 'unknown' || info.state === 'failed') {
-                // Only an in-flight submission can become failed/unknown; a sealed/gated or already terminal summary is
-                // final. A file receipt still overrides the conclusion text's `chat_delivered` for a file-mode ticket.
-                const active = current.deliveryState === 'queued' || current.deliveryState === 'file_approval_sent'
-                    || (info.kind === 'artifact' && current.deliveryState === 'chat_delivered')
-                if (!active) return
-                this.updateRecentTicketSummaryState(info.ticketId, info.state === 'unknown' ? 'delivery_unknown' : 'delivery_failed')
-                return
-            }
-            if (info.kind === 'artifact') {
-                // The approved file is the final result of a file-mode ticket; a short conclusion already marked
-                // `chat_delivered` does not hide its file receipt. Trusted evidence reconciling an `unknown` file
-                // submit may promote `delivery_unknown`, but a failed delivery is never overwritten.
-                const reconciled = info.reason === 'RECONCILED_VIA_EVIDENCE'
-                if (current.deliveryState !== 'queued' && current.deliveryState !== 'chat_delivered'
-                    && !(reconciled && current.deliveryState === 'delivery_unknown')) return
-                this.updateRecentTicketSummaryState(info.ticketId, 'file_sent')
-                return
-            }
-            // Text/image bubbles (including a rich result relay) advance only a still-queued summary.
-            if (current.deliveryState !== 'queued') return
-            this.updateRecentTicketSummaryState(info.ticketId, 'chat_delivered')
-        } catch (error) {
-            this.traceRouter('delivery-settled-summary-failed', { intentId: info.intentId, error: String(error) })
-        }
+        this.deliveryCoordinator.onDeliverySettled(info)
     }
-    /**
-     * #48 D10: an approved file intent was refused by the Outbox gate or settled failed/unknown. Send the owner's private
-     * chat a redacted failure receipt (never the group, never the raw error/path/key).
-     */
     private onArtifactDeliveryFailed(info: { intentId: string; ticketId?: string; reason: string; mayHaveSubmitted: boolean }): void {
-        try {
-            const reason = String(info.reason ?? '').replace(/[^A-Z0-9_]/g, '').slice(0, 48) || 'DELIVERY_FAILED'
-            const ticket = info.ticketId === undefined ? undefined : this.store.tickets.get(info.ticketId)
-            if (ticket === undefined) return
-            const origin = this.store.triggers.get(ticket.origin.triggerId)
-            const channel = ticket.taskChannel ?? origin?.channel
-            if (origin === undefined || channel === undefined || channel.address.kind !== 'private' || channel.source !== QQ_SOURCE) return
-            const audience: 'private' = 'private'
-            const logical = `dialogue:${audience}:${channel.thread}`
-            const receiptId = key('artifact-delivery-failed', info.intentId, reason)
-            if (this.store.receipts.get(receiptId) !== undefined) return
-            const notifyKey = `myfish:artifact-failed-notice:${receiptId}`
-            if (this.store.get(notifyKey) !== undefined) return
-            const prompt = `${BRAIN_DELIVERY_FAILED_FALLBACK} 请用一条自然的短句把它告诉主人（脱敏原因代码：${reason}）。不要输出原始错误、路径或密钥。`
-            const dialogueJob: DialogueJob = {
-                trigger: origin, logicalSessionId: logical, scope: this.roleScope({ ...origin, channel }), audience,
-                generation: this.sessionGeneration(logical), prompt, receiptId, kind: 'notice', channel,
-                fallbackText: BRAIN_DELIVERY_FAILED_FALLBACK, captureOriginTicketId: ticket.id,
-            }
-            if (!this.enqueueImmediateDialogueJob(dialogueJob, { kind: 'dialogue-notice' })) return
-            this.store.set(notifyKey, { schema_version: 1, at: new Date().toISOString(), receipt_id: receiptId })
-            this.traceRouter('artifact-delivery-failed-notice', { ticketId: ticket.id, intentId: info.intentId, reason })
-        } catch (error) {
-            this.traceRouter('artifact-delivery-failed-notice-error', { intentId: info.intentId, error: String(error) })
-        }
+        this.deliveryCoordinator.onArtifactDeliveryFailed(info)
     }
-    /**
-     * R4/R5: show the sealed package metadata in a deterministic owner-private control notice, then wait for the exact
-     * authenticated owner command. The approval and this notice share the existing Store/Outbox; the file itself is not
-     * queued until the approval consumer atomically commits its one Outbox intent.
-     */
     private requestArtifactFileApproval(ticket: Ticket, channel: ChannelRef, info: {
         ticketId: string; manifestId: string; manifestRevision: number; filename: string; bytes: number; packageSha256: string
     }, intentId: string): boolean {
-        // #48 D10: the QQ private file capability must still be enabled/verified immediately before the pending card is issued.
-        if (!this.qqFileCapabilityEnabled()) {
-            this.traceRouter('file-approval-gated', { ticketId: ticket.id, intentId, code: 'FILE_CAPABILITY_NOT_ENABLED' })
-            return false
-        }
-        const ownerId = this.managementOwnerId()
-        const policy = this.channelPolicySource?.()
-        const execution = executionRefOf(ticket)
-        const manifest = this.store.get(KV.artifacts.manifest(info.manifestId))
-        const publication = this.store.get(KV.artifacts.publication(info.manifestId))
-        const pkg = this.store.get(KV.artifacts.package(info.manifestId))
-        // #48 D9: the regular path allows the 5 MiB inline cap and `.md`/`.zip` packages; the isolated B5 supplement keeps
-        // its original 64 KiB Markdown-only bound.
-        const fileMode = this.acceptance.files.profile()
-        const maxBytes = fileMode.maxBytes
-        const extensionAllowed = pkg !== undefined && (pkg.filename.toLowerCase().endsWith('.md')
-            || (fileMode.allowsZip && pkg.filename.toLowerCase().endsWith('.zip')))
-        if (ownerId === '' || !this.channelPolicyHealthy || policy === undefined || !policy.owner_ids.includes(ownerId)
-            || channel.source !== 'qq' || channel.address.kind !== 'private' || channel.thread !== ownerId
-            || channel.address.conversation_id !== ownerId || execution === undefined || myFishFileOriginScopeCode(this.store, ticket.id, policy) !== undefined
-            || this.store.receipts.get(intentId) !== undefined || manifest === undefined || publication?.state !== 'ready' || pkg === undefined
-            || manifest.ticket_id !== ticket.id || manifest.manifest_revision !== info.manifestRevision
-            || myFishFileManifestExecutionCode(this.store, manifest, execution) !== undefined
-            || manifest.manifest_sha256 === '' || (manifest.audience !== 'owner_private' && manifest.audience !== 'task_private')
-            || pkg.package_artifact_id !== key('artifact-package', info.manifestId) || pkg.bytes !== info.bytes || pkg.sha256 !== info.packageSha256
-            || pkg.filename !== info.filename || pkg.bytes <= 0 || pkg.bytes > maxBytes
-            || !extensionAllowed) {
-            this.traceRouter('file-approval-not-issued', { ticketId: ticket.id, intentId, code: 'FILE_APPROVAL_PRECONDITION_FAILED' })
-            return false
-        }
-        const fileDelivery: FileDeliveryApprovalV1 = {
-            intentId, channel: { source: channel.source, thread: channel.thread,
-                address: { conversation_id: channel.address.conversation_id, kind: 'private' } },
-            manifestId: info.manifestId, manifestRevision: info.manifestRevision, packageArtifactId: pkg.package_artifact_id,
-            bytes: pkg.bytes, packageSha256: pkg.sha256, filename: pkg.filename, deliveryKey: intentId, noticeKind: 'terminal',
-        }
-        let delivered = false
-        this.store.atomic(() => {
-            const issued = requestMyFishFileApproval(this.approvals, {
-                ticketId: ticket.id, execution, recipient: ownerId, manifestDigest: manifest.manifest_sha256, fileDelivery,
-                ...(fileMode.b5Strict ? { b5Strict: true } : {}),
-            })
-            if (!issued.ok) {
-                this.traceRouter('file-approval-not-issued', { ticketId: ticket.id, intentId, code: issued.code })
-                return
-            }
-            const request = issued.request
-            const expiresAtMs = Date.parse(request.expiresAt)
-            if (request.consumedAt !== null || request.revokedAt !== null || !Number.isFinite(expiresAtMs) || expiresAtMs <= Date.now()) return
-            const prompt = [
-                '封存文件待一次性发送批准。批准只作用于以下精确文件、目标、任务所有者和清单；回复“批准 <审批ID>”批准，或“拒绝 <审批ID>”拒绝。',
-                `审批 ID: ${request.id}`,
-                `动作: ${request.action}`,
-                `目标: QQ 私聊 ${ownerId}（owner_private）`,
-                `Ticket: ${ticket.id}`,
-                `ExecutionRef: ${execution.ticketId}/${execution.assignmentId}/${execution.ownerEpoch}`,
-                `文件: ${fileDelivery.filename}`,
-                `字节数: ${fileDelivery.bytes}`,
-                `SHA-256: ${fileDelivery.packageSha256}`,
-                `Manifest: ${fileDelivery.manifestId}@r${fileDelivery.manifestRevision} sha256=${request.manifestDigest}`,
-                `Delivery key: ${fileDelivery.deliveryKey}`,
-                `有效至: ${request.expiresAt}`,
-            ].join('\n')
-            this.outbox.send({ id: key('artifact-file-approval-prompt', intentId), channel: fileDelivery.channel, text: prompt,
-                kind: 'notice', ticketId: ticket.id, execution })
-            delivered = true
-        })
-        return delivered
+        return this.deliveryCoordinator.requestArtifactFileApproval(ticket, channel, info, intentId)
     }
-    /**
-     * R3 §3.5: the natural expression of a published document is the Dialogue role's closed task notice — ticket id, state,
-     * the neutral file locator and the next action. #71: it runs in the target channel's unified Dialogue session and
-     * its prompt never carries the document body, conclusions, numbers or commands.
-     */
     private enqueueTaskNotice(ticket: Ticket, channel: ChannelRef, filename: string, intentId: string): void {
-        const origin = this.store.triggers.get(ticket.origin.triggerId)
-        if (origin === undefined) return
-        const audience: 'group' | 'private' = channel.address.kind === 'private' ? 'private' : 'group'
-        const logical = `dialogue:${audience}:${channel.thread}`
-        // A3: the published-document notice carries the full contract projection — D15 `terminal`, the ledger state, the
-        // document's publication fact, and the one Outbox's delivery fact for THIS intent (never a result number or a body).
-        const notice = {
-            kind: 'task_notice', ticketId: ticket.id, status: 'done', noticeKind: 'terminal',
-            executionState: executionStateProjection(ticket), publicationState: 'ready' as const,
-            deliveryState: this.outbox.inspectAttempt(intentId)?.state ?? 'none' as const, file: filename, nextAction: 'none'
-        }
-        if (channel.address.kind === 'private') this.privateThreadOwners.set(channel.thread, origin.actor.id)
-        // #48 D10: suppress the second terminal notice once a file-capability-gated summary was already sent for this ticket.
-        if (this.store.get(`myfish:file-gated:${ticket.id}`) !== undefined) return
-        const job: DialogueJob = {
-            trigger: origin, logicalSessionId: logical, scope: `qq:${audience}:${channel.thread}`, audience,
-            generation: this.sessionGeneration(logical),
-            prompt: `用一句自然的日常口语（跟对方说同一种语言）把下面这份通知告诉对方，就像顺手说一声那样。${DIALOGUE_NOTICE_CONSTRAINTS}不要编造结论；文件名可以自然带过。\n${JSON.stringify(notice)}`,
-            receiptId: key('artifact-notice', intentId), kind: 'notice', fallbackText: '任务文档已生成，文件将单独发送。',
-            ticketId: ticket.id, captureOriginTicketId: ticket.id, channel,
-            ...((() => {
-                const assignment = runningAssignment(ticket) ?? latestAssignment(ticket)
-                return assignment === undefined ? {} : { execution: { ticketId: ticket.id, assignmentId: assignment.id, ownerEpoch: ticket.assignments.length } }
-            })())
-        }
-        this.enqueueImmediateDialogueJob(job, { kind: 'dialogue-notice' })
+        this.deliveryCoordinator.enqueueTaskNotice(ticket, channel, filename, intentId)
     }
 
     /** Idempotent stop; concurrent or repeated calls share the same shutdown promise. */
