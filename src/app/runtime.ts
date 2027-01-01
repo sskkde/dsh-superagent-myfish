@@ -9237,7 +9237,9 @@ export class Runtime extends Service implements SourceHost {
      * D4 (#103): derive the ticket's recent-summary delivery state from the Outbox durable receipt. Submission only
      * records `queued`; `sent` advances to `file_sent` / `chat_delivered`, `unknown` becomes `delivery_unknown` (never
      * auto-resent) and `failed` becomes `delivery_failed`. A summary already sealed/gated/delivered (or already
-     * failed/unknown) is not moved by incidental ticket-bound notices, and a failure is never overwritten by success.
+     * failed/unknown) is not moved by incidental ticket-bound notices, and a failure is never overwritten by success;
+     * the sole exception is a trusted evidence reconciliation (`RECONCILED_VIA_EVIDENCE`) of a file action, which may
+     * advance `delivery_unknown` to `file_sent`.
      */
     private onDeliverySettled(info: { intentId: string; ticketId?: string; kind: 'text' | 'artifact' | 'image';
         state: 'sent' | 'unknown' | 'failed'; reason?: string }): void {
@@ -9263,8 +9265,11 @@ export class Runtime extends Service implements SourceHost {
             }
             if (info.kind === 'artifact') {
                 // The approved file is the final result of a file-mode ticket; a short conclusion already marked
-                // `chat_delivered` does not hide its file receipt.
-                if (current.deliveryState !== 'queued' && current.deliveryState !== 'chat_delivered') return
+                // `chat_delivered` does not hide its file receipt. Trusted evidence reconciling an `unknown` file
+                // submit may promote `delivery_unknown`, but a failed delivery is never overwritten.
+                const reconciled = info.reason === 'RECONCILED_VIA_EVIDENCE'
+                if (current.deliveryState !== 'queued' && current.deliveryState !== 'chat_delivered'
+                    && !(reconciled && current.deliveryState === 'delivery_unknown')) return
                 this.updateRecentTicketSummaryState(info.ticketId, 'file_sent')
                 return
             }

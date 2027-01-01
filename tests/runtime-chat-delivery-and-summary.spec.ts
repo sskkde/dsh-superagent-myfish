@@ -355,6 +355,30 @@ describe('chat-first delivery and silent sealing (#58)', () => {
     expect(host.runtime.store.deliveries.get(approvalId)?.state).toBe('unknown')
   })
 
+  it('reconciles a file-mode unknown receipt via trusted evidence and advances the summary to file_sent', async () => {
+    const host = await makeHost(); h = host
+    let sends = 0
+    const { ticket, approvalId } = await prepareFileApproval(host, 'file-reconciled', async () => {
+      sends += 1
+      return { status: 'unknown' as const, reason: 'upload timeout' }
+    })
+    const approval = approvalTrigger(approvalId)
+    storeApprovalIngress(host, approval)
+    host.runtime.afterReceive(approval, { action: 'dialogue', reason: 'chat', ticketId: null, needsClarification: false })
+    await until(() => host.runtime.store.get<RecentTicketSummaryRecord[]>(KV.router.recentTicketSummaries(LOGICAL_PRIVATE))?.[0]
+      ?.deliveryState === 'delivery_unknown')
+    await runtimeInternals(host).outbox.sent()
+    expect(sends).toBe(1)
+    // A trusted file action confirmation reconciles the unknown submit without resending.
+    expect(host.runtime.outbox.reconcile(approvalId, {
+      kind: 'file_action_ack', fileId: 'FILE-RECONCILED-1', verifiedVia: 'file_id_recheck',
+    })).toEqual({ ok: true, outcome: 'sent' })
+    expect(host.runtime.store.get<RecentTicketSummaryRecord[]>(KV.router.recentTicketSummaries(LOGICAL_PRIVATE))?.[0])
+      .toMatchObject({ ticketId: ticket.id, deliveryState: 'file_sent' })
+    expect(host.runtime.store.receipts.get(approvalId)?.status).toBe('sent')
+    expect(sends).toBe(1)
+  })
+
   it('maps a file-mode non-retryable pre-submit refusal to delivery_failed without burning retries', async () => {
     const host = await makeHost(); h = host
     let sends = 0

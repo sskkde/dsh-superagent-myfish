@@ -189,7 +189,8 @@ jobs:
             tests/stickers-store-and-ingest.spec.ts \
             tests/sticker-channel-outbox.spec.ts \
             tests/console-stickers-api.spec.ts \
-            tests/dialogue-send-sticker.spec.ts
+            tests/dialogue-send-sticker.spec.ts \
+            tests/runtime-dispatch-and-queue-recovery.spec.ts
 
       - name: Build
         run: pnpm build

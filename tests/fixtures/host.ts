@@ -145,6 +145,8 @@ export function subagentRuntime(agents: Map<string, FakeAgent>) {
 export async function startRuntime(seed?: (store: Store) => void, options: {
   directory?: string; keep?: boolean; local?: boolean; localProjects?: Record<string, string>; b6Isolation?: ConstructorParameters<typeof Runtime>[3]
   agentDefaultModel?: (() => unknown) | null; brainModel?: Machine['brainModel']; dialogueModel?: Machine['dialogueModel']
+  /** Runs after the Runtime is constructed and before its ready promise is awaited, e.g. to install a role core source for startup recovery. */
+  beforeReady?: (runtime: Runtime) => void
 } = {}) {
   const directory = options.directory ?? mkdtempSync(join(tmpdir(), 'orchestrator-host-'))
   const AGENT = join(directory, 'agent-gh'), BOT = join(directory, 'lark-bot')
@@ -319,6 +321,7 @@ export async function startRuntime(seed?: (store: Store) => void, options: {
   seed?.(seeded)
   seeded.close()
   const runtime = new Runtime(ctx, testMachine({ stateDir: directory, ...(options.brainModel === undefined ? {} : { brainModel: options.brainModel }), ...(options.dialogueModel === undefined ? {} : { dialogueModel: options.dialogueModel }) }), vi.fn(), options.b6Isolation)
+  options.beforeReady?.(runtime)
   await runtime.ready
   runtime.sources.register(feishuKind); runtime.sources.register(githubKind)
   const settings = runtime.store.settings()

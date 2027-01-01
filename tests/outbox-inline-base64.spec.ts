@@ -8,7 +8,7 @@ import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterAll, describe, expect, it } from 'vitest'
-import { Artifacts, Effects, Outbox, Store } from '../src/index.ts'
+import { Artifacts, Effects, Outbox, Store, qqSourceKind } from '../src/index.ts'
 import { INLINE_BASE64_MAX_BYTES, inlineBase64WireBytes, type ArtifactsHost, type ChannelCapabilitiesV1 } from '../src/app/artifacts.ts'
 import type { ArtifactPayload, OutboundMessage, Ticket } from '../src/core/index.ts'
 import type { Commands } from '../src/infra/commands.ts'
@@ -237,7 +237,14 @@ describe('outbox inline_base64 delivery (D9 / #48)', () => {
     expect(r.artifactSends).toHaveLength(1)
     expect(r.store.deliveries.get(intentId)).toMatchObject({ state: 'failed', attempts: 1, may_have_submitted: false })
     expect(r.settled).toEqual([{ intentId, ticketId: TICKET_ID, kind: 'artifact', state: 'failed', reason: 'HOST_CAPABILITY_REQUIRED' }])
+    expect(r.store.receipts.get(intentId)).toMatchObject({ status: 'dropped', dropped: { reason: 'channelIgnored' } })
+    expect(r.store.deliveries.get(intentId)?.attempts_detail?.at(-1)?.reason_code).toBe('HOST_CAPABILITY_REQUIRED')
+    // A later message for the same ticket and conversation must not wait behind the settled refusal.
+    const channel = r.store.tickets.get(TICKET_ID)!.taskChannel!
+    r.outbox.send({ id: 'chat-after-refusal', channel, text: '后续消息', kind: 'reply', ticketId: TICKET_ID,
+      execution: { ticketId: TICKET_ID, assignmentId: 'assignment-1', ownerEpoch: 1 } })
     await r.outbox.sent()
+    expect(r.store.receipts.get('chat-after-refusal')?.status).toBe('sent')
     expect(r.artifactSends).toHaveLength(1)
     r.store.close()
   })
@@ -250,5 +257,19 @@ describe('outbox inline_base64 delivery (D9 / #48)', () => {
     expect(r.failures).toEqual([{ intentId, ticketId: TICKET_ID, reason: 'SUBMIT_OUTCOME_UNCLEAR', mayHaveSubmitted: true }])
     expect(r.settled).toEqual([{ intentId, ticketId: TICKET_ID, kind: 'artifact', state: 'unknown', reason: 'SUBMIT_OUTCOME_UNCLEAR' }])
     r.store.close()
+  })
+
+  it('[UT06-NEG-04] the QQ SourceKind carries retryable and code from the bridge refusal', async () => {
+    const kind = qqSourceKind({
+      sendViaBridge: async () => ({ status: 'failed' as const, provably_not_submitted: true, retryable: false,
+        code: 'TARGET_NOT_ALLOWED', reason: 'target not allowed' }),
+      policy: () => ({ owner_ids: ['10001'], allowed_groups: ['20001'] }),
+    })
+    const message: OutboundMessage = {
+      id: 'bridge-refusal-1', text: 'hi', kind: 'reply',
+      channel: { source: 'qq', thread: '10001', address: { kind: 'private', conversation_id: '10001' } },
+    }
+    await expect(kind.channel.send({ commands: {} as Commands }, message))
+      .rejects.toMatchObject({ retryable: false, code: 'TARGET_NOT_ALLOWED' })
   })
 })

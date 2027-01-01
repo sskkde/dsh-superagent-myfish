@@ -43,9 +43,10 @@ const roleCore = (input: { role: 'brain' | 'dialogue'; audience: 'group' | 'priv
   audience: input.audience === 'group' ? 'group' as const : input.audience === 'private' ? 'owner_private' as const : 'task_private' as const,
   diary: [], sections: [{ id: 'identity', text: 'base role prompt' }],
 })
+const coreSource = () => ({ revision: 'stub-core', snapshot: roleCore,
+  management: { parse: () => ({ ok: false as const, code: 'NOT_A_COMMAND' }), execute: async () => ({ ok: false as const, code: 'NOT_A_COMMAND' }) } })
 const setRoleCore = (current: Host): void => {
-  current.runtime.setCoreSource(() => ({ revision: 'stub-core', snapshot: roleCore,
-    management: { parse: () => ({ ok: false as const, code: 'NOT_A_COMMAND' }), execute: async () => ({ ok: false as const, code: 'NOT_A_COMMAND' }) } }))
+  current.runtime.setCoreSource(coreSource)
 }
 const until = async (predicate: () => boolean): Promise<void> => {
   await vi.waitFor(() => { expect(predicate()).toBe(true) }, { timeout: 5_000, interval: 20 })
@@ -165,7 +166,7 @@ describe('durable dispatch intent recovery (#102)', () => {
     const directory = host.directory
     await host.stop()
     host = undefined
-    host = await startRuntime(undefined, { directory, keep: true, local: true })
+    host = await startRuntime(undefined, { directory, keep: true, local: true, beforeReady: runtime => runtime.setCoreSource(coreSource) })
     setRoleCore(host)
     const brain = await brainPromptFor(host, eventKey('evt-brain-crash'))
     expect(traces(host, 'brain-enqueued').filter(entry => Array.isArray(entry.triggerIds)
@@ -208,7 +209,7 @@ describe('durable dispatch intent recovery (#102)', () => {
     const directory = host.directory
     await host.stop()
     host = undefined
-    host = await startRuntime(undefined, { directory, keep: true, local: true })
+    host = await startRuntime(undefined, { directory, keep: true, local: true, beforeReady: runtime => runtime.setCoreSource(coreSource) })
     setRoleCore(host)
     expect(host.runtime.store.get<DispatchIntentRecord>(intentKey)?.state).toBe('delivered')
     expect(host.runtime.approvals.get(approvalId)?.consumedAt).not.toBeNull()
@@ -228,7 +229,7 @@ describe('durable dispatch intent recovery (#102)', () => {
     const directory = host.directory
     await host.stop()
     host = undefined
-    host = await startRuntime(undefined, { directory, keep: true, local: true })
+    host = await startRuntime(undefined, { directory, keep: true, local: true, beforeReady: runtime => runtime.setCoreSource(coreSource) })
     setRoleCore(host)
     expect(host.runtime.store.get<DispatchIntentRecord>(intentKey)).toMatchObject({ state: 'expired' })
     await new Promise(resolve => setTimeout(resolve, 50))
@@ -251,7 +252,7 @@ describe('durable dispatch intent recovery (#102)', () => {
     const directory = host.directory
     await host.stop()
     host = undefined
-    host = await startRuntime(undefined, { directory, keep: true, local: true })
+    host = await startRuntime(undefined, { directory, keep: true, local: true, beforeReady: runtime => runtime.setCoreSource(coreSource) })
     setRoleCore(host)
     await until(() => host!.deliveries.mock.calls.some(([call]) => call.sessionId.startsWith('role-')
       && call.text.includes('请简短自然地确认对方指的是哪一个任务') && call.text.includes('继续')))
@@ -294,7 +295,7 @@ describe('durable dispatch intent recovery (#102)', () => {
     const directory = host.directory
     await host.stop()
     host = undefined
-    host = await startRuntime(undefined, { directory, keep: true, local: true })
+    host = await startRuntime(undefined, { directory, keep: true, local: true, beforeReady: runtime => runtime.setCoreSource(coreSource) })
     setRoleCore(host)
     expect(host.runtime.store.get<DispatchIntentRecord>(intentKey)).toMatchObject({ state: 'expired' })
     expect(host.runtime.store.get<QueueRetryRecord>(retryKey)).toBeUndefined()
@@ -343,7 +344,7 @@ describe('durable dispatch intent recovery (#102)', () => {
     const directory = host.directory
     await host.stop()
     host = undefined
-    host = await startRuntime(undefined, { directory, keep: true, local: true })
+    host = await startRuntime(undefined, { directory, keep: true, local: true, beforeReady: runtime => runtime.setCoreSource(coreSource) })
     setRoleCore(host)
     expect(host.runtime.store.get<DispatchIntentRecord>(intentKey)).toMatchObject({ state: 'expired' })
     await new Promise(resolve => setTimeout(resolve, 50))
@@ -393,7 +394,7 @@ describe('durable dispatch intent recovery (#102)', () => {
     const directory = host.directory
     await host.stop()
     host = undefined
-    host = await startRuntime(undefined, { directory, keep: true, local: true })
+    host = await startRuntime(undefined, { directory, keep: true, local: true, beforeReady: runtime => runtime.setCoreSource(coreSource) })
     setRoleCore(host)
     expect(host.runtime.store.get<DispatchIntentRecord>(firstKey)).toMatchObject({ state: 'delivered' })
     expect(host.runtime.store.get<DispatchIntentRecord>(secondKey)).toMatchObject({ state: 'delivered' })
@@ -463,7 +464,7 @@ describe('durable dispatch intent recovery (#102)', () => {
     const directory = host.directory
     await host.stop()
     host = undefined
-    host = await startRuntime(undefined, { directory, keep: true, local: true })
+    host = await startRuntime(undefined, { directory, keep: true, local: true, beforeReady: runtime => runtime.setCoreSource(coreSource) })
     setRoleCore(host)
     expect(host.runtime.store.get<DispatchIntentRecord>(firstKey)).toMatchObject({ state: 'delivered' })
     expect(host.runtime.store.get<DispatchIntentRecord>(secondKey)).toMatchObject({ state: 'delivered' })
@@ -531,7 +532,7 @@ describe('queue-refused Brain trigger retry and dead letter (#104)', () => {
     const directory = host.directory
     await host.stop()
     host = undefined
-    host = await startRuntime(undefined, { directory, keep: true, local: true })
+    host = await startRuntime(undefined, { directory, keep: true, local: true, beforeReady: runtime => runtime.setCoreSource(coreSource) })
     setRoleCore(host)
     await new Promise(resolve => setTimeout(resolve, 50))
     expect(host.deliveries.mock.calls.some(([call]) => call.sessionId.startsWith('role-')
@@ -592,7 +593,7 @@ describe('queue-refused Brain trigger retry and dead letter (#104)', () => {
     const directory = host.directory
     await host.stop()
     host = undefined
-    host = await startRuntime(undefined, { directory, keep: true, local: true })
+    host = await startRuntime(undefined, { directory, keep: true, local: true, beforeReady: runtime => runtime.setCoreSource(coreSource) })
     setRoleCore(host)
     await until(() => host!.deliveries.mock.calls.some(([call]) => call.sessionId.startsWith('role-')
       && call.text.includes('Trusted Worker callback') && call.text.includes(seeded.ticketId)))
