@@ -5839,7 +5839,7 @@ export class Runtime extends Service implements SourceHost {
      * instead of falling back to the model's wording, a file, or another target.
      */
     private environmentReportTextOf(origin: Trigger | undefined, channel: ChannelRef): string | undefined {
-        if (!this.acceptance.testDirectory.isEnvironmentOrigin(origin) || channel.address.kind !== 'private') return undefined
+        if (origin === undefined || !this.acceptance.testDirectory.isEnvironmentOrigin(origin) || channel.address.kind !== 'private') return undefined
         return environmentReportText({
             relative_path: origin.meta.relative_path,
             bytes: origin.meta.bytes,
